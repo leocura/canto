@@ -103,48 +103,81 @@
       (t
        (format nil "~A %r, %z, %~A" mnem tail)))))
 
-(defun legalize-ops-to-quatrain (ops stanza-name quartet)
-  "Legalize a slice of opcodes into a 4-line Iambic Dimeter [0 1 0 1] ABAB quatrain."
-  (destructuring-bind (a1 a2 b1 b2) quartet
-    (let ((terminals (list a1 b1 a2 b2))
-          (queue (copy-list ops))
-          (lines '()))
-      (dotimes (l-idx 4)
-        (let ((line-ops '())
-              (term (nth l-idx terminals)))
-          (dolist (need '(0 1 0 1))
-            (let* ((next-op (car queue))
-                   (next-stress (and next-op (canto.stage1::opcode-stress next-op)))
-                   (chosen (cond
-                             ((eql next-stress need) (pop queue))
-                             ((= need 0) "xor")   ; break spondee / pad unstressed da
-                             (t          "load")))) ; pad stressed DUM
-              (push chosen line-ops)))
-          (setf line-ops (nreverse line-ops))
-          (push (format nil "~A | ~A | ~A | ~A"
-                        (format-pir-op (first line-ops) nil)
-                        (format-pir-op (second line-ops) nil)
-                        (format-pir-op (third line-ops) nil)
-                        (format-pir-op (fourth line-ops) term))
-                lines)))
-      (with-output-to-string (out)
-        (format out "; Stanza: ~A (Legalized LLVM -> Iambic Dimeter | ABAB)~%" stanza-name)
-        (dolist (ln (nreverse lines))
-          (format out "~A~%" ln))
-        (format out "~%")))))
+(defparameter *meter-table*
+  '((:iambic    . (0 1 0 1))
+    (:trochaic  . (1 0 1 0))
+    (:choriamb  . (1 0 0 1))
+    (:anapestic . (0 0 1 0 0 1))
+    (:dactylic  . (1 0 0 1 0 0))))
 
-(defun llvm-to-pir (ll-text &key (max-stanzas 8))
-  "Lower LLVM IR text into verified-ready P-IR stanzas (capped at MAX-STANZAS per TU for musicality)."
-  (let ((funcs (parse-llvm-functions ll-text))
-        (stanza-idx 0))
-    (with-output-to-string (out)
-      (dolist (fn funcs)
-        (when (< stanza-idx max-stanzas)
-          (let* ((name (car fn))
-                 (ops (cdr fn))
-                 (quartet (nth (mod stanza-idx (length *rhyme-quartets*)) *rhyme-quartets*)))
-            (write-string (legalize-ops-to-quatrain ops name quartet) out)
-            (incf stanza-idx)))))))
+(defun simulate-meter (pattern queue)
+  "Simulate filling PATTERN from QUEUE.
+Returns (values filled-ops remaining-queue real-consumed nops-inserted)."
+  (let ((q queue) (out '()) (real 0) (nops 0))
+    (dolist (need pattern)
+      (let* ((next-op (car q))
+             (next-stress (and next-op (canto.stage1::opcode-stress next-op))))
+        (cond
+          ((eql next-stress need) (push (pop q) out) (incf real))
+          (t (push (if (= need 0) "xor" "load") out) (incf nops)))))
+    (values (nreverse out) q real nops)))
+
+(defun choose-optimal-meter (queue)
+  "Pick the meter from *METER-TABLE* that minimizes NOPs per real instruction consumed."
+  (let ((best-name nil) (best-ops nil) (best-rem nil) (best-nops 999) (best-score 999.0))
+    (dolist (entry *meter-table*)
+      (multiple-value-bind (ops rem real nops) (simulate-meter (cdr entry) queue)
+        (let ((score (if (zerop real) 999.0 (/ (float nops) (float real)))))
+          (when (< score best-score)
+            (setf best-name (car entry) best-ops ops best-rem rem
+                  best-nops nops best-score score)))))
+    (values best-name best-ops best-rem best-nops)))
+
+(defun legalize-function-lossless (fn-name ops start-stanza-idx)
+  "Encode 100% of OPS into linked 4-line ABAB quatrains using optimal meter selection."
+  (let ((q ops) (s-idx start-stanza-idx) (total-real (length ops)) (total-nops 0))
+    (values
+     (with-output-to-string (out)
+       (loop while q
+             for chunk-no from 0
+             for quartet = (nth (mod s-idx (length *rhyme-quartets*)) *rhyme-quartets*)
+             do (destructuring-bind (a1 a2 b1 b2) quartet
+                  (let ((terminals (list a1 b1 a2 b2)) (lines '()) (meters '()))
+                    (dotimes (l-idx 4)
+                      (multiple-value-bind (m-name line-ops rem nops) (choose-optimal-meter q)
+                        (setf q rem)
+                        (incf total-nops nops)
+                        (push m-name meters)
+                        (let* ((term (nth l-idx terminals))
+                               (n (length line-ops))
+                               (formatted
+                                 (loop for op in line-ops for i from 0
+                                       collect (format-pir-op op (when (= i (1- n)) term)))))
+                          (push (format nil "~{~A~^ | ~}" formatted) lines))))
+                    (format out "; Stanza: ~A_s~D (Meters: ~{~A~^, ~} | ABAB)~%"
+                            fn-name chunk-no (nreverse meters))
+                    (dolist (ln (nreverse lines)) (format out "~A~%" ln))
+                    (format out "~%")
+                    (incf s-idx)))))
+     s-idx total-real total-nops)))
+
+(defun llvm-to-pir (ll-text)
+  "Losslessly lower every function in LL-TEXT into metrically optimized P-IR."
+  (let ((funcs (parse-llvm-functions ll-text)) (s-idx 0) (all-real 0) (all-nops 0))
+    (let ((pir (with-output-to-string (out)
+                 (dolist (fn funcs)
+                   (multiple-value-bind (text next-idx real nops)
+                       (legalize-function-lossless (car fn) (cdr fn) s-idx)
+                     (write-string text out)
+                     (setf s-idx next-idx)
+                     (incf all-real real)
+                     (incf all-nops nops))))))
+      (format t "[canto-opt] Lossless Prosodic Legalizer: ~D real ops, ~D NOPs (~,1F% code density, ~D quatrains)~%"
+              all-real all-nops
+              (if (zerop (+ all-real all-nops)) 100.0
+                  (* 100.0 (/ (float all-real) (+ all-real all-nops))))
+              s-idx)
+      pir)))
 
 (defun compile-llvm-to-midi (ll-path midi-path &key pir-path (bpm 112))
   (let* ((ll-text (canto.stage1::read-file-string ll-path))

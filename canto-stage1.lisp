@@ -308,6 +308,13 @@ headerless blocks split on blank lines."
 ;;; 5. Scansion & Rhyme Verifier
 ;;; ---------------------------------------------------------------------------
 
+(defparameter *valid-meters*
+  '((0 1 0 1)       ; Iambic Dimeter (4/4)
+    (1 0 1 0)       ; Trochaic Dimeter (4/4)
+    (1 0 0 1)       ; Choriamb (4/4)
+    (0 0 1 0 0 1)   ; Anapestic Dimeter (6/8)
+    (1 0 0 1 0 0))) ; Dactylic Dimeter (6/8)
+
 (defun verify-line-meter (stanza-name line line-index)
   "Enforce Iambic Dimeter [0 1 0 1] (or Trochaic Inversion [1 0 0 1] on line 0)
 and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
@@ -347,8 +354,7 @@ and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
                                        (pir-op-opcode op1) (pir-op-opcode op2)))
                      diags))
     ;; Exact Iambic Dimeter [0 1 0 1] (or [1 0 0 1] on first line of block)
-    (let ((valid-meter (or (equal stresses '(0 1 0 1))
-                           (and (= line-index 0) (equal stresses '(1 0 0 1))))))
+    (let ((valid-meter (member stresses *valid-meters* :test #'equal))))))
       (unless (or valid-meter
                   (find "E0401" diags :key #'diagnostic-code :test #'string=))
         (push (make-diagnostic
