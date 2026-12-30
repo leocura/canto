@@ -377,9 +377,15 @@ and print the Tonnetz / Tymoczko / Euler mathematical certificate."
                                   do (add-note t1-melody note-tick (- beat 30) 0 pitch vel)
                                      ;; Ornate baroque eighth-note passing turn on unstressed da beats
                                      (when (= stress 0)
-                                       (let ((pass (nearest-midi-pitch (1+ pitch) scale :min-p 62 :max-p 81)))
-                                         (add-note t1-melody (+ note-tick (truncate beat 2))
-                                                   (- (truncate beat 2) 20) 0 pass 58)))
+                                       (let ((pass (or (loop for p from (1+ pitch) to 81
+                                                             when (member (mod p 12) scale)
+                                                               return p)
+                                                       (loop for p from (1- pitch) downto 62
+                                                             when (member (mod p 12) scale)
+                                                               return p))))
+                                         (when pass
+                                           (add-note t1-melody (+ note-tick (truncate beat 2))
+                                                     (- (truncate beat 2) 20) 0 pass 58))))
                                      (setf last-melody pitch))
                             (incf cur-tick bar))
                    ;; Cadential Fermata: resolve final dominant V -> tonic i for 1 full bar

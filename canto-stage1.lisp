@@ -314,7 +314,8 @@ and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
   (let* ((diags '())
          (ops (pir-line-ops line))
          (line-no (pir-line-line-no line))
-         (stresses '()))
+         (stresses '())
+         (op-stresses '()))
     (dolist (op ops)
       (dolist (tok (pir-op-tokens op))
         (when (numeric-register-p tok)
@@ -324,6 +325,7 @@ and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
                  :message (format nil "Numeric SSA register '~A' is banned in P-IR." tok))
                 diags)))
       (let ((s (opcode-stress (pir-op-opcode op))))
+        (push (cons op s) op-stresses)
         (if (null s)
             (push (make-diagnostic
                    :severity :error :code "E0401" :name "UnknownOpcode"
@@ -332,12 +334,12 @@ and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
                                     (pir-op-opcode op)))
                   diags)
             (push s stresses))))
-    (setf stresses (nreverse stresses))
+    (setf stresses (nreverse stresses)
+          op-stresses (nreverse op-stresses))
     ;; Illegal Spondee (adjacent DUM-DUM)
-    (loop for (s1 s2) on stresses
-          for (op1 op2) on ops
-          while s2
-          when (and (= s1 1) (= s2 1))
+    (loop for ((op1 . s1) (op2 . s2)) on op-stresses
+          while op2
+          when (and (eql s1 1) (eql s2 1))
             do (push (make-diagnostic
                       :severity :error :code "E0401" :name "IllegalSpondee"
                       :stanza stanza-name :line line-no

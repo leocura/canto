@@ -54,13 +54,14 @@
 
 (defun extract-llvm-opcode (line)
   "Extract the primary LLVM opcode from a trimmed IR instruction line."
-  (let* ((trimmed (canto.stage1::trim-ws line))
-         (eq-pos (position #\= trimmed))
-         (rhs (if eq-pos (canto.stage1::trim-ws (subseq trimmed (1+ eq-pos))) trimmed))
-         (toks (canto.stage1::tokenize-op rhs)))
-    (loop for tok in toks
-          for mapped = (map-llvm-op tok)
-          when mapped return mapped)))
+  (let ((trimmed (canto.stage1::strip-comment line)))
+    (when (> (length trimmed) 0)
+      (let* ((eq-pos (and (char= (char trimmed 0) #\%) (position #\= trimmed)))
+             (rhs (if eq-pos (canto.stage1::trim-ws (subseq trimmed (1+ eq-pos))) trimmed))
+             (toks (canto.stage1::tokenize-op rhs)))
+        (loop for tok in toks
+              for mapped = (map-llvm-op tok)
+              when mapped return mapped)))))
 
 (defun parse-llvm-functions (ll-text)
   "Parse LLVM IR text into an alist of (fn-name . list-of-canto-opcodes)."
