@@ -316,8 +316,9 @@ headerless blocks split on blank lines."
     (1 0 0 1 0 0))) ; Dactylic Dimeter (6/8)
 
 (defun verify-line-meter (stanza-name line line-index)
-  "Enforce Iambic Dimeter [0 1 0 1] (or Trochaic Inversion [1 0 0 1] on line 0)
+  "Enforce one of *VALID-METERS* (4-op or 6-op spondee-free meters)
 and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
+  (declare (ignore line-index))
   (let* ((diags '())
          (ops (pir-line-ops line))
          (line-no (pir-line-line-no line))
@@ -353,16 +354,15 @@ and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
                       :message (format nil "Spondee (~A + ~A) breaks dual-issue port balance. Insert an unstressed ALU op."
                                        (pir-op-opcode op1) (pir-op-opcode op2)))
                      diags))
-    ;; Exact Iambic Dimeter [0 1 0 1] (or [1 0 0 1] on first line of block)
-    (let ((valid-meter (member stresses *valid-meters* :test #'equal))))))
+    ;; Match any valid spondee-free meter in *VALID-METERS*
+    (let ((valid-meter (member stresses *valid-meters* :test #'equal)))
       (unless (or valid-meter
                   (find "E0401" diags :key #'diagnostic-code :test #'string=))
         (push (make-diagnostic
                :severity :error :code "E0401" :name "MetricalMismatch"
                :stanza stanza-name :line line-no
-               :message (format nil "Expected [0 1 0 1]~A, got ~A (~D ops)."
-                                (if (= line-index 0) " or [1 0 0 1]" "")
-                                stresses (length ops)))
+               :message (format nil "Expected one of ~A, got ~A (~D ops)."
+                                *valid-meters* stresses (length ops)))
               diags)))
     (nreverse diags)))
 

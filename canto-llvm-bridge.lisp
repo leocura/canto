@@ -123,12 +123,25 @@ Returns (values filled-ops remaining-queue real-consumed nops-inserted)."
     (values (nreverse out) q real nops)))
 
 (defun choose-optimal-meter (queue)
-  "Pick the meter from *METER-TABLE* that minimizes NOPs per real instruction consumed."
-  (let ((best-name nil) (best-ops nil) (best-rem nil) (best-nops 999) (best-score 999.0))
+  "Pick the meter from *METER-TABLE* that minimizes NOPs per real instruction consumed.
+When QUEUE is empty (tail padding of a final quatrain), fall back to the shortest valid meter."
+  (when (null queue)
+    (let ((default-entry (first *meter-table*)))
+      (multiple-value-bind (ops rem real nops) (simulate-meter (cdr default-entry) nil)
+        (declare (ignore real))
+        (return-from choose-optimal-meter
+          (values (car default-entry) ops rem nops)))))
+  (let ((best-name nil) (best-ops nil) (best-rem nil)
+        (best-nops most-positive-fixnum)
+        (best-score most-positive-single-float))
     (dolist (entry *meter-table*)
       (multiple-value-bind (ops rem real nops) (simulate-meter (cdr entry) queue)
-        (let ((score (if (zerop real) 999.0 (/ (float nops) (float real)))))
-          (when (< score best-score)
+        (let ((score (if (zerop real)
+                         (float (+ 1000 nops))
+                         (/ (float nops) (float real)))))
+          (when (or (null best-name)
+                    (< score best-score)
+                    (and (= score best-score) (< nops best-nops)))
             (setf best-name (car entry) best-ops ops best-rem rem
                   best-nops nops best-score score)))))
     (values best-name best-ops best-rem best-nops)))
@@ -179,7 +192,7 @@ Returns (values filled-ops remaining-queue real-consumed nops-inserted)."
               s-idx)
       pir)))
 
-(defun compile-llvm-to-midi (ll-path midi-path &key pir-path (bpm 112))
+(defun compile-llvm-to-midi (ll-path midi-path &key pir-path pir-only (bpm 112))
   (let* ((ll-text (canto.stage1::read-file-string ll-path))
          (pir-text (llvm-to-pir ll-text)))
     (when (zerop (length (canto.stage1::trim-ws pir-text)))
@@ -188,6 +201,15 @@ Returns (values filled-ops remaining-queue real-consumed nops-inserted)."
     (when pir-path
       (with-open-file (out pir-path :direction :output :if-exists :supersede)
         (write-string pir-text out)))
+    (when pir-only
+      (multiple-value-bind (ok diags) (canto.stage1:verify-pir pir-text)
+        (unless ok
+          (dolist (d diags)
+            (format *error-output* "~A~%" (canto.stage1::format-diagnostic d)))
+          (format *error-output* "[canto-cc] FATAL: Prosodic verification failed for ~A~%" ll-path)
+          #+sbcl (sb-ext:exit :code 1)
+          (return-from compile-llvm-to-midi nil)))
+      (return-from compile-llvm-to-midi t))
     (multiple-value-bind (res diags)
         (canto.stage5:compile-pir-to-midi pir-text midi-path :bpm bpm)
       (declare (ignore diags))
@@ -208,17 +230,19 @@ Returns (values filled-ops remaining-queue real-consumed nops-inserted)."
         (in-ll nil)
         (out-mid "out.mid")
         (out-pir nil)
+        (pir-only nil)
         (bpm 112))
     (loop while args
           for a = (pop args)
           do (cond
-               ((string= a "-o")    (setf out-mid (pop args)))
-               ((string= a "--pir") (setf out-pir (pop args)))
-               ((string= a "--bpm") (setf bpm (parse-integer (pop args))))
-               (t                   (setf in-ll a))))
+               ((string= a "-o")         (setf out-mid (pop args)))
+               ((string= a "--pir")      (setf out-pir (pop args)))
+               ((string= a "--pir-only") (setf pir-only t))
+               ((string= a "--bpm")      (setf bpm (parse-integer (pop args))))
+               (t                        (setf in-ll a))))
     (unless in-ll
-      (format *error-output* "Usage: sbcl --script canto-llvm-bridge.lisp input.ll -o out.mid [--pir out.pir]~%")
+      (format *error-output* "Usage: sbcl --script canto-llvm-bridge.lisp input.ll -o out.mid [--pir out.pir] [--pir-only]~%")
       #+sbcl (sb-ext:exit :code 1))
-    (compile-llvm-to-midi in-ll out-mid :pir-path out-pir :bpm bpm)))
+    (compile-llvm-to-midi in-ll out-mid :pir-path out-pir :pir-only pir-only :bpm bpm)))
 
 (main)
