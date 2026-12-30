@@ -10,11 +10,11 @@ The system is structured as a five-stage pipeline accompanied by an LLVM IR brid
 
 | Component | File | Role |
 | :--- | :--- | :--- |
-| **Stage 1** | [`canto-stage1.lisp`](canto-stage1.lisp) | **Scansion & Rhyme Verifier (SPEC-0001 Rev 3).** Parses Prosodic IR (P-IR) and verifies metrical scansion and end-rhyme against an embedded stripped CMU Pronouncing Dictionary (IPA rhyme tails). Supports `--allow-slant-coercion`. |
+| **Stage 1** | [`canto-stage1.lisp`](canto-stage1.lisp) | **Scansion & Rhyme Verifier (SPEC-0001 Rev 3).** Parses Prosodic IR (P-IR) and verifies metrical scansion, L1i byte-budget residency (`--isa fixed32\|rvc\|sh4\|vr4300`), and end-rhyme against an embedded stripped CMU Pronouncing Dictionary (IPA rhyme tails). Supports `--allow-slant-coercion`. |
 | **Stage 2** | [`canto-stage2.lisp`](canto-stage2.lisp) | **Direct Prosodic ASM Emitter.** Lowers verified P-IR directly to native assembly for `aarch64`, `riscv64`, and `x86-64` using explicit scalar and pointer register banks. |
 | **Stage 3** | [`canto-stage3.lisp`](canto-stage3.lisp) | **PEG Parser & Lowering.** Implements a minimal PEG parser combinator engine (`parse-canto-dsl`) and lowers surface DSL classes to P-IR (`lower-class-to-pir`). |
 | **Stage 4** | [`canto-stage4.lisp`](canto-stage4.lisp) | **6-Layer Nanopass Compiler Tower.** Defines a stratified class-as-language hierarchy (`define-canto-layer`) with `+`/`-` grammar deltas, per-layer prosody verifiers (`:free-verse`, `:syllabic-count`, `:blank-verse`, `:quatrain`, `:heroic-couplets`, `:machine-code`), and `lower-to` passes. |
-| **Stage 5** | [`canto-stage5.lisp`](canto-stage5.lisp) | **Proof-of-Harmony MIDI Emitter v2.** Implements the compiler-to-music functor, transforming verified P-IR into polyphonic MIDI with consonance certification. |
+| **Stage 5** | [`canto-stage5.lisp`](canto-stage5.lisp) | **Acoustic Binary Attestation MIDI Emitter v3.** Implements the compiler-to-music functor, transforming verified P-IR into polyphonic MIDI with 4-voice vertical Euler Gradus, non-overlapping mordents, and unforced $D_{12}$ Tonnetz attestation (`--verify-seal`). |
 | **LLVM Bridge** | [`canto-llvm-bridge.lisp`](canto-llvm-bridge.lisp) | **LLVM IR to P-IR.** Parses LLVM `.ll` functions, maps opcodes to legalized P-IR (preserving stress classes `da=0` and `DUM=1`), verifies via Stage 1, and emits Stage 5 MIDI. |
 | **Driver** | [`canto-cc.sh`](canto-cc.sh) | **C Compiler Wrapper.** Wraps `clang` (`CANTO_REAL_CC`), extracts LLVM IR, generates per-TU P-IR/MIDI, links multi-TU proofs at `--bpm 112`, and embeds the resulting SMF into a `.canto.harmony` ELF section via `objcopy`. |
 
@@ -26,7 +26,7 @@ Stage 5 defines a structure-preserving mapping from verified P-IR stanzas to con
 
 - **Phonetics $\to$ Tonal Center:** IPA rhyme tails from Stage 1 map to tonic pitch classes in $\mathbb{Z}_{12}$.
 - **Opcode Balance $\to$ Mode:** The ratio of compute to control operations determines Major vs. Minor modality.
-- **Line Signatures $\to$ Neo-Riemannian Tonnetz:** Line-level opcode signatures drive triadic transformations under the $PLR$ group ($P, L, R, D$, and the Hexatonic Pole $H = LPL$, isomorphic to $D_{12}$).
+- **Line Signatures $\to$ Neo-Riemannian Tonnetz:** Line-level opcode and operand digests drive unforced triadic walks in $D_{12} = \langle P, L, R, H \rangle$; BFS computes the minimal resolving seal so untampered code closes ($\partial c = 0$) while tampering breaks cadence resolution ($\partial c \neq 0$).
 - **Control Density $\to$ Pitch-Class Set:** Branch and division density selects a Clough–Douthett Maximally Even Scale $\text{ME}(d, 12)$.
 - **Register Pressure $\to$ Continuo Rhythm:** Register allocation pressure parameterizes Bjorklund/Euclidean rhythms $E(k, 8)$.
 - **Voice Leading $\to$ Counterpoint & Contour:** Melody against bass motion is constrained by a Fuxian Species II parallel fifth/octave veto, while quatrain phrase contours follow a Golden Ratio ($\phi = 0.618$) climax curve.
@@ -50,8 +50,11 @@ sbcl --script canto-stage3.lisp
 # Stage 4: 6-layer nanopass tower + negative tests (with AST trace)
 sbcl --script canto-stage4.lisp --trace
 
-# Stage 5: Proof-of-Harmony MIDI & music-theory tests
-sbcl --script canto-stage5.lisp
+# Stage 5: Acoustic attestation, vertical Gradus & tamper self-test
+sbcl --script canto-stage5.lisp --test
+
+# Stage 5: Emit MIDI proof & verify against a D12 seal vector
+sbcl --script canto-stage5.lisp --pir in.pir -o out.mid --verify-seal "LP"
 ```
 
 ### Compiling to Native Assembly (Stage 2 / Stage 4)

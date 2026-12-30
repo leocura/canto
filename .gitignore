@@ -1,0 +1,13 @@
+# Build & proof artifacts
+*.o
+*.a
+*.ll
+*.s
+*.pir
+*.mid
+a.out
+
+# Local patches & editor backups
+*.patch
+*~
+.DS_Store

@@ -1,4 +1,4 @@
-;;;; canto-stage5.lisp — CANTO Stage 5: Proof-of-Harmony MIDI Emitter v2 (SPEC-0001 Rev 3)
+;;;; canto-stage5.lisp — CANTO Stage 5: Acoustic Binary Attestation MIDI Emitter v3 (SPEC-0001 Rev 3)
 ;;;; Pure ANSI Common Lisp (zero external dependencies; SBCL / CLISP / ECL).
 ;;;;
 ;;;; Compiler-to-Music Functor:

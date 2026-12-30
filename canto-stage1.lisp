@@ -13,6 +13,10 @@
            #:parse-pir
            #:load-rhyme-dict-json
            #:*rhyme-dict*
+           #:*valid-meters*
+           #:op-byte-width
+           #:stanza-byte-size
+           #:isa-cache-line-bytes
            #:run-tests))
 
 (in-package #:canto.stage1)
@@ -445,18 +449,51 @@ and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
                diags))))
     diags))
 
-(defun verify-stanza (stanza &key (allow-slant-coercion nil))
-  "Verify 64B quatrain cap (E0404), metrical scansion (E0401), and rhyme scheme (E0402/E0403/W0104)."
+(defun isa-cache-line-bytes (isa)
+  "Default L1i cache-line byte budget for ISA profile (:fixed32, :rvc, :sh4, :vr4300)."
+  (ecase isa
+    (:fixed32 64)
+    (:rvc     64)
+    (:sh4     32)
+    (:vr4300  32)))
+
+(defun op-byte-width (opcode &key (isa :fixed32))
+  "Instruction byte width for OPCODE under ISA.
+Under :RVC (quantitative meter), unstressed ALU ops (da=0) are 16-bit (2B, 1 mora)
+and stressed Mem/Mul/Branch ops (DUM=1) are 32-bit (4B, 2 morae), so 6-op anapestic
+and dactylic lines are 16B exact (4 lines = 64B). Under :SH4, all ops are 16-bit (2B)."
+  (ecase isa
+    (:fixed32 4)
+    (:vr4300  4)
+    (:sh4     2)
+    (:rvc     (if (eql (opcode-stress opcode) 0) 2 4))))
+
+(defun stanza-byte-size (stanza &key (isa :fixed32))
+  "Compute total encoded byte size and op count of STANZA under ISA."
+  (let ((bytes 0) (ops 0))
+    (dolist (ln (pir-stanza-lines stanza))
+      (dolist (op (pir-line-ops ln))
+        (incf ops)
+        (incf bytes (op-byte-width (pir-op-opcode op) :isa isa))))
+    (values bytes ops)))
+
+(defun verify-stanza (stanza &key (allow-slant-coercion nil) (isa :fixed32) (cache-line-bytes nil))
+  "Verify L1i byte-budget cap (E0404), metrical scansion (E0401), and rhyme scheme (E0402/E0403/W0104)."
   (let* ((name (pir-stanza-name stanza))
          (lines (pir-stanza-lines stanza))
+         (budget (or cache-line-bytes (isa-cache-line-bytes isa)))
          (diags '()))
-    (when (> (length lines) 4)
-      (push (make-diagnostic
-             :severity :error :code "E0404" :name "StanzaCacheSpill"
-             :stanza name :line (pir-line-line-no (fifth lines))
-             :message (format nil "Block has ~D lines (~D ops), exceeding 4-line / 64B L1i cache-line quatrain."
-                              (length lines) (* 4 (length lines))))
-            diags))
+    (multiple-value-bind (total-bytes total-ops) (stanza-byte-size stanza :isa isa)
+      (when (or (> (length lines) 4) (> total-bytes budget))
+        (let ((err-line (pir-line-line-no (if (> (length lines) 4)
+                                              (fifth lines)
+                                              (car (last lines))))))
+          (push (make-diagnostic
+                 :severity :error :code "E0404" :name "StanzaCacheSpill"
+                 :stanza name :line err-line
+                 :message (format nil "Block has ~D lines (~D ops, ~DB), exceeding ~DB L1i cache-line budget (~A)."
+                                  (length lines) total-ops total-bytes budget isa))
+                diags))))
     (loop for ln in lines
           for idx from 0
           do (setf diags (append diags (verify-line-meter name ln idx))))
@@ -464,11 +501,14 @@ and reject adjacent DUM-DUM spondees (E0401) and numeric registers."
       (setf diags (append diags (verify-stanza-rhymes stanza allow-slant-coercion))))
     diags))
 
-(defun verify-pir (text &key (allow-slant-coercion nil))
+(defun verify-pir (text &key (allow-slant-coercion nil) (isa :fixed32) (cache-line-bytes nil))
   "Parse and verify all stanzas in TEXT. Returns (values ok-p diagnostics)."
   (let* ((stanzas (parse-pir text))
          (diags (loop for s in stanzas
-                      append (verify-stanza s :allow-slant-coercion allow-slant-coercion)))
+                      append (verify-stanza s
+                                            :allow-slant-coercion allow-slant-coercion
+                                            :isa isa
+                                            :cache-line-bytes cache-line-bytes)))
          (has-errors (some (lambda (d) (eq (diagnostic-severity d) :error)) diags)))
     (values (not has-errors) diags)))
 
@@ -534,22 +574,48 @@ xor %z, %z, %z       | load %a, [%ptr]        | add %b, %z, 1        | store %b,
 xor %z, %z, %z       | load %a, [%ptr]        | add %b, %z, 1        | store %b, [%bound]
 ")
 
+(defparameter *anapestic-quatrain-pir*
+"; Stanza 8: AnapesticQuatrain (4x6 ops = 96B on fixed32 -> E0404; 64B exact on RVC quantitative meter)
+xor %z, %z, %z | add %a, %z, 1 | load %b, [%ptr] | add %c, %a, 1 | sub %d, %c, 1 | store %d, [%rate]
+xor %z, %z, %z | add %a, %z, 1 | load %b, [%ptr] | add %c, %a, 1 | sub %d, %c, 1 | store %d, [%gate]
+xor %z, %z, %z | add %a, %z, 1 | load %b, [%ptr] | add %c, %a, 1 | sub %d, %c, 1 | store %d, [%cap]
+xor %z, %z, %z | add %a, %z, 1 | load %b, [%ptr] | add %c, %a, 1 | sub %d, %c, 1 | store %d, [%trap]
+")
+
+(defparameter *anapestic-couplet-pir*
+"; Stanza 9: AnapesticCouplet (2x6 ops = 48B <= 64B on fixed32)
+xor %z, %z, %z | add %a, %z, 1 | load %b, [%ptr] | add %c, %a, 1 | sub %d, %c, 1 | store %d, [%rate]
+xor %z, %z, %z | add %a, %z, 1 | load %b, [%ptr] | add %c, %a, 1 | sub %d, %c, 1 | store %d, [%gate]
+")
+
+(defun parse-isa (str)
+  (let ((s (string-downcase str)))
+    (cond
+      ((member s '("fixed32" "aarch64" "riscv64" "mips") :test #'string=) :fixed32)
+      ((member s '("rvc" "thumb2" "quantitative") :test #'string=) :rvc)
+      ((member s '("sh4" "sh2" "dreamcast") :test #'string=) :sh4)
+      ((member s '("vr4300" "n64") :test #'string=) :vr4300)
+      (t (error "Unknown ISA profile: ~A (expected fixed32, rvc, sh4, or vr4300)" str)))))
+
 (defun run-tests ()
   (let ((cases
           (list
-           (list "Spec BurstLimit_Check (ABAB)"    *spec-burst-limit-pir* nil t   nil)
-           (list "Trochaic Inversion + AABB"       *trochaic-aabb-pir*    nil t   nil)
-           (list "E0401 IllegalSpondee"            *spondee-pir*          nil nil "E0401")
-           (list "E0402 UnrhymedOrphan"            *orphan-pir*           nil nil "E0402")
-           (list "E0403 OverrhymedRegister"        *overrhyme-pir*        nil nil "E0403")
-           (list "E0404 StanzaCacheSpill"          *spill-pir*            nil nil "E0404")
-           (list "Slant rejected by default"       *slant-pir*            nil nil "E0402")
-           (list "W0104 SlantRhymeCast allowed"    *slant-pir*            t   t   "W0104")))
+           (list "Spec BurstLimit_Check (ABAB)"       *spec-burst-limit-pir*  nil :fixed32 t   nil)
+           (list "Trochaic Inversion + AABB"          *trochaic-aabb-pir*     nil :fixed32 t   nil)
+           (list "E0401 IllegalSpondee"               *spondee-pir*           nil :fixed32 nil "E0401")
+           (list "E0402 UnrhymedOrphan"               *orphan-pir*            nil :fixed32 nil "E0402")
+           (list "E0403 OverrhymedRegister"           *overrhyme-pir*         nil :fixed32 nil "E0403")
+           (list "E0404 StanzaCacheSpill"             *spill-pir*             nil :fixed32 nil "E0404")
+           (list "Slant rejected by default"          *slant-pir*             nil :fixed32 nil "E0402")
+           (list "W0104 SlantRhymeCast allowed"       *slant-pir*             t   :fixed32 t   "W0104")
+           (list "E0404 6-op quatrain spills fixed32" *anapestic-quatrain-pir* nil :fixed32 nil "E0404")
+           (list "6-op quatrain fits RVC (64B exact)" *anapestic-quatrain-pir* nil :rvc     t   nil)
+           (list "6-op couplet fits fixed32 (48B)"    *anapestic-couplet-pir* nil :fixed32 t   nil)))
         (passed 0))
     (dolist (c cases)
-      (destructuring-bind (label pir allow-slant expect-ok expect-code) c
+      (destructuring-bind (label pir allow-slant isa expect-ok expect-code) c
         (multiple-value-bind (ok diags)
-            (verify-pir pir :allow-slant-coercion allow-slant)
+            (verify-pir pir :allow-slant-coercion allow-slant :isa isa)
           (let ((code-ok (or (null expect-code)
                              (find expect-code diags :key #'diagnostic-code :test #'string=))))
             (if (and (eq (not (null ok)) expect-ok) code-ok)
@@ -573,14 +639,22 @@ xor %z, %z, %z       | load %a, [%ptr]        | add %b, %z, 1        | store %b,
   #-(or sbcl clisp ecl) nil)
 
 (defun main ()
-  (let* ((args (cli-args))
-         (allow-slant (not (null (member "--allow-slant-coercion" args :test #'string=))))
-         (files (remove "--allow-slant-coercion" args :test #'string=)))
+  (let ((args (cli-args))
+        (allow-slant nil)
+        (isa :fixed32)
+        (files '()))
+    (loop while args
+          for a = (pop args)
+          do (cond
+               ((string= a "--allow-slant-coercion") (setf allow-slant t))
+               ((string= a "--isa") (setf isa (parse-isa (pop args))))
+               (t (push a files))))
+    (setf files (nreverse files))
     (if (null files)
         (run-tests)
         (dolist (path files)
           (multiple-value-bind (ok diags)
-              (verify-pir (read-file-string path) :allow-slant-coercion allow-slant)
+              (verify-pir (read-file-string path) :allow-slant-coercion allow-slant :isa isa)
             (dolist (d diags)
               (format t "~A~%" (format-diagnostic d)))
             (format t "~A: ~A~%" path (if ok "OK" "FAILED")))))))

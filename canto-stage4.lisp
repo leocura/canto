@@ -226,12 +226,21 @@ Returns (values active-set abolished-map leakage-errors)."
       (dolist (q (second ast))
         (let ((name (second q))
               (lines (third q)))
-          ;; Enforce 4-line / 64B quatrain cap at Layer 3
-          (when (> (length lines) 4)
-            (push (format nil "[ERROR] E0404 (StanzaCacheSpill) in ~A: TypedOps quatrain has ~D lines (> 4)."
-                          name (length lines))
-                  errors))
-          ;; Enforce Blank Verse meter [0 1 0 1] (or [1 0 0 1] on line 0)
+          ;; Enforce 4-line & L1i byte-budget cap at Layer 3
+          (let* ((isa (or (getf ctx :isa) :fixed32))
+                 (budget (canto.stage1:isa-cache-line-bytes isa))
+                 (total-bytes
+                   (loop for ln in lines
+                         sum (loop for op in (cdr ln)
+                                   for mnem = (let ((s (string-downcase (string (car op)))))
+                                                (if (and (> (length s) 2) (string= s "t-" :end1 2))
+                                                    (subseq s 2) s))
+                                   sum (canto.stage1:op-byte-width mnem :isa isa)))))
+            (when (or (> (length lines) 4) (> total-bytes budget))
+              (push (format nil "[ERROR] E0404 (StanzaCacheSpill) in ~A: TypedOps stanza has ~D lines (~DB > ~DB ~A budget)."
+                            name (length lines) total-bytes budget isa)
+                    errors)))
+          ;; Enforce any spondee-free meter in Stage 1 *valid-meters*
           (loop for ln in lines
                 for idx from 0
                 for stresses = (mapcar (lambda (op) (typed-op-stress (car op))) (cdr ln))
@@ -240,10 +249,9 @@ Returns (values active-set abolished-map leakage-errors)."
                            do (push (format nil "[ERROR] E0401 (IllegalSpondee) in ~A line ~D: adjacent DUM ops ~A."
                                             name (1+ idx) stresses)
                                     errors))
-                   (unless (or (equal stresses '(0 1 0 1))
-                               (and (= idx 0) (equal stresses '(1 0 0 1))))
-                     (push (format nil "[ERROR] E0401 (MetricalMismatch) in ~A line ~D: expected [0 1 0 1], got ~A."
-                                   name (1+ idx) stresses)
+                   (unless (member stresses canto.stage1:*valid-meters* :test #'equal)
+                     (push (format nil "[ERROR] E0401 (MetricalMismatch) in ~A line ~D: expected one of ~A, got ~A."
+                                   name (1+ idx) canto.stage1:*valid-meters* stresses)
                            errors)))))
       (nreverse errors)))
   (:lower-to LinearIR (ast ctx)
