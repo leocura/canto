@@ -11,3 +11,4 @@ a.out
 *.patch
 *~
 .DS_Store
+targets/
