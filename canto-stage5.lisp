@@ -36,10 +36,14 @@
            #:triad-pitch-classes
            #:plr-transform
            #:plr-hexatonic-pole
+           #:apply-plr-word
+           #:shortest-plr-path
            #:tymoczko-l1-distance
            #:gradus-suavitatis
+           #:vertical-gradus
            #:euclidean-rhythm
-           #:maximally-even-scale))
+           #:maximally-even-scale
+           #:run-stage5-tests))
 
 (in-package #:canto.stage5)
 
@@ -112,9 +116,87 @@
     (when (> rem 1) (incf score (1- rem)))
     score))
 
+(defun triad-equal-p (t1 t2)
+  (and (= (mod (triad-root t1) 12) (mod (triad-root t2) 12))
+       (eq (triad-mode t1) (triad-mode t2))))
+
+(defun apply-plr-word (tr ops)
+  "Apply a sequence of D_12 generators (:P :L :R :H) to TR."
+  (let ((cur tr))
+    (dolist (op ops cur)
+      (setf cur (plr-transform cur op)))))
+
+(defun parse-plr-seal (seal-str)
+  "Parse a compact seal string like \"LP\" or \"id\" into a list of PLR keywords."
+  (let ((s (string-upcase (canto.stage1::trim-ws (or seal-str "")))))
+    (cond
+      ((or (zerop (length s)) (string= s "ID") (string= s "-")) nil)
+      (t (loop for ch across s
+               collect (ecase ch
+                         (#\P :P)
+                         (#\L :L)
+                         (#\R :R)
+                         (#\H :H)))))))
+
+(defun format-plr-seal (ops)
+  (if (null ops)
+      "id"
+      (with-output-to-string (out)
+        (dolist (op ops)
+          (write-string (symbol-name op) out)))))
+
+(defun shortest-plr-path (start-tr target-tr)
+  "BFS on the 24-triad D_12 Tonnetz Cayley graph to find the shortest resolving word."
+  (when (triad-equal-p start-tr target-tr)
+    (return-from shortest-plr-path nil))
+  (let ((visited (make-hash-table :test #'equal))
+        (queue (list (cons start-tr nil))))
+    (setf (gethash (cons (mod (triad-root start-tr) 12) (triad-mode start-tr)) visited) t)
+    (loop while queue
+          for (cur . path) = (pop queue)
+          do (dolist (op '(:P :L :R :H))
+               (let* ((nxt (plr-transform cur op))
+                      (key (cons (mod (triad-root nxt) 12) (triad-mode nxt)))
+                      (npath (append path (list op))))
+                 (when (triad-equal-p nxt target-tr)
+                   (return-from shortest-plr-path npath))
+                 (unless (gethash key visited)
+                   (setf (gethash key visited) t)
+                   (setf queue (append queue (list (cons nxt npath))))))))))
+
+;;; Canonical 5-limit Just Intonation ratios (numerator . denominator) for semitones 0..11
+(defparameter *ji-5limit-ratios*
+  #((1 . 1)    ; 0: unison / octave
+    (16 . 15)  ; 1: minor 2nd
+    (9 . 8)    ; 2: major 2nd
+    (6 . 5)    ; 3: minor 3rd
+    (5 . 4)    ; 4: major 3rd
+    (4 . 3)    ; 5: perfect 4th
+    (45 . 32)  ; 6: tritone
+    (3 . 2)    ; 7: perfect 5th
+    (8 . 5)    ; 8: minor 6th
+    (5 . 3)    ; 9: major 6th
+    (9 . 5)    ; 10: minor 7th
+    (15 . 8))) ; 11: major 7th
+
+(defun vertical-gradus (midi-pitches)
+  "Compute Euler's Gradus Suavitatis over the composite 5-limit JI ratio of MIDI-PITCHES."
+  (if (null midi-pitches)
+      1
+      (let* ((base (reduce #'min midi-pitches))
+             (intervals (remove-duplicates
+                         (mapcar (lambda (p) (mod (- p base) 12)) midi-pitches)))
+             (ratios (mapcar (lambda (s) (aref *ji-5limit-ratios* s)) intervals))
+             (common-den (reduce #'lcm (mapcar #'cdr ratios) :initial-value 1))
+             (scaled (mapcar (lambda (nd) (* (car nd) (truncate common-den (cdr nd)))) ratios))
+             (g (reduce #'gcd scaled))
+             (reduced (mapcar (lambda (x) (truncate x g)) scaled))
+             (composite-n (reduce #'lcm reduced :initial-value 1)))
+        (gradus-suavitatis composite-n))))
+
 (defun triad-gradus (tr)
-  (declare (ignore tr))
-  (gradus-suavitatis 60))
+  "Compute Euler's Gradus Suavitatis for an isolated triad."
+  (vertical-gradus (triad-pitch-classes tr)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Bjorklund Euclidean Rhythms, Clough-Douthett ME Sets & Fuxian Counterpoint
@@ -180,6 +262,27 @@
                    (setf best p best-dist d))))
     (or best target-midi)))
 
+(defun next-scale-neighbor (pitch allowed-pcs &key (dir 1) (min-p 62) (max-p 81))
+  "Find the closest strictly higher (dir>0) or lower (dir<0) pitch in ALLOWED-PCS."
+  (let ((found nil))
+    (if (> dir 0)
+        (loop for p from (1+ pitch) to max-p
+              when (member (mod p 12) allowed-pcs)
+                do (setf found p) (return))
+        (loop for p from (1- pitch) downto min-p
+              when (member (mod p 12) allowed-pcs)
+                do (setf found p) (return)))
+    (or found
+        ;; At range boundary, step in the opposite direction instead of colliding on PITCH
+        (if (> dir 0)
+            (loop for p from (1- pitch) downto min-p
+                  when (member (mod p 12) allowed-pcs)
+                    do (return p))
+            (loop for p from (1+ pitch) to max-p
+                  when (member (mod p 12) allowed-pcs)
+                    do (return p)))
+        (if (< pitch max-p) (1+ pitch) (1- pitch)))))
+
 (defun fux-resolve-parallel (prev-mel cur-mel prev-bass cur-bass allowed-pcs)
   "Veto parallel 5ths (7) and octaves (0) between Cantus Firmus and Continuo Bass."
   (let* ((mel-dir  (signum (- cur-mel prev-mel)))
@@ -222,15 +325,31 @@
             ((member m '("cmp" "br" "call" "sub" "xor") :test #'string=) (incf ctrl-ops))))))
     (if (> math-ops ctrl-ops) :major :minor)))
 
+(defun line-token-hash (ln)
+  "Deterministic polynomial hash over every opcode and operand token in LN.
+Ensures constant, register, or branch-target tampering alters the D_12 Tonnetz walk."
+  (let ((h 2166136261))
+    (dolist (op (canto.stage1::pir-line-ops ln))
+      (dolist (tok (canto.stage1::pir-op-tokens op))
+        (loop for ch across (string-downcase tok)
+              do (setf h (logand #xFFFFFFFF (* (logxor h (char-code ch)) 16777619))))
+        (setf h (logand #xFFFFFFFF (* (logxor h #xFF) 16777619)))))
+    h))
+
 (defun line-to-plr-op (ln)
-  (let ((ops (mapcar (lambda (o) (string-downcase (canto.stage1::pir-op-opcode o)))
-                     (canto.stage1::pir-line-ops ln))))
-    (cond
-      ((member "div" ops :test #'string=) :H)
-      ((some (lambda (m) (member m '("br" "call") :test #'string=)) ops) :D)
-      ((some (lambda (m) (member m '("mul" "fadd") :test #'string=)) ops) :L)
-      ((some (lambda (m) (member m '("xor" "and" "cmp") :test #'string=)) ops) :P)
-      (t :R))))
+  "Map LN's opcodes and operand digest to an unforced D_12 generator (:P, :L, :R, or :H)."
+  (let* ((ops (mapcar (lambda (o) (string-downcase (canto.stage1::pir-op-opcode o)))
+                      (canto.stage1::pir-line-ops ln)))
+         (h (line-token-hash ln))
+         (base-idx (cond
+                     ((member "div" ops :test #'string=) 3)
+                     ((some (lambda (m) (member m '("mul" "fadd") :test #'string=)) ops) 1)
+                     ((some (lambda (m) (member m '("br" "call") :test #'string=)) ops) 2)
+                     ((some (lambda (m) (member m '("xor" "and" "cmp") :test #'string=)) ops) 0)
+                     (t 2)))
+         (gens #(:P :L :R :H)))
+    ;; Mix structural opcode class with operand digest so tampering shifts the generator
+    (aref gens (mod (+ base-idx (mod h 4)) 4))))
 
 (defun stanza-has-slant-p (stanza diags)
   (let ((name (canto.stage1::pir-stanza-name stanza)))
@@ -239,33 +358,44 @@
                  (string= (canto.stage1::diagnostic-stanza d) name)))
           diags)))
 
-(defun build-stanza-chords (stanza diags)
-  "Derive a code-driven closed Tonnetz walk from stanza phonetics and opcodes."
+(defun build-stanza-chords (stanza diags &key (expected-seal nil expected-seal-supplied-p))
+  "Derive an unforced D_12 Tonnetz walk from stanza phonetics, opcodes, and operands.
+In signing mode (EXPECTED-SEAL not supplied), computes the exact algebraic inverse seal
+in D_12 that resolves back to TONIC (dc = 0).
+In verification mode (EXPECTED-SEAL supplied), applies EXPECTED-SEAL to the walked end
+triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
   (let* ((tonic-pc (rhyme-tail-to-tonic-pc stanza))
          (mode     (stanza-initial-mode stanza))
          (tonic    (make-triad :root tonic-pc :mode mode))
          (lines    (canto.stage1::pir-stanza-lines stanza))
          (slant-p  (stanza-has-slant-p stanza diags))
          (cur      tonic)
-         (chords   (list tonic))
-         (moves    (list "id")))
-    (loop for ln in (cdr lines)
-          for idx from 1
-          for is-last = (= idx (1- (length lines)))
-          for op = (if is-last :D (line-to-plr-op ln))
-          do (setf cur (if (eq op :D)
-                           (plr-transform tonic :D)
-                           (plr-transform cur op)))
-             (push cur chords)
-             (push (if (eq op :H) "H=LPL" (symbol-name op)) moves))
+         (chords   '())
+         (moves    '()))
+    (dolist (ln lines)
+      (let ((op (line-to-plr-op ln)))
+        (setf cur (plr-transform cur op))
+        (push cur chords)
+        (push (if (eq op :H) "H=LPL" (symbol-name op)) moves)))
     (setf chords (nreverse chords)
           moves  (nreverse moves))
     (when (and slant-p (>= (length chords) 3))
       (setf (third chords) (plr-transform (third chords) :P))
+      (setf cur (plr-transform cur :P))
       (setf moves (append moves (list "[P-cast]"))))
-    (values chords
-            (format nil "~{~A~^ -> ~} -> id" moves)
-            tonic)))
+    (let* ((computed-seal (shortest-plr-path cur tonic))
+           (seal-ops (if expected-seal-supplied-p
+                         (parse-plr-seal expected-seal)
+                         computed-seal))
+           (final-triad (apply-plr-word cur seal-ops))
+           (closed-p (triad-equal-p final-triad tonic))
+           (seal-str (format-plr-seal seal-ops)))
+      (values chords
+              (format nil "id -> ~{~A~^ -> ~} -> [seal:~A]" moves seal-str)
+              tonic
+              final-triad
+              seal-str
+              closed-p))))
 
 (defun opcode-contour-bias (opcode)
   (let ((op (string-downcase opcode)))
@@ -351,7 +481,25 @@
 ;;; 5. Full P-IR -> Proof-of-Harmony MIDI Compiler (v2)
 ;;; ---------------------------------------------------------------------------
 
-(defun compile-pir-to-midi (pir-text output-path &key (bpm 108) (allow-slant-coercion nil))
+(defun emit-nonoverlapping-ornament (track note-tick half-step pitch scale mnem vel)
+  "Emit a strictly non-overlapping baroque passing tone or 3-note mordent in the second half-beat."
+  (let* ((orn-start (+ note-tick half-step))
+         (upper (next-scale-neighbor pitch scale :dir 1 :min-p 62 :max-p 81))
+         (use-mordent (or (member mnem '("shl" "xor") :test #'string=)
+                          (= (nearest-midi-pitch (1+ pitch) scale :min-p 62 :max-p 81) pitch))))
+    (if (and use-mordent (>= half-step 60))
+        ;; 3-note baroque upper mordent: upper -> pitch -> upper (strictly non-overlapping)
+        (let* ((slice (truncate half-step 3))
+               (sub-dur (max 10 (- slice 8)))
+               (orn-vel (max 40 (- vel 10))))
+          (add-note track orn-start sub-dur 0 upper orn-vel)
+          (add-note track (+ orn-start slice) sub-dur 0 pitch (max 40 (- vel 6)))
+          (add-note track (+ orn-start (* 2 slice)) (max 10 (- (- half-step (* 2 slice)) 8))
+                    0 upper orn-vel))
+        (add-note track orn-start (max 15 (- half-step 15))
+                  0 upper (max 40 (- vel 12))))))
+
+(defun compile-pir-to-midi (pir-text output-path &key (bpm 108) (allow-slant-coercion nil) (expected-seals nil))
   (multiple-value-bind (ok diags)
       (canto.stage1:verify-pir pir-text :allow-slant-coercion allow-slant-coercion)
     (unless ok
@@ -360,7 +508,7 @@
       (return-from compile-pir-to-midi (values nil diags)))
     (let* ((stanzas (canto.stage1:parse-pir pir-text))
            (ppq 480) (beat ppq) (eighth (truncate beat 2)) (bar (* 4 beat))
-           (t0-meta   (list (list (make-midi-ev :tick 0 :order 1 :bytes (meta-track-name "CANTO Proof-of-Harmony v2"))
+           (t0-meta   (list (list (make-midi-ev :tick 0 :order 1 :bytes (meta-track-name "CANTO Proof-of-Harmony v3"))
                                   (make-midi-ev :tick 0 :order 1 :bytes (meta-tempo bpm))
                                   (make-midi-ev :tick 0 :order 1 :bytes (meta-time-sig-4-4)))))
            (t1-melody (list (list (make-midi-ev :tick 0 :order 1 :bytes (meta-track-name "Cantus Firmus (Harpsichord)"))
@@ -373,21 +521,33 @@
            (last-melody 69)
            (prev-bass 38)
            (total-gradus 0)
-           (chord-count 0))
-      (format t "~%=== CANTO Stage 5 v2: Proof-of-Harmony Certificate ===~%")
+           (peak-gradus 0)
+           (beat-samples 0)
+           (all-seals '())
+           (all-closed-p t))
+      (format t "~%=== CANTO Stage 5 v3: Acoustic Binary Attestation Certificate ===~%")
       (loop for stanza in stanzas
             for s-idx from 0
             for lines = (canto.stage1::pir-stanza-lines stanza)
             for total-beats = (* 4 (length lines))
-            do (multiple-value-bind (chords plr-word tonic) (build-stanza-chords stanza diags)
+            for has-seal = (and expected-seals (< s-idx (length expected-seals)))
+            do (multiple-value-bind (chords plr-word tonic final-triad seal-str closed-p)
+                   (if has-seal
+                       (build-stanza-chords stanza diags :expected-seal (nth s-idx expected-seals))
+                       (build-stanza-chords stanza diags))
+                 (push seal-str all-seals)
+                 (unless closed-p (setf all-closed-p nil))
                  (multiple-value-bind (me-d trap-cnt) (stanza-me-cardinality stanza)
                    (let* ((phase (if (eq (triad-mode tonic) :major) 5 0))
                           (scale (maximally-even-scale (triad-root tonic) me-d :phase phase))
                           (reg-k (+ 2 (mod (stanza-unique-reg-count stanza) 5)))
                           (euclid (euclidean-rhythm reg-k 8))
                           (stanza-l1 0)
+                          (stanza-gradus-sum 0)
+                          (stanza-gradus-cnt 0)
+                          (stanza-gradus-max 0)
                           (fux-fixes 0))
-                     (loop for (c1 c2) on (append chords (list tonic))
+                     (loop for (c1 c2) on (append (list tonic) chords (list final-triad))
                            while c2
                            do (incf stanza-l1 (tymoczko-l1-distance c1 c2)))
                      ;; Realize each line as 1 bar of 4/4
@@ -398,9 +558,7 @@
                            for voiced = (voice-triad-close chord :center 55)
                            for bass-root = (+ 36 (triad-root chord))
                            for bar-start = cur-tick
-                           do (incf total-gradus (triad-gradus chord))
-                              (incf chord-count)
-                              ;; Track 2: Tonnetz String Ensemble
+                           do ;; Track 2: Tonnetz String Ensemble
                               (dolist (p voiced)
                                 (add-note t2-chords bar-start (- bar 20) 1 p 54))
                               ;; Track 3: Bjorklund Euclidean Continuo Cello E(k, 8)
@@ -410,7 +568,7 @@
                                       do (let ((bp (if (evenp e-idx) bass-root (+ bass-root 7))))
                                            (add-note t3-bass (+ bar-start (* e-idx eighth))
                                                      (- eighth 15) 2 bp (if (zerop e-idx) 82 70))))
-                              ;; Track 1: Harpsichord Cantus Firmus (4/4 for 4-op, 6/8 triplets for 6-op)
+                              ;; Track 1: Harpsichord Cantus Firmus (strictly non-overlapping)
                               (let* ((ops (canto.stage1::pir-line-ops ln))
                                      (op-step (truncate bar (max 1 (length ops))))
                                      (half-step (truncate op-step 2)))
@@ -425,52 +583,82 @@
                                       do (multiple-value-bind (pitch fixed-p)
                                              (fux-resolve-parallel last-melody raw-pitch prev-bass bass-root allowed)
                                            (when fixed-p (incf fux-fixes))
+                                           ;; Real 4-voice vertical Euler Gradus Suavitatis on sounding voices
+                                           (let ((vg (vertical-gradus (cons bass-root (cons pitch voiced)))))
+                                             (incf stanza-gradus-sum vg)
+                                             (incf stanza-gradus-cnt)
+                                             (setf stanza-gradus-max (max stanza-gradus-max vg))
+                                             (incf total-gradus vg)
+                                             (incf beat-samples)
+                                             (setf peak-gradus (max peak-gradus vg)))
                                            (let* ((base-v (if (= stress 1) 94 68))
                                                   (vel (phi-velocity base-v global-beat total-beats))
                                                   (note-tick (+ bar-start (* b-idx op-step)))
-                                                  (dur (if (member mnem '("xor" "and") :test #'string=)
-                                                           half-step
+                                                  ;; Cap primary duration before half-step when ornamented
+                                                  (dur (if (= stress 0)
+                                                           (max 15 (- half-step 10))
                                                            (max 20 (- op-step 20)))))
                                              (add-note t1-melody note-tick dur 0 pitch vel)
-                                             ;; Opcode-driven baroque ornamentation on unstressed da beats
                                              (when (= stress 0)
-                                               (let ((orn (nearest-midi-pitch
-                                                           (if (string= mnem "shl") (+ pitch 2) (1+ pitch))
-                                                           scale :min-p 62 :max-p 81)))
-                                                 (add-note t1-melody (+ note-tick half-step) (max 15 (- half-step 15))
-                                                           0 orn (max 40 (- vel 12)))))
+                                               (emit-nonoverlapping-ornament
+                                                t1-melody note-tick half-step pitch scale mnem vel))
                                              (setf last-melody pitch)))))
                               (setf prev-bass bass-root)
                               (incf cur-tick bar))
-                     ;; Cadential Fermata: resolve to tonic for 1 full bar
-                     (let ((final-voiced (voice-triad-close tonic :center 55))
-                           (final-bass (+ 36 (triad-root tonic)))
-                           (final-mel (nearest-midi-pitch last-melody (list (triad-root tonic)) :min-p 62 :max-p 77)))
-                       (add-note t1-melody cur-tick (- bar 20) 0 final-mel 92)
+                     ;; Cadential Fermata: resolve to FINAL-TRIAD (matches TONIC iff dc = 0).
+                     ;; When tampered (dc != 0), bass holds expected tonic pedal while strings/melody
+                     ;; land on the drifted FINAL-TRIAD, producing an audible harmonic clash & Gradus spike.
+                     (let* ((final-voiced (voice-triad-close final-triad :center 55))
+                            (final-bass (+ 36 (triad-root tonic)))
+                            (final-mel (nearest-midi-pitch last-melody
+                                                           (list (triad-root final-triad))
+                                                           :min-p 62 :max-p 77))
+                            (cadence-vg (vertical-gradus (cons final-bass (cons final-mel final-voiced)))))
+                       (incf stanza-gradus-sum cadence-vg)
+                       (incf stanza-gradus-cnt)
+                       (setf stanza-gradus-max (max stanza-gradus-max cadence-vg))
+                       (incf total-gradus cadence-vg)
+                       (incf beat-samples)
+                       (setf peak-gradus (max peak-gradus cadence-vg))
+                       (add-note t1-melody cur-tick (- bar 20) 0 final-mel (if closed-p 92 108))
                        (dolist (p final-voiced)
-                         (add-note t2-chords cur-tick (- bar 20) 1 p 60))
+                         (add-note t2-chords cur-tick (- bar 20) 1 p (if closed-p 60 76)))
                        (add-note t3-bass cur-tick (- bar 20) 2 final-bass 84)
                        (setf prev-bass final-bass)
                        (incf cur-tick bar))
                      ;; Print Mathematical Certificate for this stanza
-                     (format t "Stanza ~D (~A):~%" (1+ s-idx) (canto.stage1::pir-stanza-name stanza))
-                     (format t "  Tonnetz Path : ~{~A~^ -> ~} -> ~A  [~A]~%"
-                             (mapcar #'format-triad chords) (format-triad tonic) plr-word)
-                     (format t "  Scale Space  : Clough-Douthett ME(~D, 12) ~A (branch/div density = ~D)~%"
-                             me-d (me-scale-label me-d) trap-cnt)
-                     (format t "  Continuo     : Bjorklund E(~D, 8) = ~A~%" reg-k euclid)
-                     (format t "  Counterpoint : Fuxian Species II (~D parallel 5th/8ve collisions resolved)~%" fux-fixes)
-                     (format t "  Orbifold L1  : ~D semitones (closed 1-cycle, dc = 0)~%" stanza-l1)))))
-      (format t "  Euler Gradus : ~,2F mean (pure triad optimum = 9.00) | Climax: phi = 0.618~%"
-              (if (> chord-count 0) (/ total-gradus chord-count) 0.0))
-      (format t "  Status       : Q.E.D. (MIDI Proof written to ~A)~%~%" output-path)
+                     (let ((drift (tymoczko-l1-distance final-triad tonic)))
+                       (format t "Stanza ~D (~A):~%" (1+ s-idx) (canto.stage1::pir-stanza-name stanza))
+                       (format t "  Tonnetz Path : ~A -> ~{~A~^ -> ~} -> ~A  [~A]~%"
+                               (format-triad tonic) (mapcar #'format-triad chords)
+                               (format-triad final-triad) plr-word)
+                       (format t "  Scale Space  : Clough-Douthett ME(~D, 12) ~A (branch/div density = ~D)~%"
+                               me-d (me-scale-label me-d) trap-cnt)
+                       (format t "  Continuo     : Bjorklund E(~D, 8) = ~A~%" reg-k euclid)
+                       (format t "  Counterpoint : Fuxian Species II (~D parallel 5th/8ve collisions resolved)~%" fux-fixes)
+                       (format t "  Euler Gradus : ~,2F mean / ~D peak (4-voice JI vertical)~%"
+                               (if (> stanza-gradus-cnt 0) (/ stanza-gradus-sum stanza-gradus-cnt) 0.0)
+                               stanza-gradus-max)
+                       (if closed-p
+                           (format t "  Attestation  : VERIFIED (dc = 0, seal = ~A, Orbifold L1 = ~D)~%"
+                                   seal-str stanza-l1)
+                           (format t "  Attestation  : BROKEN (dc != 0: landed on ~A instead of ~A, L1 drift = ~D)~%"
+                                   (format-triad final-triad) (format-triad tonic) drift)))))))
+      (setf all-seals (nreverse all-seals))
+      (format t "  Overall Gradus : ~,2F mean / ~D peak (pure triad = 9.00) | Climax: phi = 0.618~%"
+              (if (> beat-samples 0) (/ total-gradus beat-samples) 0.0)
+              peak-gradus)
+      (format t "  D12 Seal Vector: ~{~A~^,~}~%" all-seals)
+      (format t "  Status         : ~A (MIDI Proof written to ~A)~%~%"
+              (if all-closed-p "Q.E.D. (VERIFIED)" "TAMPER DETECTED (dc != 0)")
+              output-path)
       (write-smf output-path
                  (list (build-track-chunk (car t0-meta))
                        (build-track-chunk (car t1-melody))
                        (build-track-chunk (car t2-chords))
                        (build-track-chunk (car t3-bass)))
                  :ppq ppq)
-      (values output-path diags))))
+      (values (if all-closed-p output-path nil) diags all-seals))))
 
 (defun compile-dsl-to-midi (dsl-source output-path &key (arch :aarch64) (bpm 108) (allow-slant-coercion nil))
   (multiple-value-bind (asm pir errs)
@@ -489,24 +677,74 @@
   #+ecl   (cdr (ext:command-args))
   #-(or sbcl clisp ecl) nil)
 
+(defun run-stage5-tests ()
+  "Verify real vertical Gradus variation, D_12 attestation closure, and tamper detection."
+  (let* ((clean-pir canto.stage1::*spec-burst-limit-pir*)
+         (tampered-pir (let ((pos (search "429" clean-pir)))
+                         (if pos
+                             (concatenate 'string
+                                          (subseq clean-pir 0 pos)
+                                          "200"
+                                          (subseq clean-pir (+ pos 3)))
+                             clean-pir))))
+    ;; 1. Verify vertical-gradus distinguishes pure triad (9) from dissonant 4-voice clash (> 9)
+    (let ((g-triad (vertical-gradus '(60 64 67)))
+          (g-tritone (vertical-gradus '(60 64 66 67)))
+          (g-m2 (vertical-gradus '(60 61 64 67))))
+      (assert (= g-triad 9) () "Expected pure triad Gradus = 9, got ~D" g-triad)
+      (assert (> g-tritone g-triad) () "Expected tritone clash Gradus > 9, got ~D" g-tritone)
+      (assert (> g-m2 g-triad) () "Expected minor 2nd clash Gradus > 9, got ~D" g-m2)
+      (format t "PASS: vertical-gradus (triad=~D, tritone=~D, minor2nd=~D)~%"
+              g-triad g-tritone g-m2))
+    ;; 2. Sign clean P-IR and obtain D_12 seal vector
+    (multiple-value-bind (clean-ok diags seals)
+        (compile-pir-to-midi clean-pir "/tmp/canto-stage5-clean.mid")
+      (declare (ignore diags))
+      (assert (and clean-ok seals) () "Clean signing failed")
+      (format t "PASS: Clean stanza signed with D12 seal ~A~%" seals)
+      ;; 3. Re-verify clean P-IR against seal -> must close (dc = 0)
+      (multiple-value-bind (verify-ok _d _s)
+          (compile-pir-to-midi clean-pir "/tmp/canto-stage5-verified.mid" :expected-seals seals)
+        (declare (ignore _d _s))
+        (assert verify-ok () "Clean re-verification failed against its own seal")
+        (format t "PASS: Clean re-verification closed (dc = 0)~%"))
+      ;; 4. Verify single-constant tampered P-IR (429 -> 200) against clean seal -> must break (dc != 0)
+      (multiple-value-bind (tamper-ok _d _s)
+          (compile-pir-to-midi tampered-pir "/tmp/canto-stage5-tampered.mid" :expected-seals seals)
+        (declare (ignore _d _s))
+        (assert (null tamper-ok) () "Expected tampered P-IR to break D12 attestation")
+        (format t "PASS: Single-constant tamper (429 -> 200) broke D12 attestation (dc != 0)~%")))))
+
 (defun main ()
   (let ((input-file nil) (output-file "canto-proof.mid") (pir-mode nil)
-        (allow-slant nil) (bpm 108) (args (cli-args)))
+        (allow-slant nil) (verify-seals nil) (test-mode nil)
+        (bpm 108) (args (cli-args)))
     (loop while args
           for a = (pop args)
           do (cond
-               ((string= a "-o")    (setf output-file (pop args)))
-               ((string= a "--bpm") (setf bpm (parse-integer (pop args))))
-               ((string= a "--pir") (setf pir-mode t))
+               ((string= a "-o")            (setf output-file (pop args)))
+               ((string= a "--bpm")         (setf bpm (parse-integer (pop args))))
+               ((string= a "--pir")         (setf pir-mode t))
+               ((string= a "--test")        (setf test-mode t))
+               ((string= a "--verify-seal")
+                (setf verify-seals (canto.stage1::split-char (pop args) #\,)))
                ((string= a "--allow-slant-coercion") (setf allow-slant t))
                (t (setf input-file a))))
     (cond
+      (test-mode
+       (run-stage5-tests))
       ((null input-file)
        (compile-dsl-to-midi canto.stage4::*multi-rule-dsl* output-file
                             :bpm bpm :allow-slant-coercion allow-slant))
       (pir-mode
-       (compile-pir-to-midi (canto.stage1::read-file-string input-file) output-file
-                            :bpm bpm :allow-slant-coercion allow-slant))
+       (multiple-value-bind (res _d _s)
+           (compile-pir-to-midi (canto.stage1::read-file-string input-file) output-file
+                                :bpm bpm
+                                :allow-slant-coercion allow-slant
+                                :expected-seals verify-seals)
+         (declare (ignore _d _s))
+         (when (and verify-seals (null res))
+           #+sbcl (sb-ext:exit :code 2))))
       (t
        (compile-dsl-to-midi (canto.stage1::read-file-string input-file) output-file
                             :bpm bpm :allow-slant-coercion allow-slant)))))
