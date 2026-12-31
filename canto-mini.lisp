@@ -32,8 +32,6 @@
                                      (null (cdr form)))
                            do (eval form)))))))
     (unless (find-package '#:canto.stage1) (load-without-main "canto-stage1.lisp"))
-    (unless (find-package '#:canto.stage2) (load-without-main "canto-stage2.lisp"))
-    (unless (find-package '#:canto.stage3) (load-without-main "canto-stage3.lisp"))
     (unless (find-package '#:canto.stage4) (load-without-main "canto-stage4.lisp"))
     (unless (find-package '#:canto.stage5) (load-without-main "canto-stage5.lisp"))))
 
@@ -779,7 +777,7 @@
 (defun op-stress (kind)
   "Map CFG op keyword to prosodic stress: 0 (unstressed ALU) or 1 (stressed MEM/MUL/CALL/CTRL)."
   (ecase kind
-    ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :neg :bitnot
+    ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :neg :bitnot :bswap64
       :add :sub :and :or :xor :shl :shr :rol :cmp :pad-alu) 0)
     ((:load-idx :store-idx :load-off :store-off :load-global :store-global :memcpy :memzero
       :mul :div :mod :call :call-indirect :va-start :va-arg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
@@ -787,7 +785,7 @@
 (defun op-pir-mnemonic (kind)
   (ecase kind
     ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast) "mov")
-    ((:neg :bitnot) "xor")
+    ((:neg :bitnot :bswap64) "xor")
     (:add "add") (:sub "sub") (:mul "mul") (:div "div") (:mod "mod")
     (:and "and") (:or  "or")  (:xor "xor") (:shl "shl") (:shr "shr") (:rol "rol")
     (:cmp "cmp")
@@ -1045,6 +1043,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
        (let ((finfo (gethash (second expr) (mod-env-fns (cfg-builder-env cb)))))
          (if finfo (second finfo) '(:i32))))
       (t-va-start '(:i32))
+      (t-va-copy '(:i32))
       (t-va-arg (second expr))
       (t-call-indirect
        (let ((fty (infer-expr-type cb (second expr))))
@@ -1061,10 +1060,11 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
       (t-comma
        (infer-expr-type cb (third expr)))
       (t-unary
-       (if (eq (second expr) :not)
-           '(:i32)
-           (let ((it (infer-expr-type cb (third expr))))
-             (if (type-64-p it) it '(:i32)))))
+       (cond
+         ((eq (second expr) :not) '(:i32))
+         ((eq (second expr) :bswap64) '(:u64))
+         (t (let ((it (infer-expr-type cb (third expr))))
+              (if (type-64-p it) it '(:i32))))))
       ((t-pre-inc t-post-inc)
        (infer-expr-type cb (third expr)))
       (t-assign
@@ -1430,6 +1430,13 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
               (dst    (cb-fresh-temp cb)))
          (cb-emit cb `(cfg-op :va-start ,dst ,ap-reg ,(cfg-builder-num-params cb)))
          dst))
+      (t-va-copy
+       (let* ((dst-ap (lower-expr-to-cfg cb (second expr)))
+              (src-ap (lower-expr-to-cfg cb (third expr)))
+              (res    (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :memcpy ,dst-ap ,src-ap 24))
+         (cb-emit cb `(cfg-op :mov ,res 0))
+         res))
       (t-va-arg
        (let* ((ap-reg (lower-expr-to-cfg cb (third expr)))
               (dst    (cb-fresh-temp cb)))
@@ -1502,7 +1509,8 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
          (ecase op
            (:not    (cb-emit cb `(cfg-op :cmp ,dst :eq ,val 0 ,w 0)))
            (:neg    (cb-emit cb `(cfg-op :neg ,dst ,val ,w)))
-           (:bitnot (cb-emit cb `(cfg-op :bitnot ,dst ,val ,w))))
+           (:bitnot  (cb-emit cb `(cfg-op :bitnot ,dst ,val ,w)))
+           (:bswap64 (cb-emit cb `(cfg-op :bswap64 ,dst ,val))))
          dst))
       ((t-pre-inc t-post-inc)
        (let* ((post-p (eq (car expr) 't-post-inc))
@@ -1835,7 +1843,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
          (:lea-global    (format nil "mov ~A, %g_~A" dst (first args)))
          (:lea-fn        (format nil "mov ~A, %fn_~A" dst (first args)))
          (:lea-str       (format nil "mov ~A, %str" dst))
-         ((:neg :bitnot) (format nil "xor ~A, ~A, %zero" dst (first args)))
+         ((:neg :bitnot :bswap64) (format nil "xor ~A, ~A, %zero" dst (first args)))
          (:cmp           (format nil "cmp ~A, ~A, ~A" dst (second args) (third args)))
          (:load-idx      (format nil "load ~A, [~A]" dst (first args)))
          (:load-off      (format nil "load ~A, [~A]" dst (first args)))
@@ -2231,6 +2239,9 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                     (progn
                                       (emit-load-32 (first args) "%eax")
                                       (format out "    notl %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:bswap64
+                                (emit-load-64 (first args) "%rax")
+                                (format out "    bswapq %rax~%    movq %rax, ~A~%" (slot-ref dst)))
                                (:add
                                 (if (eql (third args) 8)
                                     (progn
@@ -2494,6 +2505,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
     (mini-var         `(t-var ,(second expr)))
     (mini-cast        `(t-cast ,(second expr) ,(rewrite-surface-expr (third expr))))
     (mini-va-start    `(t-va-start ,(rewrite-surface-expr (second expr))))
+    (mini-va-copy     `(t-va-copy ,(rewrite-surface-expr (second expr)) ,(rewrite-surface-expr (third expr))))
     (mini-va-arg      `(t-va-arg ,(second expr) ,(rewrite-surface-expr (third expr))))
     (mini-addr        `(t-addr ,(rewrite-surface-expr (second expr))))
     (mini-deref       `(t-deref ,(rewrite-surface-expr (second expr))))
@@ -2581,6 +2593,9 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
        (setf errors (check-scope-expr a scope globals fns fn-name errors))))
     ((mini-addr mini-deref mini-field-ptr mini-field-val mini-sizeof-expr mini-va-start)
      (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors)))
+    (mini-va-copy
+     (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors))
+     (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors)))
     (mini-va-arg
      (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors)))
     ((mini-cast mini-unary mini-pre-inc mini-post-inc)
@@ -2803,7 +2818,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
               t-binop t-land t-lor t-ternary t-comma t-unary t-pre-inc t-post-inc
               t-assign t-compound-assign t-cast t-init-list
               t-index t-field-ptr t-field-val t-addr t-deref
-              t-call t-call-indirect t-va-start t-va-arg t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
+              t-call t-call-indirect t-va-start t-va-copy t-va-arg t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
   (:verify (ast ctx)
     (declare (ignore ast ctx))
     nil)
@@ -2845,7 +2860,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
               mini-return mini-binop mini-land mini-lor mini-ternary mini-comma mini-unary
               mini-pre-inc mini-post-inc mini-assign mini-compound-assign mini-cast mini-init-list
               mini-index mini-field-ptr mini-field-val mini-addr mini-deref
-              mini-call mini-call-indirect mini-va-start mini-va-arg mini-fn-ref mini-sizeof mini-sizeof-expr
+              mini-call mini-call-indirect mini-va-start mini-va-copy mini-va-arg mini-fn-ref mini-sizeof mini-sizeof-expr
               mini-str mini-var mini-lit))
   (:verify (ast ctx)
     (declare (ignore ctx))

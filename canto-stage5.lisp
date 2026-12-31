@@ -24,15 +24,11 @@
                                      (string= (symbol-name (car form)) "MAIN")
                                      (null (cdr form)))
                            do (eval form)))))))
-    (unless (find-package '#:canto.stage1) (load-without-main "canto-stage1.lisp"))
-    (unless (find-package '#:canto.stage2) (load-without-main "canto-stage2.lisp"))
-    (unless (find-package '#:canto.stage3) (load-without-main "canto-stage3.lisp"))
-    (unless (find-package '#:canto.stage4) (load-without-main "canto-stage4.lisp"))))
+    (unless (find-package '#:canto.stage1) (load-without-main "canto-stage1.lisp"))))
 
 (defpackage #:canto.stage5
   (:use #:cl)
   (:export #:compile-pir-to-midi
-           #:compile-dsl-to-midi
            #:triad-pitch-classes
            #:plr-transform
            #:plr-hexatonic-pole
@@ -698,17 +694,6 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
                  :ppq ppq)
       (values (if all-closed-p output-path nil) diags all-seals))))
 
-(defun compile-dsl-to-midi (dsl-source output-path &key (arch :aarch64) (bpm 108) (allow-slant-coercion nil))
-  (multiple-value-bind (asm pir errs)
-      (canto.stage4:compile-dsl-through-tower dsl-source
-                                              :arch arch
-                                              :allow-slant-coercion allow-slant-coercion)
-    (declare (ignore asm))
-    (when errs
-      (dolist (e errs) (format *error-output* "~A~%" e))
-      (return-from compile-dsl-to-midi (values nil errs)))
-    (compile-pir-to-midi pir output-path :bpm bpm :allow-slant-coercion allow-slant-coercion)))
-
 (defun cli-args ()
   #+sbcl  (cdr sb-ext:*posix-argv*)
   #+clisp ext:*args*
@@ -797,9 +782,10 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
       (test-mode
        (run-stage5-tests))
       ((null input-file)
-       (compile-dsl-to-midi canto.stage4::*multi-rule-dsl* output-file
-                            :bpm bpm :allow-slant-coercion allow-slant))
-      (pir-mode
+       (compile-pir-to-midi canto.stage1::*spec-burst-limit-pir* output-file
+                            :bpm bpm :allow-slant-coercion allow-slant :isa isa))
+      (t
+       (when pir-mode nil)
        (multiple-value-bind (res _d _s)
            (compile-pir-to-midi (canto.stage1::read-file-string input-file) output-file
                                 :bpm bpm
@@ -810,9 +796,6 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
          (when (and verify-seals (null res))
            #+sbcl (sb-ext:exit :code 2)
            #+clisp (ext:exit 2)
-           #+ecl (ext:quit 2))))
-      (t
-       (compile-dsl-to-midi (canto.stage1::read-file-string input-file) output-file
-                            :bpm bpm :allow-slant-coercion allow-slant)))))
+           #+ecl (ext:quit 2)))))))
 
 (main)

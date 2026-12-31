@@ -186,10 +186,12 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                         (canto.mini::mini-binop :and (canto.mini::mini-binop :shr ,x (canto.mini::mini-lit 8)) (canto.mini::mini-lit 65280))
                         (canto.mini::mini-binop :and (canto.mini::mini-binop :shr ,x (canto.mini::mini-lit 24)) (canto.mini::mini-lit 255))))))
                   ((string= raw-fn "__builtin_bswap64")
-                   (first args))
+                   `(canto.mini::mini-unary :bswap64 ,(first args)))
                   ((string= raw-fn "__builtin_va_start")
                    `(canto.mini::mini-va-start ,(first args)))
-                  ((member raw-fn '("__builtin_va_end" "__builtin_va_copy") :test #'string=)
+                  ((string= raw-fn "__builtin_va_copy")
+                   `(canto.mini::mini-va-copy ,(first args) ,(second args)))
+                  ((string= raw-fn "__builtin_va_end")
                    '(canto.mini::mini-lit 0))
                   ((and (> (length raw-fn) 10) (string= (subseq raw-fn 0 10) "__builtin_"))
                    `(canto.mini::mini-call ,(subseq raw-fn 10) ,args))
@@ -560,7 +562,35 @@ int test_control_flow(void) {
     return (acc == 31 && c == 18) ? 0 : 1;
 }
 
+typedef struct {
+    uint32_t gp_offset;
+    uint32_t fp_offset;
+    void *overflow_arg_area;
+    void *reg_save_area;
+} test_va_list[1];
+
+int sum_va_copy(int n, ...) {
+    test_va_list ap1, ap2;
+    __builtin_va_start(ap1, n);
+    __builtin_va_copy(ap2, ap1);
+    int s1 = 0, s2 = 0;
+    for (int i = 0; i < n; i++) s1 += __builtin_va_arg(ap1, int);
+    for (int i = 0; i < n; i++) s2 += __builtin_va_arg(ap2, int);
+    __builtin_va_end(ap1);
+    __builtin_va_end(ap2);
+    return (s1 == s2) ? s1 : -1;
+}
+
+int test_builtins(void) {
+    uint64_t x = 0x0102030405060708ul;
+    uint64_t y = __builtin_bswap64(x);
+    if (y != 0x0807060504030201ul) return 1;
+    if (sum_va_copy(4, 10, 20, 30, 40) != 100) return 2;
+    return 0;
+}
+
 int main(void) {
+    if (test_builtins() != 0) return 5;
     if (test_unsigned_vs_signed() != 0) return 10;
     if (test_ptr_scaling_and_union() != 0) return 20;
     if (test_control_flow() != 0) return 30;

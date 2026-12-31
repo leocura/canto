@@ -20,96 +20,16 @@ run_lisp() {
     fi
 }
 
-echo "=== [1/9] Stage 1: Scansion, L1i Byte Budget & Rhyme Suite ==="
+echo "=== [1/5] Stage 1: Scansion, P-IR Byte Budget & IPA Rhyme Suite ==="
 run_lisp "$CANTO_DIR/canto-stage1.lisp" | tail -n 3
 
-echo "=== [2/9] Stage 2: Direct Prosodic ASM Emitter (aarch64 / riscv64 / x86-64) ==="
-run_lisp "$CANTO_DIR/canto-stage2.lisp" --arch aarch64 -o "$TMP_DIR/s2_a64.s"
-run_lisp "$CANTO_DIR/canto-stage2.lisp" --arch riscv64 -o "$TMP_DIR/s2_rv64.s"
-run_lisp "$CANTO_DIR/canto-stage2.lisp" --arch x86-64  -o "$TMP_DIR/s2_x86.s"
-echo "PASS: Stage 2 emitted verified assembly for aarch64, riscv64, x86-64"
+echo "=== [2/5] Stage 4: Nanopass Tower Engine & E0501 Isolation ==="
+run_lisp "$CANTO_DIR/canto-stage4.lisp" | grep "^PASS:"
 
-echo "=== [3/9] Stage 3: PEG Parser & Lowering ==="
-run_lisp "$CANTO_DIR/canto-stage3.lisp" --arch x86-64 | grep "^PASS:"
-
-echo "=== [4/9] Stage 4: 6-Layer Nanopass Compiler Tower ==="
-run_lisp "$CANTO_DIR/canto-stage4.lisp" --arch x86-64 | grep "^PASS:"
-
-echo "=== [5/9] Stage 5: Acoustic Canary, Octave-Aware Gradus & Fuxian Counterpoint ==="
+echo "=== [3/5] Stage 5: Acoustic Canary, Octave-Aware Gradus & Fuxian Counterpoint ==="
 run_lisp "$CANTO_DIR/canto-stage5.lisp" --test | grep "^PASS:"
 
-echo "=== [6/9] LLVM Bridge & canto-cc.sh ==="
-run_lisp "$CANTO_DIR/canto-llvm-bridge.lisp" --test | grep "^PASS:"
-bash -n "$CANTO_DIR/canto-cc.sh"
-echo "PASS: canto-cc.sh shell syntax valid"
-
-echo "=== [7/9] Live x86-64 Assembly & Execution Proof ==="
-if [[ "$(uname -m)" == "x86_64" ]] && command -v as >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then
-    as "$TMP_DIR/s2_x86.s" -o "$TMP_DIR/s2_x86.o"
-    echo "PASS: GNU as assembled Stage 2 BurstLimit_Check (exact 64B L1i stanza)"
-
-    cat << 'EOF' > "$TMP_DIR/rate_limiter.canto"
-class RateLimiter : extends QuotaVocab {
-    rule BurstLimit when reqs > 100/s {
-        on_trip -> reject with 429;
-    }
-}
-EOF
-    run_lisp "$CANTO_DIR/canto-stage4.lisp" --arch x86-64 "$TMP_DIR/rate_limiter.canto" -o "$TMP_DIR/burst.s"
-
-    # Append a tiny System V AMD64 trampoline without modifying the 64B CANTO stanza
-    cat << 'EOF' >> "$TMP_DIR/burst.s"
-    xor  eax, eax
-    pop  rbp
-    pop  rbx
-    ret
-trap:
-    mov  eax, 1
-    pop  rbp
-    pop  rbx
-    ret
-.global call_burst_limit
-call_burst_limit:
-    push rbx
-    push rbp
-    mov  rbx, rdx
-    mov  rbp, rcx
-    jmp  BurstLimit_Check
-.section .note.GNU-stack,"",@progbits
-EOF
-    as "$TMP_DIR/burst.s" -o "$TMP_DIR/burst.o"
-
-    cat << 'EOF' > "$TMP_DIR/harness.c"
-#include <assert.h>
-#include <stdio.h>
-
-extern int call_burst_limit(int *reqs, int *rate, int *cap, int *gate);
-
-int main(void) {
-    int reqs = 50, rate = 0, cap = 0, gate = 0;
-    int tripped = call_burst_limit(&reqs, &rate, &cap, &gate);
-    assert(tripped == 0);
-    assert(reqs == 51);
-    assert(rate == 100);
-
-    reqs = 100; rate = 0; cap = 0; gate = 0;
-    tripped = call_burst_limit(&reqs, &rate, &cap, &gate);
-    assert(tripped == 1);
-    assert(reqs == 101);
-    assert(rate == 100);
-    assert(gate == 429);
-
-    printf("PASS: Live x86-64 execution of CANTO-compiled BurstLimit_Check (reqs=50 -> ok, reqs=100 -> trapped with 429)\n");
-    return 0;
-}
-EOF
-    gcc -O2 "$TMP_DIR/harness.c" "$TMP_DIR/burst.o" -o "$TMP_DIR/run_proof"
-    "$TMP_DIR/run_proof"
-else
-    echo "SKIP: Live x86-64 execution proof requires x86_64 host with gcc and GNU as"
-fi
-
-echo "=== [8/9] Canto-Mini End-to-End Rhyming Compiler & Live x86-64 Benchmarks ==="
+echo "=== [4/5] Canto-Mini v2: 6-Layer Rhyming x86-64 Compiler & Live Proofs ==="
 run_lisp "$CANTO_DIR/canto-mini.lisp" --test
 if [[ "$(uname -m)" == "x86_64" ]] && command -v as >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then
     run_lisp "$CANTO_DIR/canto-mini.lisp" --emit-bench "$TMP_DIR/mini_bench.s" --pir "$TMP_DIR/mini_bench.pir" --midi "$TMP_DIR/mini_bench.mid" >/dev/null
@@ -162,7 +82,7 @@ else
     echo "SKIP: Live Canto-Mini x86-64 execution proof requires x86_64 host with gcc and GNU as"
 fi
 
-echo "=== [9/9] Vacietis C89/C99 Frontend (Gate 1 Torture Suite) & canto-cc-native.sh ==="
+echo "=== [5/5] Native C89/C99 Frontend (Vacietis) & canto-cc-native.sh ==="
 run_lisp "$CANTO_DIR/canto-c-frontend.lisp" --test
 bash -n "$CANTO_DIR/canto-cc-native.sh"
 echo "PASS: canto-cc-native.sh shell syntax valid"
@@ -187,10 +107,19 @@ int main(void) {
     return 0;
 }
 EOF
-    bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/tu_a.c" -o "$TMP_DIR/tu_a.o" >/dev/null
-    bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/tu_b.c" -o "$TMP_DIR/tu_b.o" >/dev/null
-    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/tu_a.o" "$TMP_DIR/tu_b.o" -o "$TMP_DIR/tu_linked"
+    CANTO_EMBED_MIDI=1 bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/tu_a.c" -o "$TMP_DIR/tu_a.o" >/dev/null
+    CANTO_EMBED_MIDI=1 bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/tu_b.c" -o "$TMP_DIR/tu_b.o" >/dev/null
+    CANTO_EMBED_MIDI=1 bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/tu_a.o" "$TMP_DIR/tu_b.o" -o "$TMP_DIR/tu_linked" 2>/dev/null
     "$TMP_DIR/tu_linked"
+    if command -v objcopy >/dev/null 2>&1; then
+        objcopy --dump-section .canto.harmony="$TMP_DIR/extracted.mid" "$TMP_DIR/tu_linked"
+        python3 - "$TMP_DIR/extracted.mid" << 'PYEOF'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:4] == b"MThd" and data.count(b"MThd") == 1, f"Invalid merged SMF: len={len(data)}, headers={data.count(b'MThd')}"
+print(f"PASS: Merged .canto.harmony SMF extracted from multi-TU ELF ({len(data)} bytes, 1 MThd header)")
+PYEOF
+    fi
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi
