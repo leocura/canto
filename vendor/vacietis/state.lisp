@@ -28,6 +28,7 @@
    #:compiler-state-unions
    #:compiler-state-accessors
    #:compiler-state-enums
+   #:compiler-state-enum-types
    #:compiler-state-var-types
    #:compiler-state-fn-sigs
    #:compiler-state-include-paths
@@ -35,7 +36,7 @@
    #:c-type #:c-type-p
    #:prim-type #:make-prim-type #:prim-type-p #:prim-type-kind #:prim-type-size #:prim-type-signed-p
    #:pointer-to #:make-pointer-to #:pointer-to-p #:pointer-to-type
-   #:enum-type #:make-enum-type #:enum-type-p #:enum-type-name
+   #:enum-type #:make-enum-type #:enum-type-p #:enum-type-name #:enum-type-signed-p
    #:struct-type #:make-struct-type #:struct-type-p #:struct-type-name #:struct-type-slots #:struct-type-packed-p
    #:union-type #:make-union-type #:union-type-p #:union-type-name #:union-type-slots #:union-type-packed-p
    #:array-type #:make-array-type #:array-type-p #:array-type-element-type #:array-type-dimensions
@@ -82,6 +83,7 @@
   (unions        (make-hash-table :test #'equal))
   (accessors     (make-hash-table :test #'equal))
   (enums         (make-hash-table :test #'equal))
+  (enum-types    (make-hash-table :test #'equal))
   (var-types     (make-hash-table :test #'equal))
   (fn-sigs       (make-hash-table :test #'equal))
   (include-paths '())

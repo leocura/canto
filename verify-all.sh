@@ -587,6 +587,84 @@ EOF
     CANTO_METER=soft bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/p3_opt.c" -o "$TMP_DIR/p3_opt_soft" >/dev/null 2>&1
     "$TMP_DIR/p3_opt_soft" >/dev/null
     echo "PASS: Phase 3 assembly verified (%rbx/%r12 regalloc, \$90 const-fold, *8 -> shll)"
+
+    # C99 declarator, initializer, enum-ABI & wide-string conformance regression (c-testsuite gaps)
+    cat > "$TMP_DIR/c99_conformance.c" << 'EOF'
+#include <stdio.h>
+#include <wchar.h>
+
+/* 1. Function returning fn-ptr & ptr-to-fn-returning-fn-ptr */
+static int sub_fn(int a, int b) { return a - b; }
+static int (*pick_fn(int a, int b))(int, int) { return (a != b) ? sub_fn : 0; }
+
+/* 2. C99 array parameter qualifiers & [*] */
+static void fill_arr(int x[const 4]);
+static void fill_arr(int x[static 4]) { x[2] = 77; }
+static void proto_star(int x[const *]);
+
+/* 3. File-scope compound literal address (simple + nested designated) */
+struct CL1 { int a; int b; };
+struct CL2 { struct CL1 s1; struct CL1 *ps1; int arr[2]; };
+static struct CL1 g_cl1 = { .a = 10, 20 };
+static struct CL2 *g_cl2 = &(struct CL2){ { .b = 2, .a = 1 }, &g_cl1, { [0] = 3, 4 } };
+
+/* 4. Brace-elided flat global initializer for unsized array of structs */
+typedef struct { long c[2]; long k; } FlatPT;
+static FlatPT g_flat[] = { 10, 20, 30, 40, 50, 60 };
+
+/* 5. __attribute__ inside cast / function-pointer declarators */
+#define NOINL __attribute__((__noinline__))
+static int NOINL attr_target(void) { return 42; }
+
+/* 6. Non-negative enum as unsigned 8-bit bitfield */
+enum PosCode { CODE_A = 148, CODE_B = 152 };
+struct BFHolder { enum PosCode code : 8; unsigned flag : 1; };
+
+int main(void) {
+    /* 1. Nested fn-ptr */
+    int (*(*fp)(int, int))(int, int) = pick_fn;
+    if ((*(*fp)(0, 2))(9, 4) != 5) return 1;
+
+    /* 2. Pointer-to-array */
+    char mat[2][4], (*pm)[4];
+    pm = mat;
+    mat[1][3] = 9;
+    if (pm[1][3] != 9) return 2;
+
+    /* 3. Array param qualifiers */
+    int qa[4] = { 0 };
+    fill_arr(qa);
+    if (qa[2] != 77) return 3;
+
+    /* 4. File-scope &(T){...} */
+    if (g_cl2->s1.a != 1 || g_cl2->s1.b != 2 || g_cl2->ps1->a != 10 || g_cl2->ps1->b != 20 ||
+        g_cl2->arr[0] != 3 || g_cl2->arr[1] != 4) return 4;
+
+    /* 5. Brace-elided flat global array */
+    if (sizeof(g_flat) / sizeof(g_flat[0]) != 2) return 5;
+    if (g_flat[1].c[0] != 40 || g_flat[1].c[1] != 50 || g_flat[1].k != 60) return 6;
+
+    /* 6. __attribute__ in cast & fn-ptr declarator */
+    void *raw = &attr_target;
+    if (((NOINL int(*)(void))raw)() != 42) return 7;
+    if (((int(NOINL *)(void))raw)() != 42) return 8;
+
+    /* 7. Unsigned enum bitfield */
+    struct BFHolder h = { 0 };
+    h.code = CODE_B;
+    if (h.code != CODE_B) return 9;
+
+    /* 8. Wide string literal UTF-8 -> 32-bit wchar_t */
+    wchar_t ws[] = L"A你€";
+    if (sizeof(ws) != 4 * sizeof(wchar_t)) return 10;
+    if (ws[0] != 0x0041 || ws[1] != 0x4F60 || ws[2] != 0x20AC || ws[3] != 0) return 11;
+
+    printf("PASS: C99 declarator/initializer/enum-ABI/wchar conformance\n");
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/c99_conformance.c" -o "$TMP_DIR/c99_conformance" >/dev/null 2>&1
+    "$TMP_DIR/c99_conformance"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

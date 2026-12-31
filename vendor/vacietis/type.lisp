@@ -29,7 +29,8 @@
   type)
 
 (defstruct (enum-type (:include c-type))
-  name)
+  name
+  (signed-p t))
 
 (defstruct (struct-type (:include c-type))
   name
@@ -81,7 +82,7 @@
 (defun type-signed-p (type)
   (cond
     ((prim-type-p type)   (prim-type-signed-p type))
-    ((enum-type-p type)   t)
+    ((enum-type-p type)   (enum-type-signed-p type))
     ((pointer-to-p type)  nil)
     ((fn-ptr-type-p type) nil)
     (t nil)))
@@ -259,7 +260,7 @@ Returns (values byte-offset field-c-type) or (values nil nil) if not found."
        (:f32  '(:f32))
        (:f64  '(:f64))
        (otherwise '(:i32))))
-    ((enum-type-p type) '(:i32))
+    ((enum-type-p type) (if (enum-type-signed-p type) '(:i32) '(:u32)))
     ((pointer-to-p type)
      `(:ptr ,(c-type-to-mini-type (pointer-to-type type))))
     ((fn-ptr-type-p type)

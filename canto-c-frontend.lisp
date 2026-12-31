@@ -31,6 +31,91 @@
 ;;; 1. Global Initializer Constant Lowering
 ;;; ===========================================================================
 
+(defvar *extra-globals* nil
+  "Anonymous static globals synthesized during lowering (e.g., file-scope compound literals, wide strings).")
+(defvar *extra-global-idx* 0)
+
+(defun emit-anon-static-global (prefix mty minit)
+  "Emit a fresh anonymous static mini-global and return its symbol name."
+  (let ((gname (format nil "__~A_~D" prefix (incf *extra-global-idx*))))
+    (push `(canto.mini::mini-global ,gname ,mty ,minit t nil) *extra-globals*)
+    gname))
+
+(defun wstr-to-codepoints (text)
+  "Convert Lisp Unicode string TEXT into a NUL-terminated list of 32-bit wchar_t codepoints."
+  (append (loop for ch across text collect (char-code ch)) (list 0)))
+
+(defun consume-global-init-items (items ty cstate &key (already-braced nil))
+  "C99 §6.7.9 brace-elision consumer for global aggregate initializers.
+When ALREADY-BRACED is true, ITEMS are the elements inside an already-unwrapped `{ ... }`
+for TY itself (so a leading `:init-list` belongs to TY's first child, not TY itself).
+Returns (values lowered-val remaining-items)."
+  (let ((rty (vacietis::resolve-named-aggregate ty)))
+    (cond
+      ((null items) (values :zero nil))
+      ;; Braced sub-initializer for a child aggregate consumes 1 item directly via lower-global-init
+      ((and (not already-braced)
+            (consp (car items)) (eq (caar items) :init-list))
+       (values (lower-global-init (car items) rty cstate) (cdr items)))
+      ;; String / wide-string literal initializing an array consumes 1 item
+      ((and (not already-braced)
+            (vacietis:array-type-p rty)
+            (consp (car items))
+            (member (caar items) '(:str :wstr)))
+       (values (lower-global-init (car items) rty cstate) (cdr items)))
+      ;; Struct: consume each non-zero-width, non-unnamed-bitfield slot in order
+      ((vacietis:struct-type-p rty)
+       (let ((slots (remove-if (lambda (sl) (eql (vacietis::slot-bit-width sl) 0))
+                               (vacietis:struct-type-slots rty)))
+             (rem items)
+             (vals '()))
+         (dolist (sl slots)
+           (if (and (null (vacietis::slot-name sl)) (vacietis::slot-bit-width sl))
+               (push :zero vals)
+               (if rem
+                   (multiple-value-bind (v next-rem)
+                       (consume-global-init-items rem (vacietis::slot-type sl) cstate)
+                     (push v vals)
+                     (setf rem next-rem))
+                   (push :zero vals))))
+         (values `(:init-list ,(nreverse vals)) rem)))
+      ;; Union: consume for first slot
+      ((vacietis:union-type-p rty)
+       (let ((sl0 (first (remove-if (lambda (sl) (eql (vacietis::slot-bit-width sl) 0))
+                                    (vacietis:union-type-slots rty)))))
+         (if sl0
+             (multiple-value-bind (v next-rem)
+                 (consume-global-init-items items (vacietis::slot-type sl0) cstate)
+               (values `(:union-init ,(vacietis::slot-name sl0) ,v) next-rem))
+             (values (lower-global-init (car items) nil cstate) (cdr items)))))
+      ;; Array: consume N elements (or until items exhausted if unsized)
+      ((vacietis:array-type-p rty)
+       (let* ((dims (vacietis:array-type-dimensions rty))
+              (cap  (first dims))
+              (ety  (if (cdr dims)
+                        (vacietis:make-array-type :element-type (vacietis:array-type-element-type rty)
+                                                  :dimensions (cdr dims))
+                        (vacietis:array-type-element-type rty)))
+              (rem  items)
+              (vals '()))
+         (if cap
+             (dotimes (_ cap)
+               (if rem
+                   (multiple-value-bind (v next-rem)
+                       (consume-global-init-items rem ety cstate)
+                     (push v vals)
+                     (setf rem next-rem))
+                   (push :zero vals)))
+             (loop while rem
+                   do (multiple-value-bind (v next-rem)
+                          (consume-global-init-items rem ety cstate)
+                        (push v vals)
+                        (setf rem next-rem))))
+         (values `(:init-list ,(nreverse vals)) rem)))
+      ;; Scalar / pointer / enum
+      (t
+       (values (lower-global-init (car items) rty cstate) (cdr items))))))
+
 (defun lower-global-addr-offset (inner cstate)
   "Resolve constant address expressions (&var, &arr[i], &s.field, &arr[i].field) to
 (values sym-name byte-offset c-type) or (values nil 0 nil)."
@@ -76,19 +161,36 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
        (case (car init)
          (:lit (second init))
          (:str `(:str ,(second init)))
+         (:wstr
+          (let ((rty (vacietis::resolve-named-aggregate ty))
+                (cps (wstr-to-codepoints (second init))))
+            (if (vacietis:array-type-p rty)
+                `(:init-list ,cps)
+                (let ((gname (emit-anon-static-global "wstr"
+                                                      `(:array (:i32) ,(length cps))
+                                                      `(:init-list ,cps))))
+                  `(:sym ,gname)))))
          (:var
           (let* ((name (second init))
                  (ev   (gethash name (vacietis:compiler-state-enums cstate))))
             (if ev ev `(:sym ,name))))
          (:addr
           (let ((inner (second init)))
-            (multiple-value-bind (gname off _gty)
-                (lower-global-addr-offset inner cstate)
-              (declare (ignore _gty))
-              (cond
-                ((and gname (zerop off)) `(:sym ,gname))
-                (gname `(:sym-off ,gname ,off))
-                (t (lower-global-init inner ty cstate))))))
+            (if (and (consp inner) (eq (car inner) :compound-lit))
+                ;; File-scope &(T){ ... }: materialize an anonymous static global
+                (let* ((cl-ty   (second inner))
+                       (cl-init (third inner))
+                       (cl-mty  (vacietis:c-type-to-mini-type cl-ty))
+                       (cl-minit (lower-global-init cl-init cl-ty cstate))
+                       (gname   (emit-anon-static-global "clit" cl-mty cl-minit)))
+                  `(:sym ,gname))
+                (multiple-value-bind (gname off _gty)
+                    (lower-global-addr-offset inner cstate)
+                  (declare (ignore _gty))
+                  (cond
+                    ((and gname (zerop off)) `(:sym ,gname))
+                    (gname `(:sym-off ,gname ,off))
+                    (t (lower-global-init inner ty cstate)))))))
          (:cast
           (lower-global-init (third init) (second init) cstate))
          (:compound-lit
@@ -127,9 +229,22 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                                           (apply-desig-path (aref vec idx) ety rest raw-val)))
                                   `(:init-list ,(coerce vec 'list))))
                                (t (lower-global-init raw-val rty cstate))))))))
-            (let ((raw-items (second init))
-                  (resolved-ty (vacietis::resolve-named-aggregate ty)))
+            (let* ((raw-items (second init))
+                   (resolved-ty (vacietis::resolve-named-aggregate ty))
+                   (has-desig (some (lambda (it)
+                                      (and (consp it)
+                                           (member (car it) '(:desig-field :desig-idx :desig-path))))
+                                    raw-items)))
               (cond
+                ;; Pure positional aggregate initializer: use C99 §6.7.9 brace-elision consumer
+                ((and (not has-desig)
+                      (or (vacietis:struct-type-p resolved-ty)
+                          (vacietis:union-type-p resolved-ty)
+                          (vacietis:array-type-p resolved-ty)))
+                 (multiple-value-bind (val _rem)
+                     (consume-global-init-items raw-items resolved-ty cstate :already-braced t)
+                   (declare (ignore _rem))
+                   val))
                 ;; Designated or positional struct initializer
                 ((vacietis:struct-type-p resolved-ty)
                  (let* ((slots (remove-if (lambda (sl) (eql (vacietis::slot-bit-width sl) 0))
@@ -257,6 +372,12 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                  `(canto.mini::mini-lit ,(second expr) (,(third expr)))
                  `(canto.mini::mini-lit ,(second expr))))
        (:str `(canto.mini::mini-str ,(second expr)))
+       (:wstr
+        (let* ((cps (wstr-to-codepoints (second expr)))
+               (gname (emit-anon-static-global "wstr"
+                                               `(:array (:i32) ,(length cps))
+                                               `(:init-list ,cps))))
+          `(canto.mini::mini-var ,gname)))
        (:var
         (let ((rname (lookup-rename (second expr) env-stack)))
           `(canto.mini::mini-var ,rname)))
@@ -416,7 +537,13 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
                   (mty      (vacietis:c-type-to-mini-type cty))
                   ;; Lower initializer BEFORE binding the new variable in cur-frame
                   ;; (handles `int x = x + 1;` shadowing cleanly!)
-                  (minit    (when init (lower-c-expr init env-stack cstate)))
+                  (minit    (cond
+                              ((null init) nil)
+                              ((and (consp init) (eq (car init) :wstr) (vacietis:array-type-p cty))
+                               `(canto.mini::mini-init-list
+                                 ,(mapcar (lambda (cp) `(canto.mini::mini-lit ,cp (:i32)))
+                                          (wstr-to-codepoints (second init)))))
+                              (t (lower-c-expr init env-stack cstate))))
                   (final-name
                     (if (gethash raw-name used-names)
                         (loop for k from 1
@@ -502,7 +629,9 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
 
 (defun lower-c-unit-to-mini (unit)
   "Lower a parsed Vacietis C translation unit plist into a CANTO Layer-6 mini-module AST."
-  (let* ((cstate  (getf unit :state))
+  (let* ((*extra-globals* '())
+         (*extra-global-idx* 0)
+         (cstate  (getf unit :state))
          (structs '())
          (externs '())
          (globals '())
@@ -586,7 +715,7 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
     `(canto.mini::mini-module
       ,(nreverse structs)
       ,(nreverse externs)
-      ,(nreverse globals)
+      ,(append (nreverse *extra-globals*) (nreverse globals))
       ,(nreverse fns))))
 
 ;;; ===========================================================================

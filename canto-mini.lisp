@@ -1271,8 +1271,8 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
              (et (infer-expr-type cb (fourth expr))))
          (cond
            ((or (equal tt '(:void)) (equal et '(:void))) '(:void))
-           ((type-ptr-p tt) tt)
-           ((type-ptr-p et) et)
+           ((or (type-ptr-p tt) (type-fn-ptr-p tt)) tt)
+           ((or (type-ptr-p et) (type-fn-ptr-p et)) et)
            (t (promote-binop-type tt et)))))
       (t-comma
        (infer-expr-type cb (third expr)))
@@ -2058,8 +2058,8 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
               (void-p   (or (equal tt '(:void)) (equal et '(:void))))
               (res-ty   (cond
                           (void-p '(:void))
-                          ((type-ptr-p tt) tt)
-                          ((type-ptr-p et) et)
+                          ((or (type-ptr-p tt) (type-fn-ptr-p tt)) tt)
+                          ((or (type-ptr-p et) (type-fn-ptr-p et)) et)
                           (t (promote-binop-type tt et))))
               (then-lbl (cb-fresh-label cb "tern_t"))
               (else-lbl (cb-fresh-label cb "tern_e"))

@@ -408,7 +408,7 @@
           ;; Wide char/string prefix L"..." or L'...'
           ((and (char= ch #\L) (eql (c-peek-char) #\"))
            (c-read-char)
-           (push (make-ctok :kind :str :val (read-c-string-lit) :line *line-number*) raw-toks))
+           (push (make-ctok :kind :str :val (read-c-string-lit) :ty :wide :line *line-number*) raw-toks))
           ((and (char= ch #\L) (eql (c-peek-char) #\'))
            (c-read-char)
            (push (make-ctok :kind :int :val (read-c-char-lit) :line *line-number*) raw-toks))
@@ -461,12 +461,16 @@
       (loop while ordered
             for tok = (pop ordered)
             do (if (eq (ctok-kind tok) :str)
-                   (let ((parts (list (ctok-val tok))))
+                   (let ((parts (list (ctok-val tok)))
+                         (is-wide (eq (ctok-ty tok) :wide)))
                      (loop while (and ordered (eq (ctok-kind (car ordered)) :str))
-                           do (push (ctok-val (pop ordered)) parts))
+                           for next-tok = (pop ordered)
+                           do (when (eq (ctok-ty next-tok) :wide) (setf is-wide t))
+                              (push (ctok-val next-tok) parts))
                      (vector-push-extend
                       (make-ctok :kind :str
                                  :val (apply #'concatenate 'string (nreverse parts))
+                                 :ty (when is-wide :wide)
                                  :line (ctok-line tok))
                       merged))
                    (vector-push-extend tok merged)))
@@ -708,19 +712,28 @@
 (defun parse-enum-spec (cp)
   "Parse enum [tag] [{ NAME [= const-expr], ... }]."
   (cp-next cp) ; consume 'enum'
-  (let ((tag nil))
+  (let ((tag nil)
+        (etbl (compiler-state-enum-types *compiler-state*)))
     (when (eq (ctok-kind (cp-peek cp)) :ident)
       (setf tag (ctok-val (cp-next cp))))
-    (when (cp-eat-op cp "{")
-      (let ((cur-val 0))
-        (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
-              do (let ((ename (ctok-val (cp-next cp))))
-                   (when (cp-eat-op cp "=")
-                     (setf cur-val (eval-const-expr cp (parse-assign-expr cp))))
-                   (cp-record-binding cp (compiler-state-enums *compiler-state*) ename cur-val)
-                   (incf cur-val)
-                   (cp-eat-op cp ",")))))
-    (make-enum-type :name tag)))
+    (if (cp-eat-op cp "{")
+        (let ((cur-val 0)
+              (has-neg nil))
+          (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
+                do (let ((ename (ctok-val (cp-next cp))))
+                     (when (cp-eat-op cp "=")
+                       (setf cur-val (eval-const-expr cp (parse-assign-expr cp))))
+                     (when (< cur-val 0) (setf has-neg t))
+                     (cp-record-binding cp (compiler-state-enums *compiler-state*) ename cur-val)
+                     (incf cur-val)
+                     (cp-eat-op cp ",")))
+          ;; GCC / SysV AMD64 ABI: enum with only non-negative values is unsigned int
+          (let ((ety (make-enum-type :name tag :signed-p has-neg)))
+            (when tag
+              (cp-record-binding cp etbl tag ety))
+            ety))
+        (or (and tag (gethash tag etbl))
+            (make-enum-type :name tag :signed-p t)))))
 
 (defun parse-decl-specifiers (cp)
   "Parse C declaration specifiers (storage class, qualifiers, base type).
@@ -821,11 +834,16 @@ Returns (values params variadic-p) where params is list of (name . c-type)."
          (multiple-value-bind (pty _st _ex _td _pk)
              (parse-decl-specifiers cp)
            (declare (ignore _st _ex _td _pk))
-           (multiple-value-bind (pname full-ty)
+           (multiple-value-bind (pname full-ty fp vp is-fn)
                (parse-declarator cp pty :allow-abstract t)
-             ;; Array parameters decay to pointers in C!
-             (when (array-type-p full-ty)
-               (setf full-ty (make-pointer-to :type (array-type-element-type full-ty))))
+             ;; Array and function parameters decay to pointers in C!
+             (cond
+               ((array-type-p full-ty)
+                (setf full-ty (make-pointer-to :type (array-type-element-type full-ty))))
+               (is-fn
+                (setf full-ty (make-fn-ptr-type :ret-type full-ty
+                                                :param-types (mapcar #'cdr fp)
+                                                :variadic-p vp))))
              (let ((final-name (or pname (format nil "__p~D" (incf anon-idx)))))
                (push (cons final-name full-ty) params))))
          (cp-skip-gnu-attrs cp)
@@ -834,114 +852,125 @@ Returns (values params variadic-p) where params is list of (name . c-type)."
            (return)))))
     (values (nreverse params) variadic-p)))
 
-(defun parse-declarator (cp base-type &key (allow-abstract nil))
-  "Parse C declarator (pointers, parens/fn-ptrs, name, arrays, function params).
-Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
+(defstruct (fn-sig-type (:include c-type))
+  "Internal declarator-construction node representing a function type before pointer decay."
+  ret-type
+  params
+  variadic-p)
+
+(defun subst-decl-hole (ty replacement)
+  "Substitute :__decl_hole__ inside TY with REPLACEMENT, collapsing ptr(fn-sig) -> fn-ptr-type."
+  (cond
+    ((eq ty :__decl_hole__) replacement)
+    ((pointer-to-p ty)
+     (let ((inner (subst-decl-hole (pointer-to-type ty) replacement)))
+       (if (fn-sig-type-p inner)
+           (make-fn-ptr-type :ret-type (fn-sig-type-ret-type inner)
+                             :param-types (mapcar #'cdr (fn-sig-type-params inner))
+                             :variadic-p (fn-sig-type-variadic-p inner))
+           (make-pointer-to :type inner))))
+    ((array-type-p ty)
+     (make-array-type :element-type (subst-decl-hole (array-type-element-type ty) replacement)
+                      :dimensions (array-type-dimensions ty)))
+    ((fn-sig-type-p ty)
+     (make-fn-sig-type :ret-type (subst-decl-hole (fn-sig-type-ret-type ty) replacement)
+                       :params (fn-sig-type-params ty)
+                       :variadic-p (fn-sig-type-variadic-p ty)))
+    ((fn-ptr-type-p ty)
+     (make-fn-ptr-type :ret-type (subst-decl-hole (fn-ptr-type-ret-type ty) replacement)
+                       :param-types (fn-ptr-type-param-types ty)
+                       :variadic-p (fn-ptr-type-variadic-p ty)))
+    (t ty)))
+
+(defun parse-array-dim (cp)
+  "Parse the inside of `[ ... ]` after `[` has been consumed, supporting C99 qualifiers and `[*]`."
+  (loop while (and (eq (ctok-kind (cp-peek cp)) :ident)
+                   (member (ctok-val (cp-peek cp))
+                           '("static" "const" "volatile" "restrict"
+                             "__restrict" "__restrict__" "__const" "__volatile__")
+                           :test #'string=))
+        do (cp-next cp))
+  (cond
+    ((cp-eat-op cp "]") nil)
+    ((and (cp-is-op cp "*")
+          (eq (ctok-kind (cp-peek cp 1)) :op)
+          (string= (ctok-val (cp-peek cp 1)) "]"))
+     (cp-next cp)
+     (cp-next cp)
+     nil)
+    (t
+     (let ((d (eval-const-expr cp (parse-assign-expr cp))))
+       (cp-expect-op cp "]")
+       d))))
+
+(defun parse-declarator-raw (cp base-type &key (allow-abstract nil))
+  "Parse C declarator using spiral-rule hole substitution. Returns (values name full-type)."
   (let ((ty base-type)
         (name nil)
-        (fn-params nil)
-        (variadic-p nil)
-        (is-fn nil)
-        (is-fn-ptr nil)
-        (outer-fn-ret nil))
-    ;; Leading pointers: * [const|restrict|volatile] ...
+        (inner-ty nil)
+        (has-inner nil))
+    ;; Leading pointers: * [const|restrict|volatile|__attribute__] ...
+    (cp-skip-gnu-attrs cp)
     (loop while (cp-eat-op cp "*")
           do (cp-skip-ptr-qualifiers cp)
+             (cp-skip-gnu-attrs cp)
              (setf ty (make-pointer-to :type ty)))
     (cp-skip-gnu-attrs cp)
-    ;; Direct declarator: name OR ( *name )(params) OR ( declarator )
+    ;; Direct declarator: name OR ( declarator ) OR abstract
     (cond
       ((cp-is-op cp "(")
-       ;; Check if this is a grouped declarator like (*fn)(int) or (*fn[4])(void)
-       ;; vs an abstract function parameter list
+       ;; Check whether `(` starts a grouped declarator (e.g. `(*p)[4]`, `(*f(int))(int)`, `(ATTR *)`)
+       ;; vs an abstract function parameter list `(int, ...)`.
        (let ((saved-pos (cparser-pos cp)))
          (cp-next cp) ; eat '('
-         (if (or (cp-is-op cp "*") (cp-is-op cp "(")
+         (cp-skip-gnu-attrs cp)
+         (if (or (cp-is-op cp "*")
+                 (cp-is-op cp "(")
+                 (cp-is-op cp "[")
                  (and (eq (ctok-kind (cp-peek cp)) :ident)
                       (not (c-type-start-p cp))))
-             ;; Inner declarator! E.g. (*fn_name)(args), (*arr[N])(args),
-             ;; or function returning fn-ptr: int (*XSynchronize(Display*, int))(Display*)
-             (let ((inner-ptrs 0)
-                   (inner-dims '())
-                   (inner-fn-params nil)
-                   (inner-variadic-p nil)
-                   (inner-is-fn nil))
-               (loop while (cp-eat-op cp "*")
-                     do (cp-skip-ptr-qualifiers cp)
-                        (incf inner-ptrs))
+             (multiple-value-bind (sub-name sub-ty)
+                 (parse-declarator-raw cp :__decl_hole__ :allow-abstract t)
                (cp-skip-gnu-attrs cp)
-               (if (cp-is-op cp "(")
-                   (multiple-value-bind (sub-name _sub-ty sub-ps sub-vp sub-is-fn)
-                       (parse-declarator cp ty :allow-abstract t)
-                     (declare (ignore _sub-ty))
-                     (when sub-name (setf name sub-name))
-                     (when sub-is-fn
-                       (setf inner-fn-params sub-ps
-                             inner-variadic-p sub-vp
-                             inner-is-fn t)))
-                   (when (eq (ctok-kind (cp-peek cp)) :ident)
-                     (setf name (ctok-val (cp-next cp)))))
-               (loop
-                 (cond
-                   ((cp-eat-op cp "[")
-                    (if (cp-eat-op cp "]")
-                        (push nil inner-dims)
-                        (let ((d (eval-const-expr cp (parse-assign-expr cp))))
-                          (cp-expect-op cp "]")
-                          (push d inner-dims))))
-                   ((cp-eat-op cp "(")
-                    (multiple-value-bind (ps vp) (parse-param-list-decl cp)
-                      (setf inner-fn-params ps
-                            inner-variadic-p vp
-                            inner-is-fn t)))
-                   (t (return))))
                (cp-expect-op cp ")")
-               (when (cp-eat-op cp "(")
-                 (multiple-value-bind (ps vp) (parse-param-list-decl cp)
-                   (if (and (= inner-ptrs 0) (null inner-dims) (not inner-is-fn))
-                       ;; Parenthesized function name: e.g. `lua_State *(luaL_newstate)(void);`
-                       (setf fn-params ps
-                             variadic-p vp
-                             is-fn t)
-                       (setf outer-fn-ret ty
-                             ty (make-fn-ptr-type :ret-type outer-fn-ret
-                                                  :param-types (mapcar #'cdr ps)
-                                                  :variadic-p vp)
-                             is-fn-ptr t))))
-               (when inner-is-fn
-                 (setf fn-params inner-fn-params
-                       variadic-p inner-variadic-p
-                       is-fn t))
-               ;; Extra pointer indirections beyond the 1 for fn-ptr (e.g. void (**pp)(void))
-               (loop repeat (if is-fn-ptr (max 0 (1- inner-ptrs)) inner-ptrs)
-                     do (setf ty (make-pointer-to :type ty)))
-               (when inner-dims
-                 (setf ty (make-array-type :element-type ty :dimensions (nreverse inner-dims)))))
-             ;; Not an inner declarator — restore so postfix handles it
+               (setf name sub-name
+                     inner-ty sub-ty
+                     has-inner t))
+             ;; Not a grouped declarator — restore so postfix handles `(params)`
              (setf (cparser-pos cp) saved-pos))))
       ((eq (ctok-kind (cp-peek cp)) :ident)
        (setf name (ctok-val (cp-next cp))))
       ((not allow-abstract)
        nil))
-    ;; Postfix declarators: [dim] or (params)
+    ;; Postfix declarators: [dim] or (params), applied to outer TY before substituting into INNER-TY
     (let ((dims '()))
       (loop
         (cond
           ((cp-eat-op cp "[")
-           (if (cp-eat-op cp "]")
-               (push nil dims)
-               (let ((d (eval-const-expr cp (parse-assign-expr cp))))
-                 (cp-expect-op cp "]")
-                 (push d dims))))
-          ((and (not is-fn-ptr) (cp-eat-op cp "("))
+           (push (parse-array-dim cp) dims))
+          ((cp-eat-op cp "(")
+           (when dims
+             (setf ty (make-array-type :element-type ty :dimensions (nreverse dims))
+                   dims '()))
            (multiple-value-bind (ps vp) (parse-param-list-decl cp)
-             (setf fn-params ps
-                   variadic-p vp
-                   is-fn t)))
+             (setf ty (make-fn-sig-type :ret-type ty :params ps :variadic-p vp))))
           (t (return))))
       (when dims
         (setf ty (make-array-type :element-type ty :dimensions (nreverse dims)))))
-    (values name ty fn-params variadic-p is-fn)))
+    (values name (if has-inner (subst-decl-hole inner-ty ty) ty))))
+
+(defun parse-declarator (cp base-type &key (allow-abstract nil))
+  "Parse C declarator (pointers, parens/fn-ptrs, ptr-to-array, name, arrays, function params).
+Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
+  (multiple-value-bind (name full-ty)
+      (parse-declarator-raw cp base-type :allow-abstract allow-abstract)
+    (if (fn-sig-type-p full-ty)
+        (values name
+                (fn-sig-type-ret-type full-ty)
+                (fn-sig-type-params full-ty)
+                (fn-sig-type-variadic-p full-ty)
+                t)
+        (values name full-ty nil nil nil))))
 
 (defun parse-type-name (cp)
   "Parse an abstract type name (used inside casts `(int *)x` and `sizeof(struct S)`)."
@@ -1184,7 +1213,9 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
        `(:lit ,(or (ctok-val tok) 0.0d0)))
       ((eq (ctok-kind tok) :str)
        (cp-next cp)
-       `(:str ,(ctok-val tok)))
+       (if (eq (ctok-ty tok) :wide)
+           `(:wstr ,(ctok-val tok))
+           `(:str ,(ctok-val tok))))
       ((eq (ctok-kind tok) :ident)
        (cp-next cp)
        (let* ((name (ctok-val tok))
@@ -1259,6 +1290,8 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                  (eval-expr-c-type (second expr))))
        (:str (make-array-type :element-type (make-c-prim :i8)
                               :dimensions (list (1+ (length (second expr))))))
+       (:wstr (make-array-type :element-type (make-c-prim :i32)
+                               :dimensions (list (1+ (length (second expr))))))
        (:var (or (and *compiler-state*
                       (gethash (second expr) (compiler-state-var-types *compiler-state*)))
                  (make-c-prim :i32)))
@@ -1406,23 +1439,83 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
     (pop (cparser-local-types-stack cp))
     (nreverse stmts)))
 
-(defun compute-init-array-len (init)
-  "Compute the array length implied by an initializer (handling C99 designated indices)."
+(defun skip-brace-elided-element (items ty)
+  "Consume one element of C type TY from flat initializer list ITEMS (C99 §6.7.9).
+Returns remaining ITEMS."
+  (let ((rty (resolve-named-aggregate ty)))
+    (cond
+      ((null items) nil)
+      ;; Braced sub-initializer always consumes exactly 1 item
+      ((and (consp (car items)) (eq (caar items) :init-list))
+       (cdr items))
+      ;; String literal initializing char/wchar array consumes 1 item
+      ((and (array-type-p rty)
+            (consp (car items))
+            (member (caar items) '(:str :wstr)))
+       (cdr items))
+      ((struct-type-p rty)
+       (let ((rem items))
+         (dolist (sl (struct-type-slots rty) rem)
+           (unless (or (eql (slot-bit-width sl) 0)
+                       (and (null (slot-name sl)) (slot-bit-width sl)))
+             (when rem
+               (setf rem (skip-brace-elided-element rem (slot-type sl))))))))
+      ((union-type-p rty)
+       (let ((sl0 (first (struct-type-slots-or-union rty))))
+         (if sl0
+             (skip-brace-elided-element items (slot-type sl0))
+             (cdr items))))
+      ((array-type-p rty)
+       (let* ((dims (array-type-dimensions rty))
+              (n    (or (first dims) 1))
+              (sub-ty (if (cdr dims)
+                          (make-array-type :element-type (array-type-element-type rty)
+                                           :dimensions (cdr dims))
+                          (array-type-element-type rty)))
+              (rem items))
+         (dotimes (_ n rem)
+           (when rem
+             (setf rem (skip-brace-elided-element rem sub-ty))))))
+      (t (cdr items)))))
+
+(defun struct-type-slots-or-union (rty)
   (cond
-    ((and (consp init) (eq (car init) :str))
+    ((struct-type-p rty) (struct-type-slots rty))
+    ((union-type-p rty)  (union-type-slots rty))
+    (t nil)))
+
+(defun compute-init-array-len (init &optional elem-ty)
+  "Compute the array length implied by an initializer (handling C99 designated indices and brace elision)."
+  (cond
+    ((and (consp init) (member (car init) '(:str :wstr)))
      (1+ (length (second init))))
     ((and (consp init) (eq (car init) :init-list))
-     (let ((pos 0)
-           (max-len 0))
-       (dolist (el (second init) (max 1 max-len))
-         (cond
-           ((and (consp el) (eq (car el) :desig-idx))
-            (setf pos (1+ (second el))))
-           ((and (consp el) (eq (car el) :desig-path)
-                 (consp (first (second el))) (eq (first (first (second el))) :idx))
-            (setf pos (1+ (second (first (second el))))))
-           (t (incf pos)))
-         (when (> pos max-len) (setf max-len pos)))))
+     (let* ((items (second init))
+            (has-desig (some (lambda (el)
+                               (and (consp el)
+                                    (member (car el) '(:desig-idx :desig-path :desig-field))))
+                             items))
+            (r-ety (when elem-ty (resolve-named-aggregate elem-ty))))
+       (if (and r-ety (not has-desig)
+                (or (struct-type-p r-ety) (union-type-p r-ety) (array-type-p r-ety)))
+           ;; C99 §6.7.9 brace-elision aware count
+           (let ((count 0)
+                 (rem items))
+             (loop while rem
+                   do (setf rem (skip-brace-elided-element rem r-ety))
+                      (incf count))
+             (max 1 count))
+           (let ((pos 0)
+                 (max-len 0))
+             (dolist (el items (max 1 max-len))
+               (cond
+                 ((and (consp el) (eq (car el) :desig-idx))
+                  (setf pos (1+ (second el))))
+                 ((and (consp el) (eq (car el) :desig-path)
+                       (consp (first (second el))) (eq (first (first (second el))) :idx))
+                  (setf pos (1+ (second (first (second el))))))
+                 (t (incf pos)))
+               (when (> pos max-len) (setf max-len pos)))))))
     (t 1)))
 
 (defun parse-static-assert (cp)
@@ -1458,8 +1551,13 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
             (when (and (array-type-p vtype)
                        (null (first (array-type-dimensions vtype)))
                        init)
-              (setf (array-type-dimensions vtype)
-                    (cons (compute-init-array-len init) (cdr (array-type-dimensions vtype)))))
+              (let* ((rest-dims (cdr (array-type-dimensions vtype)))
+                     (ety (if rest-dims
+                              (make-array-type :element-type (array-type-element-type vtype)
+                                               :dimensions rest-dims)
+                              (array-type-element-type vtype))))
+                (setf (array-type-dimensions vtype)
+                      (cons (compute-init-array-len init ety) rest-dims))))
             (cond
               (typedef-p
                (when vname
@@ -1670,8 +1768,13 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                 (when (and (array-type-p ty)
                            (null (first (array-type-dimensions ty)))
                            init)
-                  (setf (array-type-dimensions ty)
-                        (cons (compute-init-array-len init) (cdr (array-type-dimensions ty)))))
+                  (let* ((rest-dims (cdr (array-type-dimensions ty)))
+                         (ety (if rest-dims
+                                  (make-array-type :element-type (array-type-element-type ty)
+                                                   :dimensions rest-dims)
+                                  (array-type-element-type ty))))
+                    (setf (array-type-dimensions ty)
+                          (cons (compute-init-array-len init ety) rest-dims))))
                 (when name
                   (setf (gethash name (compiler-state-var-types *compiler-state*)) ty)
                   (unless (and extern-p (null init))
