@@ -16,6 +16,7 @@ STAGE5="${CANTO_DIR}/canto-stage5.lisp"
 ALLOW_GOTO="${CANTO_ALLOW_C_GOTO:-1}"
 KEEP_TEMPS="${CANTO_KEEP_TEMPS:-0}"
 EMBED_MIDI="${CANTO_EMBED_MIDI:-0}"
+METER_MODE="${CANTO_METER:-strict}"
 
 IS_COMPILE=0
 HAS_STD=0
@@ -142,7 +143,7 @@ for src in "${C_FILES[@]}"; do
         gcc -E -P "${CPP_FLAGS[@]}" "$src" -o "$tmp_i"
     fi
 
-    fe_args=("$tmp_i" "-o" "$tmp_s")
+    fe_args=("$tmp_i" "-o" "$tmp_s" "--meter=${METER_MODE}")
     if [ "$ALLOW_GOTO" = "1" ]; then
         fe_args+=("--allow-c-goto")
     fi

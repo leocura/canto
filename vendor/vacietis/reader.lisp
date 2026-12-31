@@ -176,25 +176,90 @@
                (t (vector-push-extend (read-c-escaped-char ch) buf))))
     (coerce buf 'string)))
 
+(defun parse-c-hex-float (int-hex frac-hex exp-str is-f32)
+  "Parse C99 hexadecimal floating-point literal 0xH[.H]p[+-]D into IEEE-754 float."
+  (let* ((int-val  (if (> (length int-hex) 0) (parse-integer int-hex :radix 16) 0))
+         (frac-len (length frac-hex))
+         (frac-val (if (> frac-len 0) (parse-integer frac-hex :radix 16) 0))
+         (exp-val  (if (> (length exp-str) 0) (parse-integer exp-str :radix 10) 0))
+         (mant     (+ (ash int-val (* 4 frac-len)) frac-val))
+         (bin-exp  (- exp-val (* 4 frac-len)))
+         (raw-val  (if (zerop mant)
+                       0.0d0
+                       (let* ((r (* mant (expt 2 bin-exp))))
+                         (coerce r (if is-f32 'single-float 'double-float))))))
+    (if is-f32 (coerce raw-val 'single-float) (coerce raw-val 'double-float))))
+
+(defun parse-c-dec-float (s is-f32)
+  "Parse C decimal floating-point literal string into exact single-float or double-float."
+  (let* ((norm (with-output-to-string (out)
+                 (let ((n (length s)))
+                   (loop for i from 0 below n
+                         for ch = (char s i)
+                         do (cond
+                              ((member ch '(#\e #\E))
+                               (write-char (if is-f32 #\f #\d) out))
+                              (t (write-char ch out))))
+                   ;; Handle trailing dot like "1." or "0." -> "1.0"
+                   (when (and (> n 0) (char= (char s (1- n)) #\.))
+                     (write-char #\0 out)))))
+         (*readtable* (copy-readtable nil))
+         (*read-default-float-format* (if is-f32 'single-float 'double-float))
+         (v (or (ignore-errors (read-from-string norm)) 0.0d0)))
+    (if is-f32 (coerce v 'single-float) (coerce v 'double-float))))
+
 (defun read-c-number-tok (first-ch line)
   (let ((buf (make-char-buf))
-        (is-float (char= first-ch #\.)))
+        (is-float (char= first-ch #\.))
+        (is-f32 nil))
     (vector-push-extend first-ch buf)
     (cond
       ((and (char= first-ch #\0)
             (member (c-peek-char) '(#\x #\X)))
        (vector-push-extend (c-read-char) buf)
-       (loop for ch = (c-peek-char)
-             while (and ch (digit-char-p ch 16))
-             do (vector-push-extend (c-read-char) buf))
-       ;; Skip integer suffixes u/U/l/L
-       (loop while (member (c-peek-char) '(#\u #\U #\l #\L))
-             do (c-read-char))
-       (make-ctok :kind :int
-                  :val (if (> (length buf) 2)
-                           (parse-integer (subseq buf 2) :radix 16)
-                           0)
-                  :line line))
+       (let ((int-hex (make-char-buf))
+             (frac-hex (make-char-buf))
+             (exp-buf (make-char-buf))
+             (is-hex-float nil))
+         (loop for ch = (c-peek-char)
+               while (and ch (digit-char-p ch 16))
+               do (let ((c (c-read-char)))
+                    (vector-push-extend c buf)
+                    (vector-push-extend c int-hex)))
+         (when (eql (c-peek-char) #\.)
+           (setf is-hex-float t)
+           (c-read-char)
+           (loop for ch = (c-peek-char)
+                 while (and ch (digit-char-p ch 16))
+                 do (vector-push-extend (c-read-char) frac-hex)))
+         (when (member (c-peek-char) '(#\p #\P))
+           (setf is-hex-float t)
+           (c-read-char)
+           (when (member (c-peek-char) '(#\+ #\-))
+             (vector-push-extend (c-read-char) exp-buf))
+           (loop for ch = (c-peek-char)
+                 while (and ch (digit-char-p ch))
+                 do (vector-push-extend (c-read-char) exp-buf)))
+         (if is-hex-float
+             (progn
+               (loop while (member (c-peek-char) '(#\f #\F #\l #\L))
+                     do (when (member (c-peek-char) '(#\f #\F)) (setf is-f32 t))
+                        (c-read-char))
+               (make-ctok :kind :float
+                          :val (parse-c-hex-float (coerce int-hex 'string)
+                                                  (coerce frac-hex 'string)
+                                                  (coerce exp-buf 'string)
+                                                  is-f32)
+                          :line line))
+             (progn
+               ;; Skip integer suffixes u/U/l/L
+               (loop while (member (c-peek-char) '(#\u #\U #\l #\L))
+                     do (c-read-char))
+               (make-ctok :kind :int
+                          :val (if (> (length buf) 2)
+                                   (parse-integer (subseq buf 2) :radix 16)
+                                   0)
+                          :line line)))))
       ((and (char= first-ch #\0)
             (member (c-peek-char) '(#\b #\B)))
        (c-read-char)
@@ -224,13 +289,13 @@
                   (t (vector-push-extend (c-read-char) buf))))
        ;; Skip float/int suffixes
        (loop while (member (c-peek-char) '(#\u #\U #\l #\L #\f #\F))
-             do (when (member (c-peek-char) '(#\f #\F)) (setf is-float t))
+             do (when (member (c-peek-char) '(#\f #\F))
+                  (setf is-float t is-f32 t))
                 (c-read-char))
        (if is-float
-           (let ((*readtable* (copy-readtable nil)))
-             (make-ctok :kind :float
-                        :val (ignore-errors (read-from-string buf))
-                        :line line))
+           (make-ctok :kind :float
+                      :val (parse-c-dec-float (coerce buf 'string) is-f32)
+                      :line line)
            (let ((s (coerce buf 'string)))
              (make-ctok :kind :int
                         :val (if (and (> (length s) 1) (char= (char s 0) #\0))
@@ -517,14 +582,21 @@
                                  (dolist (sl (union-type-slots (resolve-named-aggregate base-ty)))
                                    (push sl slots))))
                               (loop
-                                (multiple-value-bind (fname ftype)
-                                    (parse-declarator cp base-ty)
-                                  ;; Skip optional bitfield width `: N`
-                                  (when (cp-eat-op cp ":")
-                                    (parse-const-expr cp))
-                                  (cp-skip-gnu-attrs cp)
-                                  (when fname
-                                    (push (cons fname ftype) slots)))
+                                (if (cp-eat-op cp ":")
+                                    ;; Unnamed bitfield: e.g. `unsigned : 3;` or `int : 0;`
+                                    (let ((bw (truncate (parse-const-expr cp))))
+                                      (cp-skip-gnu-attrs cp)
+                                      (push (cons nil (cons base-ty bw)) slots))
+                                    (multiple-value-bind (fname ftype)
+                                        (parse-declarator cp base-ty)
+                                      (let ((bw (when (cp-eat-op cp ":")
+                                                  (truncate (parse-const-expr cp)))))
+                                        (cp-skip-gnu-attrs cp)
+                                        (cond
+                                          (bw
+                                           (push (cons fname (cons ftype bw)) slots))
+                                          (fname
+                                           (push (cons fname ftype) slots))))))
                                 (unless (cp-eat-op cp ",")
                                   (cp-expect-op cp ";")
                                   (return))))))))
@@ -622,8 +694,8 @@ Returns (values c-type static-p extern-p typedef-p packed-p)."
             (cond
               (resolved-type resolved-type)
               ((equal base-kind "void")   (make-c-prim :void))
-              ((equal base-kind "float")  (make-c-prim :f32))
-              ((member base-kind '("double" "_Float32" "_Float64" "_Float128" "_Float32x" "_Float64x") :test #'equal)
+              ((member base-kind '("float" "_Float32") :test #'equal) (make-c-prim :f32))
+              ((member base-kind '("double" "_Float64" "_Float128" "_Float32x" "_Float64x") :test #'equal)
                (make-c-prim :f64))
               ((or (equal base-kind "_Bool") (equal base-kind "bool")) (make-c-prim :u8))
               ((equal base-kind "__builtin_va_list") (make-array-type :element-type (make-c-prim :u64) :dimensions '(3)))
@@ -738,11 +810,16 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                (cp-expect-op cp ")")
                (when (cp-eat-op cp "(")
                  (multiple-value-bind (ps vp) (parse-param-list-decl cp)
-                   (setf outer-fn-ret ty
-                         ty (make-fn-ptr-type :ret-type outer-fn-ret
-                                              :param-types (mapcar #'cdr ps)
-                                              :variadic-p vp)
-                         is-fn-ptr t)))
+                   (if (and (= inner-ptrs 0) (null inner-dims) (not inner-is-fn))
+                       ;; Parenthesized function name: e.g. `lua_State *(luaL_newstate)(void);`
+                       (setf fn-params ps
+                             variadic-p vp
+                             is-fn t)
+                       (setf outer-fn-ret ty
+                             ty (make-fn-ptr-type :ret-type outer-fn-ret
+                                                  :param-types (mapcar #'cdr ps)
+                                                  :variadic-p vp)
+                             is-fn-ptr t))))
                (when inner-is-fn
                  (setf fn-params inner-fn-params
                        variadic-p inner-variadic-p
@@ -929,6 +1006,34 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
              (cp-expect-op cp ")")
              `(:sizeof-type ,ty)))
          `(:sizeof-expr ,(parse-unary-expr cp))))
+    ((or (cp-is-ident cp "__builtin_offsetof") (cp-is-ident cp "offsetof"))
+     (cp-next cp)
+     (cp-expect-op cp "(")
+     (let* ((ty (parse-type-name cp))
+            (total-off 0)
+            (cur-ty ty))
+       (cp-expect-op cp ",")
+       (let ((fld (ctok-val (cp-next cp))))
+         (multiple-value-bind (off fty) (struct-member-offset-and-type cur-ty fld)
+           (when off (incf total-off off) (setf cur-ty fty))))
+       (loop
+         (cond
+           ((cp-eat-op cp ".")
+            (let ((fld (ctok-val (cp-next cp))))
+              (multiple-value-bind (off fty) (struct-member-offset-and-type cur-ty fld)
+                (when off (incf total-off off) (setf cur-ty fty)))))
+           ((cp-eat-op cp "[")
+            (let ((idx (eval-const-expr cp (parse-expr cp))))
+              (cp-expect-op cp "]")
+              (let ((elem-ty (if (array-type-p cur-ty)
+                                 (array-type-element-type cur-ty)
+                                 cur-ty)))
+                (when (integerp idx)
+                  (incf total-off (* idx (type-size elem-ty))))
+                (setf cur-ty elem-ty))))
+           (t (return))))
+       (cp-expect-op cp ")")
+       `(:lit ,total-off)))
     ((cp-is-ident cp "__builtin_va_arg")
      (cp-next cp)
      (cp-expect-op cp "(")
@@ -986,7 +1091,7 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
        `(:lit ,(ctok-val tok)))
       ((eq (ctok-kind tok) :float)
        (cp-next cp)
-       `(:lit ,(truncate (or (ctok-val tok) 0))))
+       `(:lit ,(or (ctok-val tok) 0.0d0)))
       ((eq (ctok-kind tok) :str)
        (cp-next cp)
        `(:str ,(ctok-val tok)))
@@ -1013,24 +1118,30 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                    (ctok-line tok) (ctok-kind tok) (ctok-val tok))))))
 
 (defun parse-initializer (cp)
-  "Parse scalar expression or brace-enclosed initializer list `{ ... }`."
+  "Parse scalar expression or brace-enclosed initializer list `{ ... }`, including nested C99 designators."
   (if (cp-eat-op cp "{")
       (let ((items '()))
         (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
-              do (cond
-                   ;; C99 designated initializer: .field = val
-                   ((cp-eat-op cp ".")
-                    (let ((fname (ctok-val (cp-next cp))))
-                      (cp-expect-op cp "=")
-                      (push `(:desig-field ,fname ,(parse-initializer cp)) items)))
-                   ;; C99 designated initializer: [idx] = val
-                   ((cp-eat-op cp "[")
-                    (let ((idx (eval-const-expr cp (parse-assign-expr cp))))
-                      (cp-expect-op cp "]")
-                      (cp-expect-op cp "=")
-                      (push `(:desig-idx ,idx ,(parse-initializer cp)) items)))
-                   (t
-                    (push (parse-initializer cp) items)))
+              do (if (or (cp-is-op cp ".") (cp-is-op cp "["))
+                     (let ((path '()))
+                       (loop while (or (cp-is-op cp ".") (cp-is-op cp "["))
+                             do (cond
+                                  ((cp-eat-op cp ".")
+                                   (push (list :field (ctok-val (cp-next cp))) path))
+                                  ((cp-eat-op cp "[")
+                                   (let ((idx (truncate (eval-const-expr cp (parse-assign-expr cp)))))
+                                     (cp-expect-op cp "]")
+                                     (push (list :idx idx) path)))))
+                       (cp-eat-op cp "=")
+                       (let ((val (parse-initializer cp))
+                             (rpath (nreverse path)))
+                         (if (= (length rpath) 1)
+                             (let ((step (first rpath)))
+                               (if (eq (first step) :field)
+                                   (push `(:desig-field ,(second step) ,val) items)
+                                   (push `(:desig-idx ,(second step) ,val) items)))
+                             (push `(:desig-path ,rpath ,val) items))))
+                     (push (parse-initializer cp) items))
                  (cp-eat-op cp ","))
         `(:init-list ,(nreverse items)))
       (parse-assign-expr cp)))
@@ -1041,17 +1152,24 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
 (defun eval-expr-c-type (expr)
   "Infer the static C type of EXPR for constant-expression sizeof(expr) evaluation."
   (cond
-    ((integerp expr) (make-c-prim :i32))
+    ((typep expr 'single-float) (make-c-prim :f32))
+    ((floatp expr)              (make-c-prim :f64))
+    ((integerp expr)
+     (if (or (> expr #x7FFFFFFF) (< expr (- #x80000000)))
+         (make-c-prim :i64)
+         (make-c-prim :i32)))
     ((not (consp expr)) (make-c-prim :i32))
     (t
      (case (car expr)
-       (:lit (make-c-prim :i32))
+       (:lit (eval-expr-c-type (second expr)))
        (:str (make-array-type :element-type (make-c-prim :i8)
                               :dimensions (list (1+ (length (second expr))))))
        (:var (or (and *compiler-state*
                       (gethash (second expr) (compiler-state-var-types *compiler-state*)))
                  (make-c-prim :i32)))
        (:cast (second expr))
+       (:compound-lit (second expr))
+       ((:sizeof-type :sizeof-expr) (make-c-prim :u64))
        ((:deref :index)
         (let ((inner (eval-expr-c-type (second expr))))
           (cond
@@ -1064,26 +1182,57 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
             (t (make-c-prim :i32)))))
        ((:field-val :field-ptr)
         (let* ((base (eval-expr-c-type (second expr)))
-               (st (cond
-                     ((and (eq (car expr) :field-ptr) (pointer-to-p base)) (pointer-to-type base))
-                     (t base)))
+               (st (resolve-named-aggregate
+                    (cond
+                      ((and (eq (car expr) :field-ptr) (pointer-to-p base)) (pointer-to-type base))
+                      (t base))))
                (fld (third expr)))
           (cond
             ((struct-type-p st)
-             (let ((slot (assoc fld (struct-type-slots st) :test #'string=)))
-               (if slot (cdr slot) (make-c-prim :i32))))
+             (let ((slot (assoc fld (struct-type-slots st) :test #'equal)))
+               (if slot (slot-type slot) (make-c-prim :i32))))
             ((union-type-p st)
-             (let ((slot (assoc fld (union-type-slots st) :test #'string=)))
-               (if slot (cdr slot) (make-c-prim :i32))))
+             (let ((slot (assoc fld (union-type-slots st) :test #'equal)))
+               (if slot (slot-type slot) (make-c-prim :i32))))
             (t (make-c-prim :i32)))))
        (:addr (make-pointer-to :type (eval-expr-c-type (second expr))))
+       (:unary
+        (if (eq (second expr) :not)
+            (make-c-prim :i32)
+            (eval-expr-c-type (third expr))))
+       (:ternary
+        (let ((tt (eval-expr-c-type (third expr)))
+              (et (eval-expr-c-type (fourth expr))))
+          (if (>= (type-size tt) (type-size et)) tt et)))
+       (:binop
+        (let ((op (second expr))
+              (lt (eval-expr-c-type (third expr)))
+              (rt (eval-expr-c-type (fourth expr))))
+          (cond
+            ((member op '(:eq :ne :lt :le :gt :ge)) (make-c-prim :i32))
+            ((and (eq op :sub) (pointer-to-p lt) (pointer-to-p rt)) (make-c-prim :i64))
+            ((pointer-to-p lt) lt)
+            ((pointer-to-p rt) rt)
+            ((or (and (prim-type-p lt) (eq (prim-type-kind lt) :f64))
+                 (and (prim-type-p rt) (eq (prim-type-kind rt) :f64)))
+             (make-c-prim :f64))
+            ((or (and (prim-type-p lt) (eq (prim-type-kind lt) :f32))
+                 (and (prim-type-p rt) (eq (prim-type-kind rt) :f32)))
+             (make-c-prim :f32))
+            ((>= (type-size lt) (type-size rt))
+             (if (< (type-size lt) 4) (make-c-prim :i32) lt))
+            (t
+             (if (< (type-size rt) 4) (make-c-prim :i32) rt)))))
+       ((:assign :compound-assign :pre-inc :post-inc)
+        (eval-expr-c-type (if (member (car expr) '(:assign)) (second expr) (third expr))))
+       (:comma (eval-expr-c-type (third expr)))
        (otherwise (make-c-prim :i32))))))
 
 (defun eval-const-expr (cp expr)
-  "Fold a C constant expression into an integer (for array sizes, enums, cases, globals)."
+  "Fold a C constant expression into an integer or IEEE-754 float (for array sizes, enums, cases, globals)."
   (declare (ignore cp))
   (cond
-    ((integerp expr) expr)
+    ((realp expr) expr)
     ((not (consp expr)) 0)
     (t
      (case (car expr)
@@ -1091,12 +1240,20 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
        (:var (or (gethash (second expr) (compiler-state-enums *compiler-state*)) 0))
        (:sizeof-type (type-size (second expr)))
        (:sizeof-expr (type-size (eval-expr-c-type (second expr))))
-       (:cast (eval-const-expr nil (third expr)))
+       (:cast
+        (let ((ty (second expr))
+              (v  (eval-const-expr nil (third expr))))
+          (cond
+            ((not (realp v)) 0)
+            ((and (prim-type-p ty) (eq (prim-type-kind ty) :f32)) (float v 1.0f0))
+            ((and (prim-type-p ty) (eq (prim-type-kind ty) :f64)) (float v 1.0d0))
+            ((or (prim-type-p ty) (enum-type-p ty) (pointer-to-p ty)) (truncate v))
+            (t v))))
        (:unary
         (let ((v (eval-const-expr nil (third expr))))
           (ecase (second expr)
             (:neg    (- v))
-            (:bitnot (lognot v))
+            (:bitnot (lognot (truncate v)))
             (:not    (if (zerop v) 1 0)))))
        (:ternary
         (if (not (zerop (eval-const-expr nil (second expr))))
@@ -1115,13 +1272,17 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
             (:add (+ l r))
             (:sub (- l r))
             (:mul (* l r))
-            (:div (if (zerop r) 0 (truncate l r)))
-            (:mod (if (zerop r) 0 (rem l r)))
-            (:shl (ash l r))
-            (:shr (ash l (- r)))
-            (:and (logand l r))
-            (:or  (logior l r))
-            (:xor (logxor l r))
+            (:div (cond
+                    ((and (zerop r) (or (floatp l) (floatp r))) 0.0d0)
+                    ((zerop r) 0)
+                    ((or (floatp l) (floatp r)) (/ l r))
+                    (t (truncate l r))))
+            (:mod (if (zerop (truncate r)) 0 (rem (truncate l) (truncate r))))
+            (:shl (ash (truncate l) (truncate r)))
+            (:shr (ash (truncate l) (- (truncate r))))
+            (:and (logand (truncate l) (truncate r)))
+            (:or  (logior (truncate l) (truncate r)))
+            (:xor (logxor (truncate l) (truncate r)))
             (:eq  (if (= l r) 1 0))
             (:ne  (if (/= l r) 1 0))
             (:lt  (if (< l r) 1 0))
@@ -1373,7 +1534,7 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                 (setf (cparser-cur-fn-name cp) nil)
                 (setf (gethash name (compiler-state-fn-sigs *compiler-state*))
                       (list fn-params ty variadic-p))
-                (push (list :fn name fn-params ty body static-p)
+                (push (list :fn name fn-params ty body static-p variadic-p)
                       (cparser-fns-emitted cp)))
               (return))
              ;; Function prototype / extern declaration

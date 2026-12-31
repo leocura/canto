@@ -85,6 +85,17 @@
     ((fn-ptr-type-p type) nil)
     (t nil)))
 
+(defun slot-name (slot)
+  (car slot))
+
+(defun slot-type (slot)
+  "Extract the c-type from either (name . c-type) or (name c-type . bit-width)."
+  (if (consp (cdr slot)) (cadr slot) (cdr slot)))
+
+(defun slot-bit-width (slot)
+  "Return integer bit-width if SLOT is a bitfield, or NIL."
+  (if (consp (cdr slot)) (cddr slot) nil))
+
 (defun type-align (type)
   (let ((ty (resolve-named-aggregate type)))
     (cond
@@ -99,17 +110,24 @@
            1
            (let ((max-al 1))
              (dolist (slot (struct-type-slots ty) max-al)
-               (setf max-al (max max-al (type-align (cdr slot))))))))
+               (let ((bw (slot-bit-width slot))
+                     (nm (slot-name slot)))
+                 ;; Unnamed bitfields do not affect struct alignment in SysV AMD64
+                 (unless (and bw (null nm))
+                   (setf max-al (max max-al (type-align (slot-type slot))))))))))
       ((union-type-p ty)
        (if (union-type-packed-p ty)
            1
            (let ((max-al 1))
              (dolist (slot (union-type-slots ty) max-al)
-               (setf max-al (max max-al (type-align (cdr slot))))))))
+               (let ((bw (slot-bit-width slot))
+                     (nm (slot-name slot)))
+                 (unless (and bw (null nm))
+                   (setf max-al (max max-al (type-align (slot-type slot))))))))))
       (t 8))))
 
 (defun type-size (type)
-  "Compute real System V AMD64 C-ABI byte size."
+  "Compute real System V AMD64 C-ABI byte size (including SysV bitfield packing)."
   (let ((ty (resolve-named-aggregate type)))
     (cond
       ((null ty)            0)
@@ -124,30 +142,102 @@
              (apply #'* elem-sz dims)
              8)))
       ((struct-type-p ty)
-       (let ((off 0)
+       (let ((bit-off 0)
              (max-al 1)
              (packed (struct-type-packed-p ty)))
          (dolist (slot (struct-type-slots ty))
-           (let* ((sty (cdr slot))
+           (let* ((nm  (slot-name slot))
+                  (sty (slot-type slot))
+                  (bw  (slot-bit-width slot))
                   (al  (if packed 1 (type-align sty)))
                   (sz  (type-size sty)))
-             (setf off (align-up-bytes off al))
-             (when (> al max-al) (setf max-al al))
-             (incf off sz)))
-         (max 1 (align-up-bytes off (if packed 1 max-al)))))
+             (cond
+               ((null bw)
+                (setf bit-off (align-up-bytes bit-off (* 8 al)))
+                (when (> al max-al) (setf max-al al))
+                (incf bit-off (* 8 sz)))
+               ((= bw 0)
+                ;; Zero-width bitfield aligns to next storage unit boundary
+                (let ((ubits (max 8 (* 8 (max 1 sz)))))
+                  (setf bit-off (align-up-bytes bit-off ubits))))
+               (t
+                (when (and nm (> al max-al)) (setf max-al al))
+                (let ((ubits (max 8 (* 8 (max 1 sz)))))
+                  (unless packed
+                    (let ((unit-start (* ubits (floor bit-off ubits))))
+                      (when (> (+ (- bit-off unit-start) bw) ubits)
+                        (setf bit-off (+ unit-start ubits)))))
+                  (incf bit-off bw))))))
+         (max 1 (align-up-bytes (ceiling bit-off 8) (if packed 1 max-al)))))
       ((union-type-p ty)
        ;; All union members start at offset 0; size is aligned max member size
        (let ((max-sz 0)
              (max-al 1)
              (packed (union-type-packed-p ty)))
          (dolist (slot (union-type-slots ty))
-           (let* ((sty (cdr slot))
+           (let* ((nm  (slot-name slot))
+                  (sty (slot-type slot))
+                  (bw  (slot-bit-width slot))
                   (al  (if packed 1 (type-align sty)))
                   (sz  (type-size sty)))
-             (when (> al max-al) (setf max-al al))
+             (unless (and bw (null nm))
+               (when (> al max-al) (setf max-al al)))
              (when (> sz max-sz) (setf max-sz sz))))
          (max 1 (align-up-bytes max-sz (if packed 1 max-al)))))
       (t 4))))
+
+
+(defun struct-member-offset-and-type (type field-name)
+  "Compute SysV AMD64 byte offset and c-type of FIELD-NAME inside struct/union TYPE.
+Returns (values byte-offset field-c-type) or (values nil nil) if not found."
+  (let ((ty (resolve-named-aggregate type)))
+    (cond
+      ((struct-type-p ty)
+       (let ((bit-off 0)
+             (packed (struct-type-packed-p ty)))
+         (dolist (slot (struct-type-slots ty) (values nil nil))
+           (let* ((nm  (slot-name slot))
+                  (sty (slot-type slot))
+                  (bw  (slot-bit-width slot))
+                  (al  (if packed 1 (type-align sty)))
+                  (sz  (type-size sty)))
+             (cond
+               ((null bw)
+                (setf bit-off (align-up-bytes bit-off (* 8 al)))
+                (when (and nm (equal nm field-name))
+                  (return (values (floor bit-off 8) sty)))
+                (when (and (null nm) (or (struct-type-p (resolve-named-aggregate sty))
+                                         (union-type-p (resolve-named-aggregate sty))))
+                  (multiple-value-bind (sub-off sub-ty)
+                      (struct-member-offset-and-type sty field-name)
+                    (when sub-off
+                      (return (values (+ (floor bit-off 8) sub-off) sub-ty)))))
+                (incf bit-off (* 8 sz)))
+               ((= bw 0)
+                (let ((ubits (max 8 (* 8 (max 1 sz)))))
+                  (setf bit-off (align-up-bytes bit-off ubits))))
+               (t
+                (let ((ubits (max 8 (* 8 (max 1 sz)))))
+                  (unless packed
+                    (let ((unit-start (* ubits (floor bit-off ubits))))
+                      (when (> (+ (- bit-off unit-start) bw) ubits)
+                        (setf bit-off (+ unit-start ubits)))))
+                  (when (and nm (equal nm field-name))
+                    (return (values (floor bit-off 8) sty)))
+                  (incf bit-off bw))))))))
+      ((union-type-p ty)
+       (dolist (slot (union-type-slots ty) (values nil nil))
+         (let ((nm  (slot-name slot))
+               (sty (slot-type slot)))
+           (when (and nm (equal nm field-name))
+             (return (values 0 sty)))
+           (when (and (null nm) (or (struct-type-p (resolve-named-aggregate sty))
+                                    (union-type-p (resolve-named-aggregate sty))))
+             (multiple-value-bind (sub-off sub-ty)
+                 (struct-member-offset-and-type sty field-name)
+               (when sub-off
+                 (return (values sub-off sub-ty))))))))
+      (t (values nil nil)))))
 
 (defun c-type-to-mini-type (type)
   "Convert a Vacietis SysV AMD64 C-ABI type into a CANTO MiniSurface type form."
@@ -164,14 +254,16 @@
        (:u32  '(:u32))
        (:i64  '(:i64))
        (:u64  '(:u64))
-       (:f32  '(:u32))
-       (:f64  '(:u64))
+       (:f32  '(:f32))
+       (:f64  '(:f64))
        (otherwise '(:i32))))
     ((enum-type-p type) '(:i32))
     ((pointer-to-p type)
      `(:ptr ,(c-type-to-mini-type (pointer-to-type type))))
     ((fn-ptr-type-p type)
-     `(:fn-ptr ,(c-type-to-mini-type (fn-ptr-type-ret-type type))))
+     `(:fn-ptr ,(c-type-to-mini-type (fn-ptr-type-ret-type type))
+               (:params ,@(mapcar #'c-type-to-mini-type (fn-ptr-type-param-types type)))
+               ,(if (fn-ptr-type-variadic-p type) :variadic :fixed)))
     ((struct-type-p type)
      `(:struct ,(struct-type-name type)))
     ((union-type-p type)

@@ -37,7 +37,7 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
   (let ((vacietis:*compiler-state* cstate))
     (cond
       ((null init) nil)
-      ((integerp init) init)
+      ((realp init) init)
       ((not (consp init)) nil)
       (t
        (case (car init)
@@ -69,50 +69,105 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
          (:compound-lit
           (lower-global-init (third init) (second init) cstate))
          (:init-list
-          (let ((raw-items (second init))
-                (resolved-ty (vacietis::resolve-named-aggregate ty)))
-            (cond
-              ;; Designated or positional struct initializer
-              ((vacietis:struct-type-p resolved-ty)
-               (let* ((slots (vacietis:struct-type-slots resolved-ty))
-                      (n     (length slots))
-                      (vec   (make-array n :initial-element :zero))
-                      (pos   0))
-                 (dolist (it raw-items)
-                   (cond
-                     ((and (consp it) (eq (car it) :desig-field))
-                      (let ((idx (position (second it) slots :key #'car :test #'string=)))
-                        (when idx
-                          (setf (aref vec idx)
-                                (lower-global-init (third it) (cdr (nth idx slots)) cstate))
-                          (setf pos (1+ idx)))))
-                     ((< pos n)
-                      (setf (aref vec pos)
-                            (lower-global-init it (cdr (nth pos slots)) cstate))
-                      (incf pos))))
-                 `(:init-list ,(coerce vec 'list))))
-              ;; Designated or positional array initializer
-              ((vacietis:array-type-p resolved-ty)
-               (let* ((ety (vacietis:array-type-element-type resolved-ty))
-                      (cap (or (first (vacietis:array-type-dimensions resolved-ty))
-                               (length raw-items)))
-                      (vec (make-array (max cap (length raw-items)) :initial-element :zero))
-                      (pos 0))
-                 (dolist (it raw-items)
-                   (cond
-                     ((and (consp it) (eq (car it) :desig-idx))
-                      (let ((idx (second it)))
-                        (when (and (>= idx 0) (< idx (length vec)))
-                          (setf (aref vec idx) (lower-global-init (third it) ety cstate))
-                          (setf pos (1+ idx)))))
-                     ((< pos (length vec))
-                      (setf (aref vec pos) (lower-global-init it ety cstate))
-                      (incf pos))))
-                 `(:init-list ,(coerce vec 'list))))
-              (t
-               `(:init-list ,(mapcar (lambda (el) (or (lower-global-init el nil cstate) :zero))
-                                     raw-items))))))
-         ((:unary :binop :ternary :land :lor :sizeof-type)
+          (labels ((apply-desig-path (cur-val cur-ty path raw-val)
+                     (let ((rty (vacietis::resolve-named-aggregate cur-ty)))
+                       (if (null path)
+                           (lower-global-init raw-val rty cstate)
+                           (let ((step (first path))
+                                 (rest (rest path)))
+                             (cond
+                               ((and (eq (first step) :field) (vacietis:struct-type-p rty))
+                                (let* ((slots (remove-if (lambda (sl) (eql (vacietis::slot-bit-width sl) 0))
+                                                         (vacietis:struct-type-slots rty)))
+                                       (n (length slots))
+                                       (vec (if (and (consp cur-val) (eq (car cur-val) :init-list))
+                                                (coerce (second cur-val) 'vector)
+                                                (make-array n :initial-element :zero)))
+                                       (idx (position (second step) slots :key #'vacietis::slot-name :test #'equal)))
+                                  (when idx
+                                    (setf (aref vec idx)
+                                          (apply-desig-path (aref vec idx)
+                                                            (vacietis::slot-type (nth idx slots))
+                                                            rest raw-val)))
+                                  `(:init-list ,(coerce vec 'list))))
+                               ((and (eq (first step) :idx) (vacietis:array-type-p rty))
+                                (let* ((ety (vacietis:array-type-element-type rty))
+                                       (cap (or (first (vacietis:array-type-dimensions rty)) (1+ (second step))))
+                                       (vec (if (and (consp cur-val) (eq (car cur-val) :init-list))
+                                                (coerce (second cur-val) 'vector)
+                                                (make-array cap :initial-element :zero)))
+                                       (idx (second step)))
+                                  (when (and (>= idx 0) (< idx (length vec)))
+                                    (setf (aref vec idx)
+                                          (apply-desig-path (aref vec idx) ety rest raw-val)))
+                                  `(:init-list ,(coerce vec 'list))))
+                               (t (lower-global-init raw-val rty cstate))))))))
+            (let ((raw-items (second init))
+                  (resolved-ty (vacietis::resolve-named-aggregate ty)))
+              (cond
+                ;; Designated or positional struct initializer
+                ((vacietis:struct-type-p resolved-ty)
+                 (let* ((slots (remove-if (lambda (sl) (eql (vacietis::slot-bit-width sl) 0))
+                                          (vacietis:struct-type-slots resolved-ty)))
+                        (n     (length slots))
+                        (vec   (make-array n :initial-element :zero))
+                        (pos   0))
+                   (dolist (it raw-items)
+                     (cond
+                       ((and (consp it) (eq (car it) :desig-field))
+                        (let ((idx (position (second it) slots :key #'vacietis::slot-name :test #'equal)))
+                          (when idx
+                            (setf (aref vec idx)
+                                  (lower-global-init (third it) (vacietis::slot-type (nth idx slots)) cstate))
+                            (setf pos (1+ idx)))))
+                       ((and (consp it) (eq (car it) :desig-path))
+                        (let* ((step0 (first (second it)))
+                               (idx (when (eq (first step0) :field)
+                                      (position (second step0) slots :key #'vacietis::slot-name :test #'equal))))
+                          (when idx
+                            (setf (aref vec idx)
+                                  (apply-desig-path (aref vec idx)
+                                                    (vacietis::slot-type (nth idx slots))
+                                                    (rest (second it)) (third it)))
+                            (setf pos (1+ idx)))))
+                       (t
+                        ;; Skip unnamed bitfields in positional initialization
+                        (loop while (and (< pos n) (null (vacietis::slot-name (nth pos slots))))
+                              do (incf pos))
+                        (when (< pos n)
+                          (setf (aref vec pos)
+                                (lower-global-init it (vacietis::slot-type (nth pos slots)) cstate))
+                          (incf pos)))))
+                   `(:init-list ,(coerce vec 'list))))
+                ;; Designated or positional array initializer
+                ((vacietis:array-type-p resolved-ty)
+                 (let* ((ety (vacietis:array-type-element-type resolved-ty))
+                        (cap (or (first (vacietis:array-type-dimensions resolved-ty))
+                                 (length raw-items)))
+                        (vec (make-array (max cap (length raw-items)) :initial-element :zero))
+                        (pos 0))
+                   (dolist (it raw-items)
+                     (cond
+                       ((and (consp it) (eq (car it) :desig-idx))
+                        (let ((idx (second it)))
+                          (when (and (>= idx 0) (< idx (length vec)))
+                            (setf (aref vec idx) (lower-global-init (third it) ety cstate))
+                            (setf pos (1+ idx)))))
+                       ((and (consp it) (eq (car it) :desig-path))
+                        (let* ((step0 (first (second it)))
+                               (idx (when (eq (first step0) :idx) (second step0))))
+                          (when (and idx (>= idx 0) (< idx (length vec)))
+                            (setf (aref vec idx)
+                                  (apply-desig-path (aref vec idx) ety (rest (second it)) (third it)))
+                            (setf pos (1+ idx)))))
+                       ((< pos (length vec))
+                        (setf (aref vec pos) (lower-global-init it ety cstate))
+                        (incf pos))))
+                   `(:init-list ,(coerce vec 'list))))
+                (t
+                 `(:init-list ,(mapcar (lambda (el) (or (lower-global-init el nil cstate) :zero))
+                                       raw-items)))))))
+         ((:unary :binop :ternary :land :lor :sizeof-type :sizeof-expr)
           (vacietis::eval-const-expr nil init))
          (otherwise nil))))))
 
@@ -133,7 +188,7 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
   "Lower a Vacietis C expression into a CANTO MiniSurface expression."
   (cond
     ((null expr) '(canto.mini::mini-lit 0))
-    ((integerp expr) `(canto.mini::mini-lit ,expr))
+    ((realp expr) `(canto.mini::mini-lit ,expr))
     ((not (consp expr)) '(canto.mini::mini-lit 0))
     (t
      (ecase (car expr)
@@ -191,6 +246,16 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                    `(canto.mini::mini-va-start ,(first args)))
                   ((string= raw-fn "__builtin_va_copy")
                    `(canto.mini::mini-va-copy ,(first args) ,(second args)))
+                  ((or (string= raw-fn "__builtin_huge_val")
+                       (string= raw-fn "__builtin_inf"))
+                   '(canto.mini::mini-binop :div (canto.mini::mini-lit 1.0d0) (canto.mini::mini-lit 0.0d0)))
+                  ((or (string= raw-fn "__builtin_huge_valf")
+                       (string= raw-fn "__builtin_inff"))
+                   '(canto.mini::mini-binop :div (canto.mini::mini-lit 1.0f0) (canto.mini::mini-lit 0.0f0)))
+                  ((string= raw-fn "__builtin_nan")
+                   '(canto.mini::mini-binop :div (canto.mini::mini-lit 0.0d0) (canto.mini::mini-lit 0.0d0)))
+                  ((string= raw-fn "__builtin_nanf")
+                   '(canto.mini::mini-binop :div (canto.mini::mini-lit 0.0f0) (canto.mini::mini-lit 0.0f0)))
                   ((string= raw-fn "__builtin_va_end")
                    '(canto.mini::mini-lit 0))
                   ((and (> (length raw-fn) 10) (string= (subseq raw-fn 0 10) "__builtin_"))
@@ -237,12 +302,17 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
         `(canto.mini::mini-init-list
           ,(mapcar (lambda (el)
                      (cond
-                       ((and (consp el) (member (car el) '(:desig-field :desig-idx)))
-                        (lower-c-expr (third el) env-stack cstate))
+                       ((and (consp el) (eq (car el) :desig-field))
+                        `(canto.mini::mini-desig-field ,(second el) ,(lower-c-expr (third el) env-stack cstate)))
+                       ((and (consp el) (eq (car el) :desig-idx))
+                        `(canto.mini::mini-desig-idx ,(second el) ,(lower-c-expr (third el) env-stack cstate)))
+                       ((and (consp el) (eq (car el) :desig-path))
+                        `(canto.mini::mini-desig-path ,(second el) ,(lower-c-expr (third el) env-stack cstate)))
                        (t (lower-c-expr el env-stack cstate))))
                    (second expr))))
        (:compound-lit
-        (lower-c-expr (third expr) env-stack cstate))))))
+        `(canto.mini::mini-compound-lit ,(vacietis:c-type-to-mini-type (second expr))
+                                        ,(lower-c-expr (third expr) env-stack cstate)))))))
 
 (defun lower-c-stmts (stmts env-stack used-names cstate)
   "Lower a list of Vacietis C statements into CANTO MiniSurface statements,
@@ -365,7 +435,12 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
              (slots    (third sd))
              (packed-p (fourth sd))
              (mfields  (mapcar (lambda (sl)
-                                 (list (car sl) (vacietis:c-type-to-mini-type (cdr sl))))
+                                 (let ((fname (vacietis::slot-name sl))
+                                       (fty   (vacietis:c-type-to-mini-type (vacietis::slot-type sl)))
+                                       (bw    (vacietis::slot-bit-width sl)))
+                                   (if bw
+                                       (list (or fname "") fty :bf bw)
+                                       (list fname fty))))
                                slots)))
         (push (if (eq kind :union)
                   `(canto.mini::mini-union ,name ,mfields ,packed-p)
@@ -415,6 +490,7 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
              (ret-ty   (vacietis:c-type-to-mini-type (fourth fn)))
              (body     (fifth fn))
              (static-p (sixth fn))
+             (var-p    (seventh fn))
              (mparams  (mapcar (lambda (p) (list (car p) (vacietis:c-type-to-mini-type (cdr p))))
                                params))
              (used     (make-hash-table :test #'equal)))
@@ -422,7 +498,7 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
           (setf (gethash (first p) used) t))
         (push `(canto.mini::mini-fn ,fname ,mparams ,ret-ty
                                     ,(lower-c-stmts body nil used cstate)
-                                    ,static-p)
+                                    ,static-p ,var-p)
               fns)))
     `(canto.mini::mini-module
       ,(nreverse structs)
@@ -621,6 +697,291 @@ int main(void) {
 }
 ")
 
+
+(defparameter *fpu-torture-source*
+  "
+typedef unsigned int uint32_t;
+typedef long int64_t;
+typedef unsigned long uint64_t;
+
+extern int printf(const char *fmt, ...);
+extern int snprintf(char *buf, unsigned long n, const char *fmt, ...);
+extern double sin(double x);
+extern double cos(double x);
+extern double sqrt(double x);
+extern double atan2(double y, double x);
+
+static double g_pi = 3.141592653589793;
+static float  g_half = 0.5f;
+static double g_arr[3] = { 1.25, 2.5, 0x1.8p+1 }; /* 1.25, 2.5, 3.0 */
+
+typedef struct {
+    uint32_t gp_offset;
+    uint32_t fp_offset;
+    void *overflow_arg_area;
+    void *reg_save_area;
+} fpu_va_list[1];
+
+/* >8 FP arguments (8 in %xmm0..%xmm7 + 2 on stack) + mixed GP arg */
+double sum10_fp(int scale,
+                double a1, double a2, double a3, double a4,
+                double a5, double a6, double a7, double a8,
+                double a9, double a10) {
+    double s = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10;
+    return s * (double)scale;
+}
+
+float add_f32(float a, float b) {
+    return a + b;
+}
+
+/* Variadic double sum including overflow past 8 XMM registers */
+double sum_va_double(int n, ...) {
+    fpu_va_list ap;
+    __builtin_va_start(ap, n);
+    double total = 0.0;
+    for (int i = 0; i < n; i++) {
+        total += __builtin_va_arg(ap, double);
+    }
+    __builtin_va_end(ap);
+    return total;
+}
+
+static int approx_eq(double a, double b, double eps) {
+    double d = a - b;
+    if (d < 0.0) d = -d;
+    return d < eps;
+}
+
+int test_fpu_arith_and_casts(void) {
+    double a = 1.5e1;       /* 15.0 */
+    double b = 0x1.8p+1;    /* 3.0 */
+    double c = (a + b) / 2.0 - 1.5; /* 7.5 */
+    if (!approx_eq(c, 7.5, 1e-12)) return 1;
+
+    float f1 = add_f32(g_half, 1.25f); /* 1.75f */
+    if (!approx_eq((double)f1, 1.75, 1e-6)) return 2;
+
+    /* Mixed-width casts: i32/i64/u32/u64 <-> f32/f64 */
+    int i_neg = -42;
+    double d_neg = (double)i_neg;
+    if ((int)d_neg != -42) return 3;
+
+    uint64_t big_u64 = 0x9000000000000000ul; /* > 2^63 */
+    double d_big = (double)big_u64;
+    uint64_t back_u64 = (uint64_t)d_big;
+    if (back_u64 != big_u64) return 4;
+
+    uint32_t big_u32 = 0xF0000000u;
+    double d_u32 = (double)big_u32;
+    if ((uint32_t)d_u32 != big_u32) return 5;
+
+    /* Global array & float increment */
+    double gs = g_arr[0] + g_arr[1] + g_arr[2]; /* 6.75 */
+    gs++;
+    if (!approx_eq(gs, 7.75, 1e-12)) return 6;
+    return 0;
+}
+
+int test_ieee754_specials(void) {
+    double z = 0.0;
+    double nz = -z;
+    double inf = 1.0 / z;
+    double ninf = -1.0 / z;
+    double nan = z / z;
+
+    /* -0.0 == +0.0, 1.0/-0.0 == -Inf */
+    if (!(nz == 0.0)) return 1;
+    if (nz != 0.0) return 2;
+    if (!(1.0 / nz < 0.0)) return 3;
+
+    /* Inf ordering */
+    if (!(inf > 1e300 && ninf < -1e300 && inf > ninf)) return 4;
+
+    /* NaN unordered semantics: != is true, ==/<=/</>=/> are all false */
+    if (nan == nan) return 5;
+    if (!(nan != nan)) return 6;
+    if (nan < 0.0 || nan <= 0.0 || nan > 0.0 || nan >= 0.0) return 7;
+    if (0.0 < nan || 0.0 <= nan || 0.0 > nan || 0.0 >= nan) return 8;
+
+    /* Float-to-bool truthiness */
+    if (nz) return 9;
+    if (!nan) return 10;
+    if (!(!nz)) return 11;
+    return 0;
+}
+
+int test_abi_libm_and_varargs(void) {
+    /* 10 FP args (stack spill for args 9 & 10) */
+    double s10 = sum10_fp(2, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+    if (!approx_eq(s10, 110.0, 1e-12)) return 1;
+
+    /* libm interop */
+    double pyth = sin(g_pi / 6.0) * sin(g_pi / 6.0) + cos(g_pi / 6.0) * cos(g_pi / 6.0);
+    if (!approx_eq(pyth, 1.0, 1e-12)) return 2;
+    if (!approx_eq(sqrt(2.0) * sqrt(2.0), 2.0, 1e-12)) return 3;
+    if (!approx_eq(atan2(1.0, 1.0) * 4.0, g_pi, 1e-12)) return 4;
+
+    /* Variadic va_arg(ap, double) including float->double default promotion & >8 spill */
+    double vs = sum_va_double(10, 1.0f, 2.0, 3.0f, 4.0, 5.0, 6.0, 7.0, 8.0, 9.5, 10.5);
+    if (!approx_eq(vs, 56.0, 1e-12)) return 5;
+
+    /* snprintf / printf with %f (tests %al = n_xmm and float->double promotion) */
+    char buf[64];
+    float fval = 2.5f;
+    snprintf(buf, 64, \"%.2f/%.1f\", g_pi, fval);
+    if (buf[0] != '3' || buf[1] != '.' || buf[2] != '1' || buf[3] != '4' ||
+        buf[4] != '/' || buf[5] != '2' || buf[6] != '.' || buf[7] != '5') return 6;
+
+    printf(\"PASS: CANTO FPU Torture (s10=%.1f, pyth=%.6f, vs=%.1f, fmt=%s)\\n\",
+           s10, pyth, vs, buf);
+    return 0;
+}
+
+int main(void) {
+    int r = test_fpu_arith_and_casts();
+    if (r != 0) return 10 + r;
+    r = test_ieee754_specials();
+    if (r != 0) return 20 + r;
+    r = test_abi_libm_and_varargs();
+    if (r != 0) return 30 + r;
+    return 0;
+}
+")
+
+
+(defparameter *c99-torture-source*
+  "
+extern int printf(const char *fmt, ...);
+
+struct BF {
+    unsigned int a : 3;
+    int b : 5;
+    unsigned int : 0;
+    unsigned int c : 6;
+    int d : 10;
+};
+
+struct Small2 {
+    int x;
+    int y;
+};
+
+struct Vec2D {
+    double x;
+    double y;
+};
+
+struct Mixed16 {
+    long tag;
+    double val;
+};
+
+struct Big24 {
+    long a;
+    double b;
+    long c;
+};
+
+struct Nested {
+    int head;
+    struct Small2 pair[2];
+    struct BF bf;
+};
+
+static const double G_FOLD_D = (1.5 + 2.5) * 3.0 - 0.5;
+static const int G_FOLD_I = (int)(3.75 * 4.0);
+static struct BF G_BF = { .a = 5, .b = -7, .c = 42, .d = -123 };
+static struct Nested G_NEST = {
+    .head = 9,
+    .pair[1].x = 11,
+    .pair[1].y = 22,
+    .bf.a = 6,
+    .bf.c = 17
+};
+
+static inline int add_inline(int a, int b) {
+    return a + b;
+}
+
+struct Small2 make_small(int x, int y) {
+    struct Small2 s = { x, y };
+    return s;
+}
+
+int sum_small(struct Small2 s) {
+    return s.x + s.y;
+}
+
+struct Vec2D add_vec(struct Vec2D a, struct Vec2D b) {
+    return (struct Vec2D){ .x = a.x + b.x, .y = a.y + b.y };
+}
+
+struct Mixed16 bump_mixed(struct Mixed16 m, long dt, double dv) {
+    struct Mixed16 out = m;
+    out.tag += dt;
+    out.val += dv;
+    return out;
+}
+
+struct Big24 make_big(long a, double b, long c) {
+    struct Big24 r = { a, b, c };
+    return r;
+}
+
+double fold_big(struct Big24 x) {
+    return (double)(x.a + x.c) + x.b;
+}
+
+int switch64_check(long v) {
+    switch (v) {
+        case 10000000001L: return 11;
+        case 20000000002L: return 22;
+        default: return -1;
+    }
+}
+
+int main(void) {
+    /* 1. Bitfields: packing, :0 boundary, signed/unsigned, RMW, inc/dec, global init */
+    if (sizeof(struct BF) != 8) return 1;
+    if (G_BF.a != 5 || G_BF.b != -7 || G_BF.c != 42 || G_BF.d != -123) return 2;
+    struct BF bf = G_BF;
+    bf.a += 2;          /* 5 + 2 = 7 */
+    bf.b += 10;         /* -7 + 10 = 3 */
+    unsigned int old_c = bf.c++;
+    int new_d = --bf.d;
+    if (bf.a != 7 || bf.b != 3 || old_c != 42 || bf.c != 43 || new_d != -124 || bf.d != -124) return 3;
+
+    /* 2. Struct-by-value <= 16B (INTEGER, SSE+SSE, INTEGER+SSE) + compound literals */
+    struct Small2 s = make_small(13, 29);
+    if (sum_small(s) != 42) return 4;
+    struct Vec2D v = add_vec((struct Vec2D){ 1.5, 2.5 }, (struct Vec2D){ 3.5, 4.5 });
+    if (v.x != 5.0 || v.y != 7.0) return 5;
+    struct Mixed16 m = bump_mixed((struct Mixed16){ .tag = 100, .val = 1.25 }, 23, 2.75);
+    if (m.tag != 123 || m.val != 4.0) return 6;
+
+    /* 3. Struct-by-value > 16B (stack pass + hidden sret return) */
+    struct Big24 big = make_big(10, 2.5, 30);
+    struct Big24 copy = big;
+    if (fold_big(copy) != 42.5) return 7;
+
+    /* 4. Nested designated initializers + offsetof + FP constant folding */
+    if (G_FOLD_D != 11.5 || G_FOLD_I != 15) return 8;
+    if (G_NEST.head != 9 || G_NEST.pair[1].x != 11 || G_NEST.pair[1].y != 22 ||
+        G_NEST.bf.a != 6 || G_NEST.bf.c != 17) return 9;
+    if (__builtin_offsetof(struct Nested, pair[1].y) != 16) return 10;
+
+    /* 5. static inline, sizeof complex expr, 64-bit switch */
+    if (add_inline(19, 23) != 42) return 11;
+    if (sizeof(G_NEST.pair) != 16 || sizeof((long)G_NEST.pair[0].x + 1) != 8) return 12;
+    if (switch64_check(10000000001L) != 11 || switch64_check(20000000002L) != 22 ||
+        switch64_check(42L) != -1) return 13;
+
+    printf(\"PASS: C99 torture (bitfields, SysV struct-by-value/sret, compound lit, offsetof, 64b switch)\\n\");
+    return 0;
+}
+")
+
 (defun run-torture-tests ()
   (let ((passed 0)
         (total 0))
@@ -663,7 +1024,33 @@ int main(void) {
           (check "Legacy C goto lowered cleanly with --allow-c-goto"
                  (and (null e2) (canto.mini:mini-payload-p p2))
                  (if e2 (first e2)
-                     (format nil "~D verified stanzas" (canto.mini:mini-payload-stanza-count p2)))))))
+                     (format nil "~D verified stanzas" (canto.mini:mini-payload-stanza-count p2))))))
+      ;; 3. Compile IEEE-754 SSE2 FPU & SysV XMM ABI torture suite
+      (multiple-value-bind (fp fe)
+          (compile-c-string *fpu-torture-source* :filename "fpu_torture.c")
+        (check "Vacietis -> CANTO compiled IEEE-754 SSE2 FPU torture suite"
+               (and (null fe) (canto.mini:mini-payload-p fp))
+               (if fe (first fe)
+                   (format nil "~D verified stanzas, ~D real ops"
+                           (canto.mini:mini-payload-stanza-count fp)
+                           (canto.mini:mini-payload-real-ops fp))))
+        (when fp
+          (let ((asm (canto.mini:mini-payload-asm-text fp)))
+            (check "Emitted x86-64 has SSE2 addsd/mulsd/ucomisd/cvtsi2sd/movaps"
+                   (and (search "addsd" asm)
+                        (search "mulsd" asm)
+                        (search "ucomisd" asm)
+                        (search "cvtsi2sd" asm)
+                        (search "movaps" asm))))))
+      ;; C99 bitfields, struct-by-value, compound literals, offsetof torture
+      (multiple-value-bind (c99p c99e)
+          (compile-c-string *c99-torture-source* :filename "c99_torture.c")
+        (check "Compile C99 torture (bitfields + SysV struct-by-value/sret + offsetof)"
+               (and c99p (null c99e))
+               (if c99e (format nil "~S" c99e)
+                   (format nil "~D verified stanzas, ~D real ops"
+                           (canto.mini:mini-payload-stanza-count c99p)
+                           (canto.mini:mini-payload-real-ops c99p))))))
     (format t "~%~D/~D C89 Frontend tests passed.~%" passed total)
     (= passed total)))
 
@@ -701,8 +1088,15 @@ int main(void) {
           do (cond
                ((string= a "--test") (setf mode :test))
                ((string= a "--emit-torture") (setf mode :emit-torture))
+               ((string= a "--emit-fpu-torture") (setf mode :emit-fpu-torture))
+               ((string= a "--emit-c99-torture") (setf mode :emit-c99-torture))
                ((string= a "--allow-c-goto") (setf allow-goto t))
                ((string= a "--trace") (setf trace t))
+               ((string= a "--meter=strict") (setf canto.mini:*meter-mode* :strict))
+               ((string= a "--meter=soft") (setf canto.mini:*meter-mode* :soft))
+               ((string= a "--meter")
+                (let ((m (pop args)))
+                  (setf canto.mini:*meter-mode* (if (string-equal m "soft") :soft :strict))))
                ((string= a "-o") (setf out-s (pop args)))
                ((string= a "--pir") (setf pir-out (pop args)))
                ((string= a "--midi") (setf midi-out (pop args)))
@@ -726,6 +1120,40 @@ int main(void) {
          (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
          (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
          (format t "Compiled C89 Torture Suite (~D verified stanzas) -> ~A~%"
+                 (canto.mini:mini-payload-stanza-count payload) out-s)
+         (exit-with 0)))
+      (:emit-fpu-torture
+       (unless out-s
+         (setf out-s in-file))
+       (unless out-s
+         (format *error-output* "Usage: canto-c-frontend.lisp --emit-fpu-torture -o <out.s>~%")
+         (exit-with 2))
+       (multiple-value-bind (payload errs)
+           (compile-c-string *fpu-torture-source* :filename "fpu_torture.c" :trace trace)
+         (when errs
+           (dolist (e errs) (format *error-output* "~A~%" e))
+           (exit-with 1))
+         (write-text-file out-s (canto.mini:mini-payload-asm-text payload))
+         (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
+         (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
+         (format t "Compiled FPU Torture Suite (~D verified stanzas) -> ~A~%"
+                 (canto.mini:mini-payload-stanza-count payload) out-s)
+         (exit-with 0)))
+      (:emit-c99-torture
+       (unless out-s
+         (setf out-s in-file))
+       (unless out-s
+         (format *error-output* "Usage: canto-c-frontend.lisp --emit-c99-torture -o <out.s>~%")
+         (exit-with 2))
+       (multiple-value-bind (payload errs)
+           (compile-c-string *c99-torture-source* :filename "c99_torture.c" :trace trace)
+         (when errs
+           (dolist (e errs) (format *error-output* "~A~%" e))
+           (exit-with 1))
+         (write-text-file out-s (canto.mini:mini-payload-asm-text payload))
+         (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
+         (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
+         (format t "Compiled C99 Torture Suite (~D verified stanzas) -> ~A~%"
                  (canto.mini:mini-payload-stanza-count payload) out-s)
          (exit-with 0)))
       (:compile

@@ -91,6 +91,41 @@ if [[ "$(uname -m)" == "x86_64" ]] && command -v as >/dev/null 2>&1 && command -
     gcc "$TMP_DIR/c89_torture.s" -o "$TMP_DIR/c89_torture"
     "$TMP_DIR/c89_torture"
 
+    run_lisp "$CANTO_DIR/canto-c-frontend.lisp" --meter=soft --emit-torture "$TMP_DIR/c89_torture_soft.s" >/dev/null
+    if grep -q "%r11d" "$TMP_DIR/c89_torture_soft.s"; then
+        echo "FAIL: --meter=soft emitted %r11d padding instructions" >&2
+        exit 1
+    fi
+    gcc "$TMP_DIR/c89_torture_soft.s" -o "$TMP_DIR/c89_torture_soft"
+    "$TMP_DIR/c89_torture_soft" >/dev/null
+    echo "PASS: --meter=soft C89 torture (0 %r11d pad ops, cmp+jcc fusion verified)"
+
+    run_lisp "$CANTO_DIR/canto-c-frontend.lisp" --meter=strict --emit-fpu-torture "$TMP_DIR/fpu_strict.s" >/dev/null
+    gcc "$TMP_DIR/fpu_strict.s" -lm -o "$TMP_DIR/fpu_strict"
+    "$TMP_DIR/fpu_strict"
+
+    run_lisp "$CANTO_DIR/canto-c-frontend.lisp" --meter=soft --emit-fpu-torture "$TMP_DIR/fpu_soft.s" >/dev/null
+    if grep -q "%r11d" "$TMP_DIR/fpu_soft.s"; then
+        echo "FAIL: --meter=soft FPU torture emitted %r11d padding instructions" >&2
+        exit 1
+    fi
+    gcc "$TMP_DIR/fpu_soft.s" -lm -o "$TMP_DIR/fpu_soft"
+    "$TMP_DIR/fpu_soft" >/dev/null
+    echo "PASS: --meter=soft IEEE-754 SSE2 FPU torture (libm, NaN/Inf/-0.0, >8 FP args, va_arg double)"
+
+    run_lisp "$CANTO_DIR/canto-c-frontend.lisp" --meter=strict --emit-c99-torture "$TMP_DIR/c99_strict.s" >/dev/null
+    gcc "$TMP_DIR/c99_strict.s" -o "$TMP_DIR/c99_strict"
+    "$TMP_DIR/c99_strict"
+
+    run_lisp "$CANTO_DIR/canto-c-frontend.lisp" --meter=soft --emit-c99-torture "$TMP_DIR/c99_soft.s" >/dev/null
+    if grep -q "%r11d" "$TMP_DIR/c99_soft.s"; then
+        echo "FAIL: --meter=soft C99 torture emitted %r11d padding instructions" >&2
+        exit 1
+    fi
+    gcc "$TMP_DIR/c99_soft.s" -o "$TMP_DIR/c99_soft"
+    "$TMP_DIR/c99_soft" >/dev/null
+    echo "PASS: --meter=soft C99 torture (bitfields, SysV struct-by-value/sret, compound lit, offsetof, 64b switch)"
+
     cat << 'EOF' > "$TMP_DIR/tu_a.c"
 static int secret(int x) { return x * 3; }
 int tu_a_compute(int x) { return secret(x) + 1; }
