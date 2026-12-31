@@ -2966,6 +2966,95 @@ Returns (values case-list case-ht def-lbl)."
       (t
        (when (> sz 0) (format out "    .zero ~D~%" sz))))))
 
+(defparameter *callee-saved-gprs*
+  '(("%rbx" . "%ebx") ("%r12" . "%r12d") ("%r13" . "%r13d") ("%r14" . "%r14d") ("%r15" . "%r15d"))
+  "SysV AMD64 callee-saved GPRs available for function-local register allocation.")
+
+(defun allocate-callee-saved-gprs (stanzas params fn-param-tys fn-ret-ty reg-offs)
+  "Allocate up to 5 hottest eligible virtual registers to callee-saved GPRs.
+Returns (values reg-map used-list) where reg-map maps vreg -> (reg64 . reg32) and
+used-list is a list of (vreg reg64 reg32)."
+  (let ((disqual (make-hash-table :test #'equal))
+        (counts  (make-hash-table :test #'equal)))
+    (maphash (lambda (k v) (declare (ignore v)) (setf (gethash k disqual) t)) reg-offs)
+    ;; Disqualify float parameters
+    (loop for p in params
+          for idx from 0
+          for pty = (when (and fn-param-tys (< idx (length fn-param-tys))) (nth idx fn-param-tys))
+          when (or (type-f32-p pty) (type-f64-p pty))
+          do (setf (gethash (var-to-reg p) disqual) t))
+    (flet ((disq (x) (when (reg-operand-p x) (setf (gethash x disqual) t)))
+           (bump (x &optional (w 1))
+             (when (reg-operand-p x)
+               (incf (gethash x counts 0) w))))
+      (dolist (stz stanzas)
+        (dolist (ln (third stz))
+          (dolist (op (cddr ln))
+            (case (car op)
+              (sched-op
+               (let ((kind (second op))
+                     (dst  (third op))
+                     (args (cdddr op)))
+                 (case kind
+                   ((:pad-alu :pad-mem-mid :pad-mem-rhyme) nil)
+                   (:lea-local
+                    (disq (first args))
+                    (bump dst))
+                   ((:fadd :fsub :fmul :fdiv :fneg :fcmp :fcvt)
+                    (disq dst)
+                    (dolist (r (collect-regs-in-list args)) (disq r)))
+                   (:va-arg
+                    (when (eql (second args) 1) (disq dst))
+                    (bump dst)
+                    (bump (first args)))
+                   (:call
+                    (let ((arg-specs (fourth args))
+                          (ret-cls   (or (fifth args) :gp)))
+                      (when (member ret-cls '(:f32 :f64) :test #'eq) (disq dst))
+                      (dolist (aspec arg-specs)
+                        (when (and (consp aspec) (member (second aspec) '(:f32 :f64) :test #'eq))
+                          (disq (first aspec))))
+                      (bump dst)
+                      (dolist (r (collect-regs-in-list arg-specs)) (bump r))))
+                   (:call-indirect
+                    (let ((fptr (first args))
+                          (arg-specs (second args))
+                          (ret-cls   (or (third args) :gp)))
+                      (when (member ret-cls '(:f32 :f64) :test #'eq) (disq dst))
+                      (dolist (aspec arg-specs)
+                        (when (and (consp aspec) (member (second aspec) '(:f32 :f64) :test #'eq))
+                          (disq (first aspec))))
+                      (bump dst)
+                      (bump fptr)
+                      (dolist (r (collect-regs-in-list arg-specs)) (bump r))))
+                   (otherwise
+                    (bump dst)
+                    (dolist (r (collect-regs-in-list args)) (bump r))))))
+              (sched-term
+               (let ((tkind (second op))
+                     (targs (cdddr op)))
+                 (case tkind
+                   (cfg-br  (bump (first targs)))
+                   (cfg-ret
+                    (if (or (type-f32-p fn-ret-ty) (type-f64-p fn-ret-ty))
+                        (disq (first targs))
+                        (bump (first targs))))))))))))
+    ;; Sort eligible vregs by use+def frequency (preferring hot vars with >= 2 refs)
+    (let ((cands '()))
+      (maphash (lambda (v cnt)
+                 (when (and (>= cnt 2) (not (gethash v disqual)))
+                   (push (cons v cnt) cands)))
+               counts)
+      (setf cands (sort cands #'> :key #'cdr))
+      (let ((reg-map (make-hash-table :test #'equal))
+            (used '()))
+        (loop for c in cands
+              for gpr in *callee-saved-gprs*
+              do (let ((v (car c)))
+                   (setf (gethash v reg-map) gpr)
+                   (push (list v (car gpr) (cdr gpr)) used)))
+        (values reg-map (nreverse used))))))
+
 (defun emit-x86-64-module (sched-ast me)
   "Emit standalone PIE-safe SysV AMD64 AT&T x86-64 assembly with .rodata/.data/.bss and .p2align 6 stanzas."
   ;; Pre-render .data globals into a buffer FIRST so any string literals inside
@@ -3045,88 +3134,110 @@ Returns (values case-list case-ht def-lbl)."
                (static-p (seventh sfn))
                (slots    (make-hash-table :test #'equal))
                (reg-offs (make-hash-table :test #'equal))
-               (next-off 8))
-          ;; Assign 64-bit stack slots to every local/param/temp
-          (dolist (loc locals)
-            (setf (gethash loc slots) (- next-off))
-            (incf next-off 8))
+               (next-off 0))
           ;; Assign inline stack regions for local structs & arrays (16-byte aligned)
           (dolist (reg-spec regions)
             (let* ((rname (car reg-spec))
                    (rsz   (align-up (cdr reg-spec) 8)))
               (setf next-off (align-up (+ next-off rsz) 16))
               (setf (gethash rname reg-offs) (- next-off))))
-          (let* ((uses-va-p
-                   (some (lambda (stz)
-                           (some (lambda (ln)
-                                   (some (lambda (op)
-                                           (and (eq (car op) 'sched-op)
-                                                (eq (second op) :va-start)))
-                                         (cddr ln)))
-                                 (third stz)))
-                         stanzas))
-                 (va-save-off
-                   (when uses-va-p
-                     (setf next-off (align-up (+ next-off 176) 16))
-                     (- next-off)))
-                 (va-lbl-idx 0)
-                 (fcvt-lbl-idx 0)
-                 (fn-sig      (gethash fn-name (mod-env-fns me)))
+          (let* ((fn-sig      (gethash fn-name (mod-env-fns me)))
                  (fn-param-tys (when fn-sig (mapcar #'second (first fn-sig))))
-                 (fn-ret-ty   (if fn-sig (second fn-sig) '(:i32)))
-                 (fn-agg-ret-p (type-aggregate-p fn-ret-ty))
-                 (fn-ret-classes (when fn-agg-ret-p (classify-sysv-aggregate fn-ret-ty (mod-env-structs me))))
-                 (fn-sret-p   (and fn-agg-ret-p (equal fn-ret-classes '(:memory))))
-                 (sret-off    (when fn-sret-p
-                                (incf next-off 8)
-                                (- next-off)))
-                 (frame-bytes (align-up (max 16 next-off) 16)))
-            (labels ((pic-got-sym-p (gname)
-                       (let ((ginfo (gethash gname (mod-env-globals me))))
-                         (or (null ginfo)
-                             (fifth ginfo)
-                             (and *pic-mode* (not (fourth ginfo))))))
-                     (pic-got-fn-p (fname)
-                       (and *pic-mode*
-                            (let ((finfo (gethash fname (mod-env-fns me))))
-                              (or (null finfo) (third finfo) (not (fifth finfo))))))
-                     (slot-ref (reg)
-                       (let ((off (gethash reg slots)))
-                         (unless off (error "Unallocated register slot: ~A" reg))
-                         (format nil "~D(%rbp)" off)))
-                     (emit-load-32 (operand reg32)
-                       (if (integerp operand)
-                           (format out "    movl $0x~X, ~A~%" (logand operand #xFFFFFFFF) reg32)
-                           (format out "    movl ~A, ~A~%" (slot-ref operand) reg32)))
-                     (emit-load-64 (operand reg64)
-                       (if (integerp operand)
-                           (if (and (>= operand (- #x80000000)) (<= operand #x7FFFFFFF))
-                               (format out "    movq $~D, ~A~%" operand reg64)
-                               (format out "    movabsq $0x~X, ~A~%" (logand operand #xFFFFFFFFFFFFFFFF) reg64))
-                           (format out "    movq ~A, ~A~%" (slot-ref operand) reg64)))
-                     (emit-mem-load (addr-expr w sgn dst)
-                       (ecase w
-                         (1 (if (= sgn 1)
-                                (format out "    movsbq ~A, %rax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))
-                                (format out "    movzbl ~A, %eax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))))
-                         (2 (if (= sgn 1)
-                                (format out "    movswq ~A, %rax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))
-                                (format out "    movzwl ~A, %eax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))))
-                         (4 (if (= sgn 1)
-                                (format out "    movslq ~A, %rax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))
-                                (format out "    movl ~A, %eax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))))
-                         (8 (format out "    movq ~A, %rax~%    movq %rax, ~A~%"
-                                    addr-expr (slot-ref dst)))))
-                     (emit-mem-store (val-reg addr-expr w)
-                       (ecase w
-                         (1 (format out "    movl ~A, %edx~%    movb %dl, ~A~%"
-                                    (slot-ref val-reg) addr-expr))
-                         (2 (format out "    movl ~A, %edx~%    movw %dx, ~A~%"
-                                    (slot-ref val-reg) addr-expr))
-                         (4 (format out "    movl ~A, %edx~%    movl %edx, ~A~%"
-                                    (slot-ref val-reg) addr-expr))
-                         (8 (format out "    movq ~A, %rdx~%    movq %rdx, ~A~%"
-                                    (slot-ref val-reg) addr-expr))))
+                 (fn-ret-ty   (if fn-sig (second fn-sig) '(:i32))))
+            (multiple-value-bind (reg-alloc raw-callees)
+                (allocate-callee-saved-gprs stanzas params fn-param-tys fn-ret-ty reg-offs)
+              ;; Assign 64-bit stack slots only to non-register-allocated locals/params/temps
+              (dolist (loc locals)
+                (unless (gethash loc reg-alloc)
+                  (incf next-off 8)
+                  (setf (gethash loc slots) (- next-off))))
+              ;; Reserve save slots for allocated callee-saved GPRs
+              (let* ((used-callees
+                       (loop for (v r64 r32) in raw-callees
+                             do (incf next-off 8)
+                             collect (list v r64 r32 (- next-off))))
+                     (uses-va-p
+                       (some (lambda (stz)
+                               (some (lambda (ln)
+                                       (some (lambda (op)
+                                               (and (eq (car op) 'sched-op)
+                                                    (eq (second op) :va-start)))
+                                             (cddr ln)))
+                                     (third stz)))
+                             stanzas))
+                     (va-save-off
+                       (when uses-va-p
+                         (setf next-off (align-up (+ next-off 176) 16))
+                         (- next-off)))
+                     (va-lbl-idx 0)
+                     (fcvt-lbl-idx 0)
+                     (fn-agg-ret-p (type-aggregate-p fn-ret-ty))
+                     (fn-ret-classes (when fn-agg-ret-p (classify-sysv-aggregate fn-ret-ty (mod-env-structs me))))
+                     (fn-sret-p   (and fn-agg-ret-p (equal fn-ret-classes '(:memory))))
+                     (sret-off    (when fn-sret-p
+                                    (incf next-off 8)
+                                    (- next-off)))
+                     (frame-bytes (align-up (max 16 next-off) 16)))
+                (labels ((pic-got-sym-p (gname)
+                           (let ((ginfo (gethash gname (mod-env-globals me))))
+                             (or (null ginfo)
+                                 (fifth ginfo)
+                                 (and *pic-mode* (not (fourth ginfo))))))
+                         (pic-got-fn-p (fname)
+                           (and *pic-mode*
+                                (let ((finfo (gethash fname (mod-env-fns me))))
+                                  (or (null finfo) (third finfo) (not (fifth finfo))))))
+                         (slot-ref (reg)
+                           (let ((gpr (gethash reg reg-alloc)))
+                             (if gpr
+                                 (car gpr)
+                                 (let ((off (gethash reg slots)))
+                                   (unless off (error "Unallocated register slot: ~A" reg))
+                                   (format nil "~D(%rbp)" off)))))
+                         (slot-ref-32 (reg)
+                           (let ((gpr (gethash reg reg-alloc)))
+                             (if gpr
+                                 (cdr gpr)
+                                 (let ((off (gethash reg slots)))
+                                   (unless off (error "Unallocated register slot: ~A" reg))
+                                   (format nil "~D(%rbp)" off)))))
+                         (emit-epilogue ()
+                           (dolist (cs used-callees)
+                             (format out "    movq ~D(%rbp), ~A~%" (fourth cs) (second cs)))
+                           (format out "    leave~%    ret~%"))
+                         (emit-load-32 (operand reg32)
+                           (if (integerp operand)
+                               (format out "    movl $0x~X, ~A~%" (logand operand #xFFFFFFFF) reg32)
+                               (format out "    movl ~A, ~A~%" (slot-ref-32 operand) reg32)))
+                         (emit-load-64 (operand reg64)
+                           (if (integerp operand)
+                               (if (and (>= operand (- #x80000000)) (<= operand #x7FFFFFFF))
+                                   (format out "    movq $~D, ~A~%" operand reg64)
+                                   (format out "    movabsq $0x~X, ~A~%" (logand operand #xFFFFFFFFFFFFFFFF) reg64))
+                               (format out "    movq ~A, ~A~%" (slot-ref operand) reg64)))
+                         (emit-mem-load (addr-expr w sgn dst)
+                           (ecase w
+                             (1 (if (= sgn 1)
+                                    (format out "    movsbq ~A, %rax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))
+                                    (format out "    movzbl ~A, %eax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))))
+                             (2 (if (= sgn 1)
+                                    (format out "    movswq ~A, %rax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))
+                                    (format out "    movzwl ~A, %eax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))))
+                             (4 (if (= sgn 1)
+                                    (format out "    movslq ~A, %rax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))
+                                    (format out "    movl ~A, %eax~%    movq %rax, ~A~%" addr-expr (slot-ref dst))))
+                             (8 (format out "    movq ~A, %rax~%    movq %rax, ~A~%"
+                                        addr-expr (slot-ref dst)))))
+                         (emit-mem-store (val-reg addr-expr w)
+                           (ecase w
+                             (1 (format out "    movl ~A, %edx~%    movb %dl, ~A~%"
+                                        (slot-ref-32 val-reg) addr-expr))
+                             (2 (format out "    movl ~A, %edx~%    movw %dx, ~A~%"
+                                        (slot-ref-32 val-reg) addr-expr))
+                             (4 (format out "    movl ~A, %edx~%    movl %edx, ~A~%"
+                                        (slot-ref-32 val-reg) addr-expr))
+                             (8 (format out "    movq ~A, %rdx~%    movq %rdx, ~A~%"
+                                        (slot-ref val-reg) addr-expr))))
                      (emit-call-args-and-invoke (arg-specs invoke-fn)
                        (let ((gp-loads '())
                              (xmm-loads '())
@@ -3211,6 +3322,9 @@ Returns (values case-list case-ht def-lbl)."
               (format out "    pushq %rbp~%")
               (format out "    movq %rsp, %rbp~%")
               (format out "    subq $~D, %rsp~%" frame-bytes)
+              ;; Save allocated callee-saved GPRs
+              (dolist (cs used-callees)
+                (format out "    movq ~A, ~D(%rbp)~%" (second cs) (fourth cs)))
               ;; Save SysV AMD64 GP (%rdi..%r9) & XMM (%xmm0..%xmm7) arg regs into 176B reg_save_area
               (when va-save-off
                 (loop for areg in *sysv-arg-regs*
@@ -3333,9 +3447,15 @@ Returns (values case-list case-ht def-lbl)."
                                           (progn
                                             (format out "    movabsq $0x~X, %rax~%" (logand src #xFFFFFFFFFFFFFFFF))
                                             (format out "    movq %rax, ~A~%" (slot-ref dst))))
-                                      (progn
-                                        (format out "    movq ~A, %rax~%" (slot-ref src))
-                                        (format out "    movq %rax, ~A~%" (slot-ref dst))))))
+                                      (let ((sr (slot-ref src))
+                                            (dr (slot-ref dst)))
+                                        (cond
+                                          ((string= sr dr) nil)
+                                          ((or (gethash src reg-alloc) (gethash dst reg-alloc))
+                                           (format out "    movq ~A, ~A~%" sr dr))
+                                          (t
+                                           (format out "    movq ~A, %rax~%" sr)
+                                           (format out "    movq %rax, ~A~%" dr)))))))
                                (:cast
                                 (let ((src (first args))
                                       (sw  (second args))
@@ -3699,9 +3819,9 @@ Returns (values case-list case-ht def-lbl)."
                                     ((= idx-w 8)
                                      (format out "    movq ~A, %rcx~%" (slot-ref idx)))
                                     ((= idx-sgn 0)
-                                     (format out "    movl ~A, %ecx~%" (slot-ref idx)))
+                                     (format out "    movl ~A, %ecx~%" (slot-ref-32 idx)))
                                     (t
-                                     (format out "    movslq ~A, %rcx~%" (slot-ref idx))))
+                                     (format out "    movslq ~A, %rcx~%" (slot-ref-32 idx))))
                                   (emit-mem-load (format nil "(%rax,%rcx,~D)" w) w sgn dst)))
                                (:store-idx
                                 (let ((base (first args)) (idx (second args)) (w (third args))
@@ -3712,9 +3832,9 @@ Returns (values case-list case-ht def-lbl)."
                                     ((= idx-w 8)
                                      (format out "    movq ~A, %rcx~%" (slot-ref idx)))
                                     ((= idx-sgn 0)
-                                     (format out "    movl ~A, %ecx~%" (slot-ref idx)))
+                                     (format out "    movl ~A, %ecx~%" (slot-ref-32 idx)))
                                     (t
-                                     (format out "    movslq ~A, %rcx~%" (slot-ref idx))))
+                                     (format out "    movslq ~A, %rcx~%" (slot-ref-32 idx))))
                                   (emit-mem-store dst (format nil "(%rax,%rcx,~D)" w) w)))
                                (:load-off
                                 (let ((base (first args)) (off (second args))
@@ -3960,8 +4080,9 @@ Returns (values case-list case-ht def-lbl)."
                                 (cond
                                   (fn-sret-p
                                    (let ((rsz (max 1 (type-size fn-ret-ty (mod-env-structs me)))))
-                                     (format out "    movq ~D(%rbp), %rdi~%    movq ~A, %rsi~%    movq $~D, %rcx~%    rep movsb~%    movq ~D(%rbp), %rax~%    leave~%    ret~%"
-                                             sret-off (slot-ref (first targs)) rsz sret-off)))
+                                     (format out "    movq ~D(%rbp), %rdi~%    movq ~A, %rsi~%    movq $~D, %rcx~%    rep movsb~%    movq ~D(%rbp), %rax~%"
+                                             sret-off (slot-ref (first targs)) rsz sret-off)
+                                     (emit-epilogue)))
                                   (fn-agg-ret-p
                                    (let ((rgp 0) (rxmm 0)
                                          (rsz (max 1 (type-size fn-ret-ty (mod-env-structs me)))))
@@ -3979,15 +4100,17 @@ Returns (values case-list case-ht def-lbl)."
                                                     (format out "    movq ~D(%r10), ~A~%"
                                                             off (if (= rgp 0) "%rax" "%rdx"))
                                                     (incf rgp))))
-                                     (format out "    leave~%    ret~%")))
+                                     (emit-epilogue)))
                                   ((type-f32-p fn-ret-ty)
-                                   (format out "    movss ~A, %xmm0~%    leave~%    ret~%" (slot-ref (first targs))))
+                                   (format out "    movss ~A, %xmm0~%" (slot-ref (first targs)))
+                                   (emit-epilogue))
                                   ((type-f64-p fn-ret-ty)
-                                   (format out "    movsd ~A, %xmm0~%    leave~%    ret~%" (slot-ref (first targs))))
+                                   (format out "    movsd ~A, %xmm0~%" (slot-ref (first targs)))
+                                   (emit-epilogue))
                                   (t
                                    (emit-load-64 (first targs) "%rax")
-                                   (format out "    leave~%    ret~%")))))))))))))))))
-              (format out ".size ~A, .-~A~%~%" fn-name fn-name)))))
+                                   (emit-epilogue)))))))))))))))))
+              (format out ".size ~A, .-~A~%~%" fn-name fn-name)))))))
       (format out ".section .note.GNU-stack,\"\",@progbits~%"))))
 
 ;;; ===========================================================================
@@ -4262,6 +4385,210 @@ Returns (values case-list case-ht def-lbl)."
                       :pad-ops (or (getf stats :pad-ops) 0))))
       `(pir-bundle ,payload))))
 
+(defun opt-mask-u (w v)
+  (logand v (if (= w 8) #xFFFFFFFFFFFFFFFF #xFFFFFFFF)))
+
+(defun opt-mask-s (w v)
+  (let* ((u (opt-mask-u w v))
+         (sign (ash 1 (1- (* 8 w)))))
+    (if (>= u sign) (- u (ash 1 (* 8 w))) u)))
+
+(defun temp-reg-p (r)
+  (and (stringp r) (>= (length r) 2) (string= (subseq r 0 2) "%t")))
+
+(defun optimize-cfg-blocks (blocks regions)
+  "MiniCFG optimization pass: unreachable block elimination, local constant folding,
+algebraic identities, copy propagation, and function-wide dead-temp elimination."
+  (when (null blocks) (return-from optimize-cfg-blocks blocks))
+  ;; 1. Unreachable block elimination (BFS from entry block)
+  (let ((blk-map (make-hash-table :test #'equal))
+        (visited (make-hash-table :test #'equal)))
+    (dolist (b blocks) (setf (gethash (second b) blk-map) b))
+    (let ((queue (list (second (first blocks)))))
+      (setf (gethash (first queue) visited) t)
+      (loop while queue
+            do (let* ((lbl (pop queue))
+                      (blk (gethash lbl blk-map))
+                      (term (and blk (fourth blk))))
+                 (when term
+                   (case (car term)
+                     (cfg-jmp
+                      (let ((t1 (second term)))
+                        (unless (gethash t1 visited)
+                          (setf (gethash t1 visited) t)
+                          (push t1 queue))))
+                     (cfg-br
+                      (dolist (tg (list (third term) (fourth term)))
+                        (unless (gethash tg visited)
+                          (setf (gethash tg visited) t)
+                          (push tg queue)))))))))
+    (setf blocks (remove-if-not (lambda (b) (gethash (second b) visited)) blocks)))
+  ;; 2. Compute address-taken locals/regions
+  (let ((addr-taken (make-hash-table :test #'equal)))
+    (dolist (r regions) (setf (gethash (car r) addr-taken) t))
+    (dolist (b blocks)
+      (dolist (op (third b))
+        (when (eq (second op) :lea-local)
+          (setf (gethash (fourth op) addr-taken) t))))
+    ;; 3. Per-block local constant folding, algebraic identities, copy propagation
+    (setf blocks
+          (mapcar
+           (lambda (blk)
+             (let ((cenv (make-hash-table :test #'equal))
+                   (kmap (make-hash-table :test #'equal))
+                   (out-ops '()))
+               (labels ((kill-reg (r)
+                          (remhash r cenv)
+                          (remhash r kmap)
+                          (let ((stale '()))
+                            (maphash (lambda (k v) (when (equal v r) (push k stale))) kmap)
+                            (dolist (k stale) (remhash k kmap))))
+                        (sub-copy (x)
+                          (if (reg-operand-p x) (or (gethash x kmap) x) x))
+                        (sub-val (x)
+                          (cond
+                            ((integerp x) x)
+                            ((reg-operand-p x)
+                             (multiple-value-bind (cv ok) (gethash x cenv)
+                               (if ok cv (or (gethash x kmap) x))))
+                            (t x))))
+                 (dolist (op (third blk))
+                   (let* ((kind (second op))
+                          (dst  (third op))
+                          (args (cdddr op))
+                          (new-op op))
+                     (case kind
+                       (:mov
+                        (let ((s (sub-val (first args))))
+                          (if (equal dst s)
+                              (setf new-op nil)
+                              (setf new-op `(cfg-op :mov ,dst ,s)))))
+                       ((:add :sub :mul :and :or :xor)
+                        (let* ((a (sub-val (first args)))
+                               (b (sub-val (second args)))
+                               (w (or (third args) 4)))
+                          (cond
+                            ((and (integerp a) (integerp b))
+                             (let ((v (ecase kind
+                                        (:add (+ a b))
+                                        (:sub (- a b))
+                                        (:mul (* a b))
+                                        (:and (logand a b))
+                                        (:or  (logior a b))
+                                        (:xor (logxor a b)))))
+                               (setf new-op `(cfg-op :mov ,dst ,(opt-mask-u w v)))))
+                            ((and (eq kind :mul) (or (eql a 0) (eql b 0)))
+                             (setf new-op `(cfg-op :mov ,dst 0)))
+                            ((and (eq kind :and) (or (eql a 0) (eql b 0)))
+                             (setf new-op `(cfg-op :mov ,dst 0)))
+                            ((and (eq kind :mul) (integerp b) (> b 1) (zerop (logand b (1- b)))
+                                  (< (1- (integer-length b)) (if (= w 8) 64 32)))
+                             (setf new-op `(cfg-op :shl ,dst ,a ,(1- (integer-length b)) ,w)))
+                            ((and (eq kind :mul) (integerp a) (> a 1) (zerop (logand a (1- a)))
+                                  (< (1- (integer-length a)) (if (= w 8) 64 32)))
+                             (setf new-op `(cfg-op :shl ,dst ,b ,(1- (integer-length a)) ,w)))
+                            ((and (= w 8) (eq kind :add) (eql b 0))
+                             (setf new-op (if (equal dst a) nil `(cfg-op :mov ,dst ,a))))
+                            ((and (= w 8) (eq kind :add) (eql a 0))
+                             (setf new-op (if (equal dst b) nil `(cfg-op :mov ,dst ,b))))
+                            ((and (= w 8) (eq kind :sub) (eql b 0))
+                             (setf new-op (if (equal dst a) nil `(cfg-op :mov ,dst ,a))))
+                            ((and (= w 8) (eq kind :mul) (eql b 1))
+                             (setf new-op (if (equal dst a) nil `(cfg-op :mov ,dst ,a))))
+                            ((and (= w 8) (eq kind :mul) (eql a 1))
+                             (setf new-op (if (equal dst b) nil `(cfg-op :mov ,dst ,b))))
+                            ((and (= w 8) (member kind '(:or :xor) :test #'eq) (eql b 0))
+                             (setf new-op (if (equal dst a) nil `(cfg-op :mov ,dst ,a))))
+                            (t
+                             (setf new-op `(cfg-op ,kind ,dst ,a ,b ,w))))))
+                       (:shl
+                        (let* ((a (sub-val (first args)))
+                               (b (sub-val (second args)))
+                               (w (or (third args) 4)))
+                          (if (and (integerp a) (integerp b))
+                              (let ((cnt (logand b (if (= w 8) 63 31))))
+                                (setf new-op `(cfg-op :mov ,dst ,(opt-mask-u w (ash (opt-mask-u w a) cnt)))))
+                              (setf new-op `(cfg-op :shl ,dst ,a ,b ,w)))))
+                       (:shr
+                        (let* ((a (sub-val (first args)))
+                               (b (sub-val (second args)))
+                               (w (or (third args) 4))
+                               (sgn (or (fourth args) 1)))
+                          (if (and (integerp a) (integerp b))
+                              (let* ((cnt (logand b (if (= w 8) 63 31)))
+                                     (res (if (= sgn 1)
+                                              (opt-mask-u w (ash (opt-mask-s w a) (- cnt)))
+                                              (ash (opt-mask-u w a) (- cnt)))))
+                                (setf new-op `(cfg-op :mov ,dst ,res)))
+                              (setf new-op `(cfg-op :shr ,dst ,a ,b ,w ,sgn)))))
+                       (:cmp
+                        (let ((pred (first args))
+                              (a (sub-val (second args)))
+                              (b (sub-val (third args)))
+                              (w (or (fourth args) 4))
+                              (sgn (or (fifth args) 1)))
+                          (setf new-op `(cfg-op :cmp ,dst ,pred ,a ,b ,w ,sgn))))
+                       ((:load-off :add-off)
+                        (setf new-op `(cfg-op ,kind ,dst ,(sub-copy (first args)) ,@(cdr args))))
+                       (:store-off
+                        (setf new-op `(cfg-op :store-off ,(sub-copy dst) ,(sub-copy (first args)) ,@(cdr args))))
+                       (:load-idx
+                        (setf new-op `(cfg-op :load-idx ,dst ,(sub-copy (first args)) ,(sub-copy (second args)) ,@(cddr args))))
+                       (:store-idx
+                        (setf new-op `(cfg-op :store-idx ,(sub-copy dst) ,(sub-copy (first args)) ,(sub-copy (second args)) ,@(cddr args)))))
+                     ;; Update environments based on written register
+                     (when new-op
+                       (let ((nk (second new-op))
+                             (nd (third new-op))
+                             (na (cdddr new-op)))
+                         (unless (member nk '(:store-idx :store-off :store-global :memcpy :memzero) :test #'eq)
+                           (kill-reg nd)
+                           (when (and (eq nk :mov) (not (gethash nd addr-taken)))
+                             (let ((s (first na)))
+                               (cond
+                                 ((integerp s) (setf (gethash nd cenv) s))
+                                 ((and (reg-operand-p s) (not (gethash s addr-taken)) (not (string= nd s)))
+                                  (setf (gethash nd kmap) s))))))
+                         (push new-op out-ops)))))
+                 (let* ((term (fourth blk))
+                        (new-term
+                          (case (car term)
+                            (cfg-br  `(cfg-br ,(sub-copy (second term)) ,(third term) ,(fourth term)))
+                            (cfg-ret `(cfg-ret ,(sub-copy (second term))))
+                            (otherwise term))))
+                   `(cfg-block ,(second blk) ,(nreverse out-ops) ,new-term)))))
+           blocks))
+    ;; 4. Function-wide dead-temp elimination (2 passes)
+    (let ((pure-kinds '(:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt
+                        :neg :fneg :bitnot :bswap64 :add :sub :fadd :fsub :mul :fmul
+                        :and :or :xor :shl :shr :rol :cmp :fcmp)))
+      (dotimes (pass 2)
+        (declare (ignore pass))
+        (let ((uses (make-hash-table :test #'equal)))
+          (dolist (b blocks)
+            (dolist (op (third b))
+              (dolist (r (cfg-op-reads op))
+                (when (reg-operand-p r) (incf (gethash r uses 0)))))
+            (let ((term (fourth b)))
+              (case (car term)
+                ((cfg-br cfg-ret)
+                 (when (reg-operand-p (second term))
+                   (incf (gethash (second term) uses 0)))))))
+          (setf blocks
+                (mapcar (lambda (b)
+                          `(cfg-block ,(second b)
+                                      ,(remove-if (lambda (op)
+                                                    (let ((k (second op))
+                                                          (d (third op)))
+                                                      (and (member k pure-kinds :test #'eq)
+                                                           (temp-reg-p d)
+                                                           (not (gethash d addr-taken))
+                                                           (zerop (gethash d uses 0)))))
+                                                  (third b))
+                                      ,(fourth b)))
+                        blocks)))))
+    blocks))
+
 ;; Layer 4: MiniCFG (Structured Basic-Block CFG; Abolishes raw-goto)
 (canto.stage4::define-canto-layer MiniCFG
   (:layer 4)
@@ -4301,7 +4628,7 @@ Returns (values case-list case-ht def-lbl)."
                     for params   = (third cfn)
                     for locals   = (fourth cfn)
                     for regions  = (fifth cfn)
-                    for blocks   = (sixth cfn)
+                    for blocks   = (optimize-cfg-blocks (sixth cfn) regions)
                     for static-p = (seventh cfn)
                     collect
                     (let ((all-stanzas '()))

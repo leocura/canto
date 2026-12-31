@@ -542,6 +542,51 @@ EOF
     bash "$CANTO_DIR/canto-cc-native.sh" -fPIC -shared "$TMP_DIR/p2_pic_lib.c" -o "$TMP_DIR/libtestpic.so" >/dev/null 2>&1
     bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/p2_pic_drv.c" -L"$TMP_DIR" -Wl,-rpath,"$TMP_DIR" -ltestpic -o "$TMP_DIR/p2_pic_drv" >/dev/null 2>&1
     "$TMP_DIR/p2_pic_drv"
+
+    # Phase 3 verification: MiniCFG constant folding, strength reduction, DCE, and callee-saved GPR regalloc
+    cat > "$TMP_DIR/p3_opt.c" << 'EOF'
+#include <stdio.h>
+
+static int clobber_inner(int a, int b, int c) {
+    int s = 0;
+    for (int i = 0; i < 5; i++) s += (a + i) * 8 + b - c;
+    return s;
+}
+
+static int p3_hot_sum(const int *arr, int n) {
+    int acc = (10 + 20) * 3; /* folds to 90 */
+    for (int i = 0; i < n; i++) {
+        acc += arr[i] * 8;   /* strength-reduces * 8 to << 3 */
+    }
+    return acc;
+}
+
+int main(void) {
+    int vals[5] = { 1, 2, 3, 4, 5 };
+    int a = 11, b = 22, c = 33, d = 44, e = 55;
+    int s1 = p3_hot_sum(vals, 5);      /* 90 + 15*8 = 210 */
+    int s2 = clobber_inner(2, 5, 1);   /* sum_{i=0..4}((2+i)*8 + 4) = 160 + 20 = 180 */
+    /* Verify caller's callee-saved locals survived nested calls intact */
+    if (s1 != 210 || s2 != 180) return 1;
+    if (a != 11 || b != 22 || c != 33 || d != 44 || e != 55) return 2;
+    printf("PASS: Phase 3 CFG opt & callee-saved GPR regalloc (s1=%d, s2=%d)\n", s1, s2);
+    return 0;
+}
+EOF
+    CANTO_METER=soft bash "$CANTO_DIR/canto-cc-native.sh" -S "$TMP_DIR/p3_opt.c" -o "$TMP_DIR/p3_opt.s" >/dev/null 2>&1
+    if ! grep -q "%rbx" "$TMP_DIR/p3_opt.s" || ! grep -q "%r12" "$TMP_DIR/p3_opt.s"; then
+        echo "FAIL: Phase 3 callee-saved GPR allocation (%rbx/%r12) not emitted" >&2
+        exit 1
+    fi
+    if ! grep -q '\$90' "$TMP_DIR/p3_opt.s" || ! grep -q 'shll' "$TMP_DIR/p3_opt.s"; then
+        echo "FAIL: Phase 3 constant folding (\$90) or *8 strength reduction (shll) not emitted" >&2
+        exit 1
+    fi
+    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/p3_opt.c" -o "$TMP_DIR/p3_opt_strict" >/dev/null 2>&1
+    "$TMP_DIR/p3_opt_strict"
+    CANTO_METER=soft bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/p3_opt.c" -o "$TMP_DIR/p3_opt_soft" >/dev/null 2>&1
+    "$TMP_DIR/p3_opt_soft" >/dev/null
+    echo "PASS: Phase 3 assembly verified (%rbx/%r12 regalloc, \$90 const-fold, *8 -> shll)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi
