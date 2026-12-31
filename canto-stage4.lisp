@@ -124,8 +124,10 @@ Returns (values active-set abolished-map leakage-errors)."
        (walk-ast-tags (cdr node) fn)))))
 
 (defun validate-ast-grammar (ast layer active abolished)
-  "Verify every AST form at LAYER is active and not abolished (E0501: TowerLeakage)."
-  (let ((errors '()))
+  "Verify every AST form at LAYER belongs to LAYER's own active syntax and is not abolished (E0501: TowerLeakage).
+Prevents both abolished syntax resurrection and lower-layer IR leakage (e.g. pir-op in Layer 6)."
+  (let ((errors '())
+        (own-forms (canto-layer-added-forms layer)))
     (walk-ast-tags
      ast
      (lambda (tag)
@@ -140,6 +142,11 @@ Returns (values active-set abolished-map leakage-errors)."
            ((not (gethash key active))
             (push (format nil "[ERROR] E0501 (TowerLeakage): Form ~A is not in the folded grammar of ~A (Layer ~D)."
                           tag (canto-layer-name layer) (canto-layer-level layer))
+                  errors))
+           ((not (member key own-forms :test #'string=))
+            (push (format nil "[ERROR] E0501 (TowerLeakage): Lower-layer form ~A leaked into ~A (Layer ~D); only ~A forms are legal here."
+                          tag (canto-layer-name layer) (canto-layer-level layer)
+                          (canto-layer-name layer))
                   errors))))))
     (nreverse errors)))
 
@@ -221,7 +228,6 @@ Returns (values active-set abolished-map leakage-errors)."
        t-xor t-load t-add t-sub t-store t-cmp t-mul t-and t-shl t-div t-fadd t-br t-call)
     (- raw-ptr))
   (:verify (ast ctx)
-    (declare (ignore ctx))
     (let ((errors '()))
       (dolist (q (second ast))
         (let ((name (second q))
@@ -275,7 +281,7 @@ Returns (values active-set abolished-map leakage-errors)."
   (:extends TypedOps)
   (:prosody :blank-verse)
   (:syntax
-    (+ cf-module branch-block when-gt when-lt trip-handler)
+    (+ cf-module branch-block when-gt when-ge when-lt when-le when-eq trip-handler)
     (- raw-goto))
   (:verify (ast ctx)
     (declare (ignore ctx))
@@ -286,14 +292,24 @@ Returns (values active-set abolished-map leakage-errors)."
       (nreverse errors)))
   (:lower-to TypedOps (ast ctx)
     (declare (ignore ctx))
-    ;; Lower each structured branch-block into a metrically balanced 4-line TypedOps quatrain
+    ;; Lower each structured branch-block into a metrically balanced 4-line TypedOps quatrain,
+    ;; materializing the rule's threshold limit and comparison direction.
     `(typed-module
       ,(loop for blk in (second ast)
              for idx from 0
              for name = (second blk)
              for cond-form = (third blk)
              for handler-form = (fourth blk)
+             for cmp-tag = (first cond-form)
              for metric = (second cond-form)
+             for raw-limit = (third cond-form)
+             for eff-limit = (case cmp-tag
+                               (when-ge (1- raw-limit))
+                               (when-le (1+ raw-limit))
+                               (otherwise raw-limit))
+             for lim-lit = (format nil "~D" eff-limit)
+             for cmp-lhs = (if (member cmp-tag '(when-lt when-le)) "%lim" "%nxt")
+             for cmp-rhs = (if (member cmp-tag '(when-lt when-le)) "%nxt" "%lim")
              for ptr-op = (format nil "[%ptr_~A]" (string-downcase metric))
              for code-lit = (format nil "~D" (third handler-form))
              for quartet = (canto.stage3::select-quartet idx)
@@ -307,22 +323,22 @@ Returns (values active-set abolished-map leakage-errors)."
                     ((typed-line
                       (t-xor   :i32 "%z"   "%z"   "%z")
                       (t-load  :i32 "%cur" ,ptr-op)
-                      (t-add   :i32 "%one" "%z"   "1")
-                      (t-load  :i32 "%lim" ,p-a1))
+                      (t-add   :i32 "%lim" "%z"   ,lim-lit)
+                      (t-store :i32 "%lim" ,p-a1))
                      (typed-line
-                      (t-add   :i32 "%nxt"  "%cur" "%one")
+                      (t-add   :i32 "%nxt"  "%cur"   "1")
                       (t-store :i32 "%nxt"  ,ptr-op)
-                      (t-cmp   :i32 "%over" "%nxt" "%lim")
+                      (t-cmp   :i32 "%over" ,cmp-lhs ,cmp-rhs)
                       (t-store :i32 "%over" ,p-b1))
                      (typed-line
                       (t-add   :i32 "%code" "%z"    ,code-lit)
-                      (t-mul   :i32 "%pen"  "%code" "%one")
-                      (t-and   :i32 "%flg"  "%over" "1")
-                      (t-store :i32 "%pen"  ,p-a2))
+                      (t-load  :i32 "%chk"  ,p-b1)
+                      (t-and   :i32 "%flg"  "%chk"  "1")
+                      (t-store :i32 "%code" ,p-a2))
                      (typed-line
                       (t-xor   :i32 "%zero" "%z"   "%z")
-                      (t-load  :i32 "%chk"  ,p-b1)
-                      (t-cmp   :i32 "%go"   "%chk" "%zero")
+                      (t-load  :i32 "%val"  ,p-b1)
+                      (t-cmp   :i32 "%go"   "%val" "%zero")
                       (t-br    :i1  "%go"   ,lbl))))))))))
 
 ;;; Layer 5: QuotaVocab (Domain Vocabulary — Syllabic Count: <= 4 ops/line expansion)
@@ -339,6 +355,10 @@ Returns (values active-set abolished-map leakage-errors)."
         (let ((rate-form (third qc)))
           (when (> (length rate-form) 4)
             (push (format nil "[ERROR] QuotaVocab syllabic width exceeded (> 4) in ~A." (second qc))
+                  errors))
+          (when (string= (third rate-form) "==")
+            (push (format nil "[ERROR] E0405 (UnsupportedOperator) in ~A: Equality '==' has no beq branch op in P-IR; use >, >=, <, or <=."
+                          (second qc))
                   errors))))
       (nreverse errors)))
   (:lower-to ControlFlow (ast ctx)
@@ -351,7 +371,12 @@ Returns (values active-set abolished-map leakage-errors)."
              for metric = (second rate-form)
              for op     = (third rate-form)
              for limit  = (fourth rate-form)
-             for cmp-tag = (if (string= op "<") 'when-lt 'when-gt)
+             for cmp-tag = (cond
+                             ((string= op "<")  'when-lt)
+                             ((string= op "<=") 'when-le)
+                             ((string= op ">=") 'when-ge)
+                             ((string= op "==") 'when-eq)
+                             (t                 'when-gt))
              collect `(branch-block ,name
                         (,cmp-tag ,metric ,limit)
                         (trip-handler ,(second action-form) ,(third action-form)))))))
@@ -384,7 +409,7 @@ Returns (values active-set abolished-map leakage-errors)."
 
 (defun compile-tower (start-layer-name ast &key (arch :aarch64) (allow-slant-coercion nil) (trace nil))
   "Recursively lower AST from START-LAYER-NAME (e.g. 'RateLimiter) down to TargetLowering (L1).
-Validates folded +/- grammar deltas and runs each layer's prosodic verifier in parallel.
+Validates folded +/- grammar deltas and runs each layer's prosodic verifier sequentially.
 Returns (values final-l1-ast errors)."
   (let ((chain (resolve-inheritance-chain start-layer-name))
         (ctx (list :arch arch :allow-slant-coercion allow-slant-coercion))
@@ -444,7 +469,15 @@ Returns (values final-l1-ast errors)."
 
 (defun compile-dsl-through-tower (dsl-source &key (arch :aarch64) (allow-slant-coercion nil) (trace nil))
   "Full 6-layer compilation from CANTO DSL source -> PEG -> L6..L1 -> Verified Native ASM."
-  (let ((l6-ast (dsl-to-layer6-ast dsl-source)))
+  (let* ((cls (canto.stage3:parse-canto-dsl dsl-source))
+         (parent-name (canto.stage3::ast-class-parent cls))
+         (l6-ast (dsl-to-layer6-ast dsl-source)))
+    ;; Validate that the declared : extends parent layer exists in the tower
+    (unless (gethash (string-upcase parent-name) *layers*)
+      (return-from compile-dsl-through-tower
+        (values nil nil
+                (list (format nil "[ERROR] E0501 (UnknownParentLayer): Class ~A extends unknown layer ~A."
+                              (canto.stage3::ast-class-name cls) parent-name)))))
     (multiple-value-bind (l1-ast errors)
         (compile-tower 'RateLimiter l6-ast
                        :arch arch
@@ -529,7 +562,32 @@ Returns (values final-l1-ast errors)."
       (assert (and (null res) (some (lambda (e) (search "E0404" e)) errs))
               () "Test 5 failed: expected E0404 at L3, got ~A" errs)
       (format t "PASS: Layer 3 TypedOps caught E0404 StanzaCacheSpill~%")
-      (dolist (e errs) (format t "      ~A~%" e)))))
+      (dolist (e errs) (format t "      ~A~%" e))))
+
+  ;; Test 6: Verify DSL limit & comparison operator (<) actually lower into P-IR
+  (let ((lt-dsl "class MinFloor : extends QuotaVocab {
+    rule FloorCheck when reqs < 10/s {
+        on_trip -> reject with 400;
+    }
+}
+"))
+    (multiple-value-bind (asm pir errs)
+        (compile-dsl-through-tower lt-dsl :arch arch)
+      (assert (and asm (null errs)
+                   (search "add %lim, %z, 10" pir)
+                   (search "cmp %over, %lim, %nxt" pir))
+              () "Test 6 failed: expected limit=10 & reversed cmp in P-IR, got: ~A (errs=~A)" pir errs)
+      (format t "PASS: Layer 4 ControlFlow materialized limit (10) & reversed cmp for '<'~%")))
+
+  ;; Test 7: Strict layer isolation blocks lower-layer pir-op leakage into Layer 6
+  (let ((leaky-l6 '(rate-limiter "Leaky"
+                    ((rule-block "Bad"
+                       (rate-cond "reqs" ">" 10 "s")
+                       ((pir-op "xor" "%z" "%z" "%z")))))))
+    (multiple-value-bind (res errs) (compile-tower 'RateLimiter leaky-l6 :arch arch)
+      (assert (and (null res) (some (lambda (e) (search "E0501" e)) errs))
+              () "Test 7 failed: expected E0501 on lower-layer pir-op in L6, got ~A" errs)
+      (format t "PASS: E0501 TowerLeakage blocked lower-layer pir-op inside Layer 6~%"))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. CLI Entrypoint
@@ -568,6 +626,8 @@ Returns (values final-l1-ast errors)."
             (when errs
               (dolist (e errs) (format *error-output* "~A~%" e))
               #+sbcl (sb-ext:exit :code 1)
+              #+clisp (ext:exit 1)
+              #+ecl (ext:quit 1)
               (return-from main nil))
             (if output-file
                 (with-open-file (out output-file :direction :output :if-exists :supersede)

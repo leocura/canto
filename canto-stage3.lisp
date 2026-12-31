@@ -259,11 +259,19 @@
     (nreverse errors)))
 
 (defun lower-rule-to-pir (rule stanza-idx)
-  "Lower a single AST-RULE into a 4-line Iambic Dimeter ABAB P-IR quatrain."
+  "Lower a single AST-RULE into a 4-line Iambic Dimeter ABAB P-IR quatrain,
+materializing the condition threshold and comparison direction."
   (let* ((rname (ast-rule-name rule))
          (cond-node (ast-rule-cond rule))
          (handler (find-if #'ast-handler-p (ast-rule-stmts rule)))
          (metric (if cond-node (ast-cond-metric cond-node) "req"))
+         (op     (if cond-node (ast-cond-op cond-node) ">"))
+         (raw-limit (if cond-node (ast-cond-limit cond-node) 0))
+         (eff-limit (cond
+                      ((string= op ">=") (1- raw-limit))
+                      ((string= op "<=") (1+ raw-limit))
+                      (t raw-limit)))
+         (cmp-rhs-first (or (string= op "<") (string= op "<=")))
          (ptr-name (format nil "ptr_~A" (string-downcase metric)))
          (code-val (if handler (ast-handler-code handler) 1))
          (quartet (select-quartet stanza-idx)))
@@ -271,13 +279,13 @@
       (with-output-to-string (out)
         (format out "; Stanza ~D: ~A_Check (Iambic Dimeter | ABAB Cross-Rhyme | .p2align 6)~%"
                 (1+ stanza-idx) rname)
-        (format out "xor %z, %z, %z       | load %cur, [%~A] | add %one, %z, 1      | load %lim, [%~A]~%"
-                ptr-name a1)
-        (format out "add %nxt, %cur, %one | store %nxt, [%~A]| cmp %over, %nxt, %lim| store %over, [%~A]~%"
-                ptr-name b1)
-        (format out "add %code, %z, ~D   | mul %pen, %code, %one  | and %flg, %over, 1   | store %pen, [%~A]~%"
-                code-val a2)
-        (format out "xor %zero, %z, %z    | load %chk, [%~A]      | cmp %go, %chk, %zero | br %go, label %~A~%~%"
+        (format out "xor %z, %z, %z       | load %cur, [%~A] | add %lim, %z, ~D     | store %lim, [%~A]~%"
+                ptr-name eff-limit a1)
+        (format out "add %nxt, %cur, 1    | store %nxt, [%~A]| cmp %over, ~A, ~A | store %over, [%~A]~%"
+                ptr-name (if cmp-rhs-first "%lim" "%nxt") (if cmp-rhs-first "%nxt" "%lim") b1)
+        (format out "add %code, %z, ~D   | load %chk, [%~A]      | and %flg, %chk, 1    | store %code, [%~A]~%"
+                code-val b1 a2)
+        (format out "xor %zero, %z, %z    | load %val, [%~A]      | cmp %go, %val, %zero | br %go, label %~A~%~%"
                 b1 b2)))))
 
 (defun lower-class-to-pir (cls)
@@ -385,6 +393,8 @@ Returns (values asm-string pir-string diagnostics)."
             (dolist (d diags) (format *error-output* "~A~%" d))
             (unless asm
               #+sbcl (sb-ext:exit :code 1)
+              #+clisp (ext:exit 1)
+              #+ecl (ext:quit 1)
               (return-from main nil))
             (when emit-pir (format *error-output* "~A~%" pir))
             (if output-file

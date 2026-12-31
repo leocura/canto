@@ -46,17 +46,17 @@
   #("s1" "s2" "s3" "s4" "s5" "s6" "s7" "s8" "s9" "s10" "s11"))
 
 (defparameter *x86-64-scalars*
-  #("eax" "ecx" "edx" "esi" "edi"
-    "r8d" "r9d" "r10d" "r11d" "r12d" "r13d" "r14d" "r15d"))
+  #("eax" "ecx" "edx" "r8d" "r9d" "r10d" "r11d" "r12d" "r13d" "r14d" "r15d"))
 (defparameter *x86-64-ptrs*
-  #("rbx" "rbp" "r12" "r13" "r14" "r15" "rdi" "rsi"))
+  #("rdi" "rsi" "rbx" "rbp"))
 
 (defstruct reg-alloc
   arch
-  (scalar-map (make-hash-table :test #'equal))
-  (ptr-map    (make-hash-table :test #'equal))
-  (next-scalar 0)
-  (next-ptr    0))
+  (scalar-map   (make-hash-table :test #'equal))
+  (ptr-map      (make-hash-table :test #'equal))
+  (free-scalars '())
+  (next-scalar  0)
+  (next-ptr     0))
 
 (defun clean-sym (tok)
   (string-downcase (string-trim '(#\[ #\] #\% #\, #\Space #\Tab) tok)))
@@ -84,12 +84,53 @@
   (let* ((name (clean-sym tok))
          (existing (gethash name (reg-alloc-scalar-map ra))))
     (or existing
-        (let* ((bank (scalar-bank (reg-alloc-arch ra)))
-               (idx (reg-alloc-next-scalar ra)))
-          (when (>= idx (length bank))
-            (error "Register pool exhausted for ~A (scalar ~A)" (reg-alloc-arch ra) name))
-          (incf (reg-alloc-next-scalar ra))
-          (setf (gethash name (reg-alloc-scalar-map ra)) (aref bank idx))))))
+        (let ((phys (if (reg-alloc-free-scalars ra)
+                        (pop (reg-alloc-free-scalars ra))
+                        (let* ((bank (scalar-bank (reg-alloc-arch ra)))
+                               (idx (reg-alloc-next-scalar ra)))
+                          (when (>= idx (length bank))
+                            (error "Register pool exhausted for ~A (scalar ~A)"
+                                   (reg-alloc-arch ra) name))
+                          (incf (reg-alloc-next-scalar ra))
+                          (aref bank idx)))))
+          (setf (gethash name (reg-alloc-scalar-map ra)) phys)))))
+
+(defun free-dead-scalar (ra name)
+  (let ((phys (gethash name (reg-alloc-scalar-map ra))))
+    (when phys
+      (remhash name (reg-alloc-scalar-map ra))
+      (pushnew phys (reg-alloc-free-scalars ra) :test #'string=))))
+
+(defun op-scalar-names (op)
+  "Return the list of virtual scalar register names referenced by OP."
+  (let* ((mnem (string-downcase (canto.stage1::pir-op-opcode op)))
+         (toks (canto.stage1::pir-op-tokens op))
+         (a1 (second toks))
+         (a2 (third toks))
+         (a3 (fourth toks)))
+    (cond
+      ((member mnem '("load" "store") :test #'string=)
+       (when a1 (list (clean-sym a1))))
+      ((string= mnem "br")
+       (when a1 (list (clean-sym a1))))
+      ((string= mnem "call")
+       nil)
+      (t
+       (remove nil
+               (list (when a1 (clean-sym a1))
+                     (when (and a2 (not (integer-literal-p a2))) (clean-sym a2))
+                     (when (and a3 (not (integer-literal-p a3))) (clean-sym a3))))))))
+
+(defun compute-scalar-last-uses (lines)
+  "Map each virtual scalar name to the flat op index of its last use in LINES."
+  (let ((last-use (make-hash-table :test #'equal))
+        (op-idx 0))
+    (dolist (ln lines)
+      (dolist (op (canto.stage1::pir-line-ops ln))
+        (dolist (name (op-scalar-names op))
+          (setf (gethash name last-use) op-idx))
+        (incf op-idx)))
+    last-use))
 
 (defun alloc-ptr (ra tok)
   (let* ((name (clean-sym tok))
@@ -104,9 +145,8 @@
 
 (defun alloc-fp (ra tok)
   "Map scalar index to FP register (sN / fN / xmmN) for fadd."
-  (let ((reg (alloc-scalar ra tok))
-        (idx (position (alloc-scalar ra tok) (scalar-bank (reg-alloc-arch ra)) :test #'string=)))
-    (declare (ignore reg))
+  (let* ((reg (alloc-scalar ra tok))
+         (idx (position reg (scalar-bank (reg-alloc-arch ra)) :test #'string=)))
     (ecase (reg-alloc-arch ra)
       (:aarch64 (format nil "s~D" idx))
       (:riscv64 (format nil "f~D" idx))
@@ -116,7 +156,7 @@
 ;;; 2. 1-to-1 Target Instruction Emitters (Zero Reordering)
 ;;; ---------------------------------------------------------------------------
 
-(defun emit-op-aarch64 (op ra)
+(defun emit-op-aarch64 (op ra &optional last-cmp-reg)
   (let* ((mnem (string-downcase (canto.stage1::pir-op-opcode op)))
          (toks (canto.stage1::pir-op-tokens op))
          (a1 (second toks))
@@ -167,12 +207,17 @@
        (format nil "fadd ~A, ~A, ~A"
                (alloc-fp ra a1) (alloc-fp ra a2) (alloc-fp ra a3)))
       ((string= mnem "br")
-       (format nil "cbnz ~A, ~A" (alloc-scalar ra a1) (clean-sym (car (last toks)))))
+       (let ((d (alloc-scalar ra a1))
+             (lbl (clean-sym (car (last toks)))))
+         (if (and last-cmp-reg (string= last-cmp-reg (clean-sym a1)))
+             (format nil "b.gt ~A" lbl)
+             (format nil "cmp  ~A, #0; b.gt ~A" d lbl))))
       ((string= mnem "call")
        (format nil "bl   ~A" (clean-sym (car (last toks)))))
       (t (error "Unsupported AArch64 opcode: ~A" mnem)))))
 
-(defun emit-op-riscv64 (op ra)
+(defun emit-op-riscv64 (op ra &optional last-cmp-reg)
+  (declare (ignore last-cmp-reg))
   (let* ((mnem (string-downcase (canto.stage1::pir-op-opcode op)))
          (toks (canto.stage1::pir-op-tokens op))
          (a1 (second toks))
@@ -208,7 +253,7 @@
        ;; slt d, rhs, lhs computes (lhs > rhs) in 1 single 32-bit RV64I op
        (let ((d (alloc-scalar ra a1)) (s1 (alloc-scalar ra a2)))
          (if (integer-literal-p a3)
-             (format nil "slti ~A, ~A, ~A" d s1 a3)
+             (format nil "slti ~A, ~A, ~D; xori ~A, ~A, 1" d s1 (1+ (parse-integer a3)) d d)
              (format nil "slt  ~A, ~A, ~A" d (alloc-scalar ra a3) s1))))
       ((string= mnem "load")
        (format nil "lw   ~A, 0(~A)" (alloc-scalar ra a1) (alloc-ptr ra a2)))
@@ -224,12 +269,26 @@
        (format nil "fadd.s ~A, ~A, ~A"
                (alloc-fp ra a1) (alloc-fp ra a2) (alloc-fp ra a3)))
       ((string= mnem "br")
-       (format nil "bne  ~A, zero, ~A" (alloc-scalar ra a1) (clean-sym (car (last toks)))))
+       (format nil "bgtz ~A, ~A" (alloc-scalar ra a1) (clean-sym (car (last toks)))))
       ((string= mnem "call")
        (format nil "jal  ra, ~A" (clean-sym (car (last toks)))))
       (t (error "Unsupported RISC-V opcode: ~A" mnem)))))
 
-(defun emit-op-x86-64 (op ra)
+(defun x86-reg32->64 (reg)
+  "Promote a 32-bit x86-64 GPR name to its 64-bit alias for prefix-free LEA addressing."
+  (cond
+    ((string= reg "eax") "rax")
+    ((string= reg "ecx") "rcx")
+    ((string= reg "edx") "rdx")
+    ((string= reg "ebx") "rbx")
+    ((string= reg "esi") "rsi")
+    ((string= reg "edi") "rdi")
+    ((string= reg "ebp") "rbp")
+    ((and (> (length reg) 1) (char= (char reg (1- (length reg))) #\d))
+     (subseq reg 0 (1- (length reg))))
+    (t reg)))
+
+(defun emit-op-x86-64 (op ra &optional last-cmp-reg)
   "Emit compact Intel-syntax x86-64 instructions guarded by the 64B assembler assertion."
   (let* ((mnem (string-downcase (canto.stage1::pir-op-opcode op)))
          (toks (canto.stage1::pir-op-tokens op))
@@ -248,11 +307,11 @@
             (format nil "mov  ~A, ~A; xor ~A, ~A"
                     d s1 d (if (integer-literal-p a3) a3 (alloc-scalar ra a3)))))))
       ((string= mnem "add")
-       ;; 3-operand add via single-instruction LEA keeps x86-64 blocks compact (<= 64B)
-       (let ((d (alloc-scalar ra a1)) (s1 (alloc-scalar ra a2)))
+       ;; 3-operand add via 64-bit-addressed LEA avoids 0x67 prefix and keeps blocks <= 64B
+       (let ((d (alloc-scalar ra a1)) (s1 (x86-reg32->64 (alloc-scalar ra a2))))
          (if (integer-literal-p a3)
              (format nil "lea  ~A, [~A + ~A]" d s1 a3)
-             (format nil "lea  ~A, [~A + ~A]" d s1 (alloc-scalar ra a3)))))
+             (format nil "lea  ~A, [~A + ~A]" d s1 (x86-reg32->64 (alloc-scalar ra a3))))))
       ((string= mnem "sub")
        (let ((d (alloc-scalar ra a1)) (s1 (alloc-scalar ra a2))
              (rhs (if (integer-literal-p a3) a3 (alloc-scalar ra a3))))
@@ -271,7 +330,18 @@
              (if (string= d s1)
                  (format nil "shl  ~A, ~A" d a3)
                  (format nil "mov  ~A, ~A; shl ~A, ~A" d s1 d a3))
-             (format nil "mov  ~A, ~A; shl ~A, cl" d s1 d))))
+             (let ((rhs (alloc-scalar ra a3)))
+               (cond
+                 ((string= rhs "ecx")
+                  (if (string= d s1)
+                      (format nil "shl  ~A, cl" d)
+                      (format nil "mov  ~A, ~A; shl ~A, cl" d s1 d)))
+                 ((string= d "ecx")
+                  (format nil "push rax; mov eax, ~A; mov ecx, ~A; shl eax, cl; mov ecx, eax; pop rax" s1 rhs))
+                 ((string= d rhs)
+                  (format nil "push rcx; mov ecx, ~A; mov ~A, ~A; shl ~A, cl; pop rcx" rhs d s1 d))
+                 (t
+                  (format nil "push rcx; mov ~A, ~A; mov ecx, ~A; shl ~A, cl; pop rcx" d s1 rhs d)))))))
       ((string= mnem "cmp")
        (let ((d (alloc-scalar ra a1)) (s1 (alloc-scalar ra a2))
              (rhs (if (integer-literal-p a3) a3 (alloc-scalar ra a3))))
@@ -286,24 +356,34 @@
              (format nil "imul ~A, ~A" d s2)
              (format nil "mov  ~A, ~A; imul ~A, ~A" d s1 d s2))))
       ((string= mnem "div")
-       (format nil "cdq; idiv ~A" (alloc-scalar ra a3)))
+       (let ((d (alloc-scalar ra a1)) (s1 (alloc-scalar ra a2)) (s2 (alloc-scalar ra a3)))
+         (with-output-to-string (out)
+           (unless (string= s1 "eax") (format out "mov  eax, ~A; " s1))
+           (format out "cdq; idiv ~A" s2)
+           (unless (string= d "eax") (format out "; mov ~A, eax" d)))))
       ((string= mnem "fadd")
        (let ((d (alloc-fp ra a1)) (s1 (alloc-fp ra a2)) (s2 (alloc-fp ra a3)))
          (if (string= d s1)
              (format nil "addss ~A, ~A" d s2)
              (format nil "movss ~A, ~A; addss ~A, ~A" d s1 d s2))))
       ((string= mnem "br")
-       (format nil "test ~A, ~A; jnz ~A"
-               (alloc-scalar ra a1) (alloc-scalar ra a1) (clean-sym (car (last toks)))))
+       (let ((d (alloc-scalar ra a1))
+             (lbl (clean-sym (car (last toks)))))
+         (if (and last-cmp-reg (string= last-cmp-reg (clean-sym a1)))
+             (format nil "jg   ~A" lbl)
+             (format nil "test ~A, ~A; jg ~A" d d lbl))))
       ((string= mnem "call")
        (format nil "call ~A" (clean-sym (car (last toks)))))
       (t (error "Unsupported x86-64 opcode: ~A" mnem)))))
 
-(defun emit-op (arch op ra)
+(defun emit-op (arch op ra &optional last-cmp-reg)
   (ecase arch
-    (:aarch64 (emit-op-aarch64 op ra))
-    (:riscv64 (emit-op-riscv64 op ra))
-    (:x86-64  (emit-op-x86-64  op ra))))
+    (:aarch64 (emit-op-aarch64 op ra last-cmp-reg))
+    (:riscv64 (emit-op-riscv64 op ra last-cmp-reg))
+    (:x86-64  (emit-op-x86-64  op ra last-cmp-reg))))
+
+(defun asm-comment-prefix (arch)
+  (if (eq arch :x86-64) "#" "//"))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3. Stanza & Module Emitter (.p2align 6 + 64B Size Assertions)
@@ -314,35 +394,55 @@
   (let* ((name (canto.stage1::pir-stanza-name stanza))
          (lines (canto.stage1::pir-stanza-lines stanza))
          (ra (make-reg-alloc :arch arch))
-         (start-lbl (format nil ".L_stanza_start_~A" name)))
+         (last-uses (compute-scalar-last-uses lines))
+         (cmt (asm-comment-prefix arch))
+         (start-lbl (format nil ".L_stanza_start_~A" name))
+         (op-idx 0)
+         (last-cmp-reg nil))
     (format stream ".global ~A~%" name)
-    (format stream ".p2align 6                       // 64-byte L1i cache-line alignment~%")
+    (format stream ".p2align 6                       ~A 64-byte L1i cache-line alignment~%" cmt)
     (format stream "~A:~%" name)
     (format stream "~A:~%" start-lbl)
     (loop for ln in lines
           for line-idx from 1
-          do (format stream "    // Line ~D~%" line-idx)
+          do (format stream "    ~A Line ~D~%" cmt line-idx)
              (dolist (op (canto.stage1::pir-line-ops ln))
-               (let* ((stress (canto.stage1::opcode-stress (canto.stage1::pir-op-opcode op)))
+               (let* ((mnem (string-downcase (canto.stage1::pir-op-opcode op)))
+                      (stress (canto.stage1::opcode-stress mnem))
                       (tag (if (= stress 0) "da " "DUM"))
-                      (asm (emit-op arch op ra)))
-                 (format stream "    ~32A // ~A | ~A~%"
-                         asm tag (canto.stage1::pir-op-raw op)))))
+                      (asm (emit-op arch op ra last-cmp-reg)))
+                 (format stream "    ~32A ~A ~A | ~A~%"
+                         asm cmt tag (canto.stage1::pir-op-raw op))
+                 (setf last-cmp-reg
+                       (if (string= mnem "cmp")
+                           (clean-sym (second (canto.stage1::pir-op-tokens op)))
+                           nil))
+                 ;; Recycle any virtual scalar whose last use was this op
+                 (dolist (vname (op-scalar-names op))
+                   (when (eql (gethash vname last-uses) op-idx)
+                     (free-dead-scalar ra vname)))
+                 (incf op-idx))))
     ;; Assembler-time 64-byte L1i cache-line residency assertion
-    (format stream ".if (. - ~A) > 64~%" start-lbl)
-    (format stream "    .error \"E0404: StanzaCacheSpill — ~A exceeds 64B L1i cache line\"~%" name)
-    (format stream ".endif~%~%")))
+    (if (eq arch :x86-64)
+        (format stream ".org ~A + 64, 0x90           ~A E0404: fails assembly if > 64B L1i line~%~%" start-lbl cmt)
+        (progn
+          (format stream ".if (. - ~A) > 64~%" start-lbl)
+          (format stream "    .error \"E0404: StanzaCacheSpill — ~A exceeds 64B L1i cache line\"~%" name)
+          (format stream ".endif~%~%")))))
 
 (defun compile-pir-to-asm (pir-text &key (arch :aarch64) (allow-slant-coercion nil))
   "Verify PIR-TEXT with Stage 1, then emit target assembly string (or NIL on errors)."
   (multiple-value-bind (ok diags)
-      (canto.stage1:verify-pir pir-text :allow-slant-coercion allow-slant-coercion)
+      (canto.stage1:verify-pir pir-text
+                               :allow-slant-coercion allow-slant-coercion
+                               :isa :fixed32)
     (if (not ok)
         (values nil diags)
-        (let ((stanzas (canto.stage1:parse-pir pir-text)))
+        (let ((stanzas (canto.stage1:parse-pir pir-text))
+              (cmt (asm-comment-prefix arch)))
           (values
            (with-output-to-string (out)
-             (format out "// Generated by CANTO Stage 2 (Target: ~A)~%" arch)
+             (format out "~A Generated by CANTO Stage 2 (Target: ~A)~%" cmt arch)
              (ecase arch
                (:aarch64 (format out ".text~%~%"))
                (:riscv64 (format out ".option norvc~%.text~%~%"))

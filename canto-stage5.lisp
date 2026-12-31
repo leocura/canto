@@ -1,10 +1,10 @@
 ;;;; canto-stage5.lisp — CANTO Stage 5: Acoustic Binary Attestation MIDI Emitter v3 (SPEC-0001 Rev 3)
 ;;;; Pure ANSI Common Lisp (zero external dependencies; SBCL / CLISP / ECL).
 ;;;;
-;;;; Compiler-to-Music Functor:
+;;;; Compiler-to-Music Mapping:
 ;;;;   - Rhyme Phonetics (IPA)   -> Tonic Pitch Class (Z_12)
 ;;;;   - Compute vs Control Ops  -> Mode (Major / Minor)
-;;;;   - Line Opcode Signatures  -> Neo-Riemannian Tonnetz Walk (P, L, R, D, Hexatonic Pole H=LPL)
+;;;;   - Line Opcode Signatures  -> Neo-Riemannian Tonnetz Walk (P, L, R, Hexatonic Pole H=LPL)
 ;;;;   - Branch/Div Density      -> Clough-Douthett Maximally Even Scale ME(d, 12)
 ;;;;   - Register Pressure       -> Bjorklund / Euclidean Continuo Rhythm E(k, 8)
 ;;;;   - Melody vs Bass Motion   -> Fuxian Species II Parallel 5th/8ve Veto
@@ -69,7 +69,7 @@
         (list r (mod (+ r 3) 12) (mod (+ r 7) 12)))))
 
 (defun plr-transform (tr op)
-  "Apply Neo-Riemannian involution (:P :L :R), Hexatonic Pole (:H = LPL), or Dominant (:D)."
+  "Apply Neo-Riemannian involution (:P :L :R) or Hexatonic Pole (:H = LPL) in D_12."
   (let ((r (mod (triad-root tr) 12))
         (m (triad-mode tr)))
     (ecase op
@@ -80,8 +80,7 @@
       (:R (if (eq m :major)
               (make-triad :root (mod (+ r 9) 12) :mode :minor)
               (make-triad :root (mod (+ r 3) 12) :mode :major)))
-      (:H (plr-hexatonic-pole tr))
-      (:D (make-triad :root (mod (+ r 7) 12) :mode :major)))))
+      (:H (plr-hexatonic-pole tr)))))
 
 (defun plr-hexatonic-pole (tr)
   "Hexatonic Pole H = L(P(L(tr))) in D_12 (maximally distant eerie triad, L1 = 3)."
@@ -180,13 +179,17 @@
     (15 . 8))) ; 11: major 7th
 
 (defun vertical-gradus (midi-pitches)
-  "Compute Euler's Gradus Suavitatis over the composite 5-limit JI ratio of MIDI-PITCHES."
+  "Compute octave-aware Euler's Gradus Suavitatis over the composite 5-limit JI ratio of MIDI-PITCHES.
+Preserves octave factors (2^k) so Gamma(2) = 2 for an octave rather than collapsing mod 12."
   (if (null midi-pitches)
       1
       (let* ((base (reduce #'min midi-pitches))
-             (intervals (remove-duplicates
-                         (mapcar (lambda (p) (mod (- p base) 12)) midi-pitches)))
-             (ratios (mapcar (lambda (s) (aref *ji-5limit-ratios* s)) intervals))
+             (offsets (remove-duplicates (mapcar (lambda (p) (- p base)) midi-pitches)))
+             (ratios (mapcar (lambda (off)
+                               (multiple-value-bind (octs rem) (floor off 12)
+                                 (let ((base-nd (aref *ji-5limit-ratios* rem)))
+                                   (cons (* (car base-nd) (ash 1 octs)) (cdr base-nd)))))
+                             offsets))
              (common-den (reduce #'lcm (mapcar #'cdr ratios) :initial-value 1))
              (scaled (mapcar (lambda (nd) (* (car nd) (truncate common-den (cdr nd)))) ratios))
              (g (reduce #'gcd scaled))
@@ -217,6 +220,17 @@
                      (step-bj merged leftover)))))
       (step-bj (loop repeat k collect (list 1))
                (loop repeat (- n k) collect (list 0))))))
+
+(defun me-scale-phase (d mode)
+  "Select the Clough-Douthett phase for ME(d, 12) so the tonic triad is always contained:
+  ME(5, 12): phase 0 = Major Pentatonic (0 2 4 7 9), phase 3 = Minor Pentatonic (0 3 5 7 10)
+  ME(7, 12): phase 5 = Ionian (0 2 4 5 7 9 11), phase 2 = Aeolian (0 2 3 5 7 8 10)
+  ME(8, 12): phase 0 = Half-Whole Octatonic (0 1 3 4 6 7 9 10, contains both major & minor triads)."
+  (case d
+    (5 (if (eq mode :major) 0 3))
+    (7 (if (eq mode :major) 5 2))
+    (8 0)
+    (otherwise 0)))
 
 (defun maximally-even-scale (tonic-pc d &key (phase 0))
   "Clough-Douthett Maximally Even set ME(d, 12): floor((12*j + phase) / d)."
@@ -284,15 +298,22 @@
         (if (< pitch max-p) (1+ pitch) (1- pitch)))))
 
 (defun fux-resolve-parallel (prev-mel cur-mel prev-bass cur-bass allowed-pcs)
-  "Veto parallel 5ths (7) and octaves (0) between Cantus Firmus and Continuo Bass."
+  "Veto true parallel 5ths (7 -> 7) and parallel octaves/unisons (0 -> 0) in similar motion."
   (let* ((mel-dir  (signum (- cur-mel prev-mel)))
          (bass-dir (signum (- cur-bass prev-bass)))
-         (interval (mod (- cur-mel cur-bass) 12)))
+         (prev-int (mod (- prev-mel prev-bass) 12))
+         (cur-int  (mod (- cur-mel cur-bass) 12)))
     (if (and (/= mel-dir 0)
              (= mel-dir bass-dir)
-             (or (= interval 0) (= interval 7)))
-        (let ((contrary-target (- prev-mel (* 2 mel-dir))))
-          (values (nearest-midi-pitch contrary-target allowed-pcs :min-p 62 :max-p 81) t))
+             (or (and (= prev-int 0) (= cur-int 0))
+                 (and (= prev-int 7) (= cur-int 7))))
+        (let* ((contrary-target (- prev-mel (* 2 mel-dir)))
+               (safe-pcs (remove-if (lambda (pc)
+                                      (let ((iv (mod (- pc (mod cur-bass 12)) 12)))
+                                        (or (= iv 0) (= iv 7))))
+                                    allowed-pcs))
+               (pool (or safe-pcs allowed-pcs)))
+          (values (nearest-midi-pitch contrary-target pool :min-p 62 :max-p 81) t))
         (values cur-mel nil))))
 
 (defun phi-velocity (base-vel beat-idx total-beats)
@@ -336,8 +357,9 @@ Ensures constant, register, or branch-target tampering alters the D_12 Tonnetz w
         (setf h (logand #xFFFFFFFF (* (logxor h #xFF) 16777619)))))
     h))
 
-(defun line-to-plr-op (ln)
-  "Map LN's opcodes and operand digest to an unforced D_12 generator (:P, :L, :R, or :H)."
+(defun line-to-plr-word (ln)
+  "Map LN's opcodes and operand digest to a non-canceling 2-move D_12 word (12 distinct moves/line).
+Reduces single-line constant-tamper collision rate from 25% (mod 4) to ~8.3%."
   (let* ((ops (mapcar (lambda (o) (string-downcase (canto.stage1::pir-op-opcode o)))
                       (canto.stage1::pir-line-ops ln)))
          (h (line-token-hash ln))
@@ -347,9 +369,15 @@ Ensures constant, register, or branch-target tampering alters the D_12 Tonnetz w
                      ((some (lambda (m) (member m '("br" "call") :test #'string=)) ops) 2)
                      ((some (lambda (m) (member m '("xor" "and" "cmp") :test #'string=)) ops) 0)
                      (t 2)))
-         (gens #(:P :L :R :H)))
-    ;; Mix structural opcode class with operand digest so tampering shifts the generator
-    (aref gens (mod (+ base-idx (mod h 4)) 4))))
+         (gens #(:P :L :R :H))
+         (i1 (mod (+ base-idx (mod h 4)) 4))
+         ;; Second generator strictly differs from first so X*X = id never self-cancels
+         (i2 (mod (+ i1 1 (mod (ash h -2) 3)) 4)))
+    (list (aref gens i1) (aref gens i2))))
+
+(defun line-to-plr-op (ln)
+  "Return the primary D_12 generator for LN."
+  (first (line-to-plr-word ln)))
 
 (defun stanza-has-slant-p (stanza diags)
   (let ((name (canto.stage1::pir-stanza-name stanza)))
@@ -373,10 +401,10 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
          (chords   '())
          (moves    '()))
     (dolist (ln lines)
-      (let ((op (line-to-plr-op ln)))
-        (setf cur (plr-transform cur op))
+      (let ((word (line-to-plr-word ln)))
+        (setf cur (apply-plr-word cur word))
         (push cur chords)
-        (push (if (eq op :H) "H=LPL" (symbol-name op)) moves)))
+        (push (format-plr-seal word) moves)))
     (setf chords (nreverse chords)
           moves  (nreverse moves))
     (when (and slant-p (>= (length chords) 3))
@@ -443,6 +471,7 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
           (ldb (byte 8 16) us) (ldb (byte 8 8) us) (ldb (byte 8 0) us))))
 
 (defun meta-time-sig-4-4 () (list #xFF #x58 #x04 #x04 #x02 #x18 #x08))
+(defun meta-time-sig-6-8 () (list #xFF #x58 #x04 #x06 #x03 #x18 #x08))
 (defun ev-program-change (ch prog) (list (logior #xC0 ch) (logand prog #x7F)))
 (defun ev-note-on (ch pitch vel)
   (list (logior #x90 ch) (logand pitch #x7F) (logand (max 1 (min 127 vel)) #x7F)))
@@ -499,9 +528,9 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
         (add-note track orn-start (max 15 (- half-step 15))
                   0 upper (max 40 (- vel 12))))))
 
-(defun compile-pir-to-midi (pir-text output-path &key (bpm 108) (allow-slant-coercion nil) (expected-seals nil))
+(defun compile-pir-to-midi (pir-text output-path &key (bpm 108) (allow-slant-coercion nil) (expected-seals nil) (isa :fixed32))
   (multiple-value-bind (ok diags)
-      (canto.stage1:verify-pir pir-text :allow-slant-coercion allow-slant-coercion)
+      (canto.stage1:verify-pir pir-text :allow-slant-coercion allow-slant-coercion :isa isa)
     (unless ok
       (dolist (d diags) (format *error-output* "~A~%" (canto.stage1::format-diagnostic d)))
       (format *error-output* "Harmonic Proof ABORTED: Homological boundary dc != 0.~%")
@@ -530,15 +559,23 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
             for s-idx from 0
             for lines = (canto.stage1::pir-stanza-lines stanza)
             for total-beats = (* 4 (length lines))
+            for has-6op = (some (lambda (ln) (= (length (canto.stage1::pir-line-ops ln)) 6)) lines)
             for has-seal = (and expected-seals (< s-idx (length expected-seals)))
-            do (multiple-value-bind (chords plr-word tonic final-triad seal-str closed-p)
+            do (when (> s-idx 0)
+                 (push (make-midi-ev :tick cur-tick :order 1
+                                     :bytes (if has-6op (meta-time-sig-6-8) (meta-time-sig-4-4)))
+                       (car t0-meta)))
+               (when (and (= s-idx 0) has-6op)
+                 (push (make-midi-ev :tick 0 :order 1 :bytes (meta-time-sig-6-8))
+                       (car t0-meta)))
+               (multiple-value-bind (chords plr-word tonic final-triad seal-str closed-p)
                    (if has-seal
                        (build-stanza-chords stanza diags :expected-seal (nth s-idx expected-seals))
                        (build-stanza-chords stanza diags))
                  (push seal-str all-seals)
                  (unless closed-p (setf all-closed-p nil))
                  (multiple-value-bind (me-d trap-cnt) (stanza-me-cardinality stanza)
-                   (let* ((phase (if (eq (triad-mode tonic) :major) 5 0))
+                   (let* ((phase (me-scale-phase me-d (triad-mode tonic)))
                           (scale (maximally-even-scale (triad-root tonic) me-d :phase phase))
                           (reg-k (+ 2 (mod (stanza-unique-reg-count stanza) 5)))
                           (euclid (euclidean-rhythm reg-k 8))
@@ -580,8 +617,9 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
                                       for target = (+ last-melody (opcode-contour-bias mnem))
                                       for allowed = (if (= stress 1) chord-pcs scale)
                                       for raw-pitch = (nearest-midi-pitch target allowed :min-p 62 :max-p 81)
+                                      for beat-prev-bass = (if (zerop b-idx) prev-bass bass-root)
                                       do (multiple-value-bind (pitch fixed-p)
-                                             (fux-resolve-parallel last-melody raw-pitch prev-bass bass-root allowed)
+                                             (fux-resolve-parallel last-melody raw-pitch beat-prev-bass bass-root allowed)
                                            (when fixed-p (incf fux-fixes))
                                            ;; Real 4-voice vertical Euler Gradus Suavitatis on sounding voices
                                            (let ((vg (vertical-gradus (cons bass-root (cons pitch voiced)))))
@@ -687,15 +725,21 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
                                           "200"
                                           (subseq clean-pir (+ pos 3)))
                              clean-pir))))
-    ;; 1. Verify vertical-gradus distinguishes pure triad (9) from dissonant 4-voice clash (> 9)
-    (let ((g-triad (vertical-gradus '(60 64 67)))
+    ;; 1. Verify octave-aware vertical-gradus (unison=1, octave=2, 2-oct=3, triad=9, clashes>9)
+    (let ((g-uni (vertical-gradus '(60 60)))
+          (g-oct (vertical-gradus '(60 72)))
+          (g-2oct (vertical-gradus '(60 84)))
+          (g-triad (vertical-gradus '(60 64 67)))
           (g-tritone (vertical-gradus '(60 64 66 67)))
           (g-m2 (vertical-gradus '(60 61 64 67))))
+      (assert (= g-uni 1) () "Expected unison Gradus = 1, got ~D" g-uni)
+      (assert (= g-oct 2) () "Expected octave Gradus = 2, got ~D" g-oct)
+      (assert (= g-2oct 3) () "Expected 2-octave Gradus = 3, got ~D" g-2oct)
       (assert (= g-triad 9) () "Expected pure triad Gradus = 9, got ~D" g-triad)
       (assert (> g-tritone g-triad) () "Expected tritone clash Gradus > 9, got ~D" g-tritone)
       (assert (> g-m2 g-triad) () "Expected minor 2nd clash Gradus > 9, got ~D" g-m2)
-      (format t "PASS: vertical-gradus (triad=~D, tritone=~D, minor2nd=~D)~%"
-              g-triad g-tritone g-m2))
+      (format t "PASS: octave-aware vertical-gradus (uni=~D, oct=~D, triad=~D, tritone=~D, m2=~D)~%"
+              g-uni g-oct g-triad g-tritone g-m2))
     ;; 2. Sign clean P-IR and obtain D_12 seal vector
     (multiple-value-bind (clean-ok diags seals)
         (compile-pir-to-midi clean-pir "/tmp/canto-stage5-clean.mid")
@@ -713,17 +757,36 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
           (compile-pir-to-midi tampered-pir "/tmp/canto-stage5-tampered.mid" :expected-seals seals)
         (declare (ignore _d _s))
         (assert (null tamper-ok) () "Expected tampered P-IR to break D12 attestation")
-        (format t "PASS: Single-constant tamper (429 -> 200) broke D12 attestation (dc != 0)~%")))))
+        (format t "PASS: Single-constant tamper (429 -> 200) broke D12 attestation (dc != 0)~%")))
+    ;; 5. Verify Clough-Douthett ME(d, 12) phases always contain the full tonic triad
+    (dolist (d '(5 7 8))
+      (dolist (mode '(:major :minor))
+        (let* ((tr (make-triad :root 0 :mode mode))
+               (pcs (triad-pitch-classes tr))
+               (scale (maximally-even-scale 0 d :phase (me-scale-phase d mode))))
+          (assert (every (lambda (pc) (member pc scale)) pcs) ()
+                  "ME(~D, 12) ~A scale ~A missing tonic triad ~A" d mode scale pcs))))
+    (format t "PASS: Clough-Douthett ME(5/7/8, 12) phases contain tonic triad in Major & Minor~%")
+    ;; 6. Verify Fuxian parallel 5th veto distinguishes true parallels from non-parallel approaches
+    (let ((c-maj '(0 2 4 5 7 9 11)))
+      (multiple-value-bind (res1 fixed1) (fux-resolve-parallel 67 69 48 50 c-maj)
+        (assert (and fixed1 (/= (mod (- res1 50) 12) 7) (/= (mod (- res1 50) 12) 0)) ()
+                "Expected parallel 5th G4->A4 over C3->D3 to be resolved, got ~D (fixed=~A)" res1 fixed1))
+      (multiple-value-bind (res2 fixed2) (fux-resolve-parallel 64 69 48 50 c-maj)
+        (assert (and (not fixed2) (= res2 69)) ()
+                "Expected non-parallel E4->A4 over C3->D3 not to trigger parallel veto, got ~D" res2)))
+    (format t "PASS: Fuxian parallel 5th/8ve veto checks previous interval & resolves safely~%")))
 
 (defun main ()
   (let ((input-file nil) (output-file "canto-proof.mid") (pir-mode nil)
         (allow-slant nil) (verify-seals nil) (test-mode nil)
-        (bpm 108) (args (cli-args)))
+        (isa :fixed32) (bpm 108) (args (cli-args)))
     (loop while args
           for a = (pop args)
           do (cond
                ((string= a "-o")            (setf output-file (pop args)))
                ((string= a "--bpm")         (setf bpm (parse-integer (pop args))))
+               ((string= a "--isa")         (setf isa (canto.stage1::parse-isa (pop args))))
                ((string= a "--pir")         (setf pir-mode t))
                ((string= a "--test")        (setf test-mode t))
                ((string= a "--verify-seal")
@@ -741,10 +804,13 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
            (compile-pir-to-midi (canto.stage1::read-file-string input-file) output-file
                                 :bpm bpm
                                 :allow-slant-coercion allow-slant
-                                :expected-seals verify-seals)
+                                :expected-seals verify-seals
+                                :isa isa)
          (declare (ignore _d _s))
          (when (and verify-seals (null res))
-           #+sbcl (sb-ext:exit :code 2))))
+           #+sbcl (sb-ext:exit :code 2)
+           #+clisp (ext:exit 2)
+           #+ecl (ext:quit 2))))
       (t
        (compile-dsl-to-midi (canto.stage1::read-file-string input-file) output-file
                             :bpm bpm :allow-slant-coercion allow-slant)))))

@@ -107,8 +107,8 @@
 ;;; 2. Metrical Stress Table & Diagnostics
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *unstressed-ops* '("add" "sub" "xor" "and" "shl" "cmp"))
-(defparameter *stressed-ops*   '("load" "store" "mul" "div" "fadd" "br" "call"))
+(defparameter *unstressed-ops* '("add" "sub" "xor" "and" "or" "shl" "shr" "rol" "cmp" "mov"))
+(defparameter *stressed-ops*   '("load" "store" "mul" "div" "mod" "fadd" "br" "jmp" "call" "ret"))
 
 (defun opcode-stress (opcode)
   "Map opcode to 0 (da / Integer ALU), 1 (DUM / Mem-Mul-Branch), or NIL."

@@ -3,6 +3,22 @@ set -euo pipefail
 
 CANTO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REAL_CC="${CANTO_REAL_CC:-clang}"
+CANTO_ISA="${CANTO_ISA:-fixed32}"
+
+run_lisp_script() {
+    if [[ -n "${CANTO_LISP:-}" ]]; then
+        "$CANTO_LISP" "$@"
+    elif command -v sbcl >/dev/null 2>&1; then
+        sbcl --script "$@"
+    elif command -v ecl >/dev/null 2>&1; then
+        ecl --shell "$@"
+    elif command -v clisp >/dev/null 2>&1; then
+        clisp "$@"
+    else
+        echo "[canto-cc] ERROR: No supported Common Lisp runtime (sbcl, ecl, clisp) found." >&2
+        return 1
+    fi
+}
 
 IS_COMPILE=0
 IS_NO_LINK=0
@@ -47,6 +63,14 @@ while [[ $i -lt ${#args[@]} ]]; do
         *.o|*.a)
             OBJ_FILES+=("$arg")
             ;;
+        -l*|-L*|-Wl,*|-shared|-static|-pie|-no-pie|-rdynamic|-pthread|-s|-rpath*)
+            # Do not forward linker-only flags to the secondary -S -emit-llvm pass
+            ;;
+        -T|-Map)
+            if [[ $((i + 1)) -lt ${#args[@]} ]]; then
+                i=$((i+1))
+            fi
+            ;;
         *)
             LL_FLAGS+=("$arg")
             ;;
@@ -61,9 +85,11 @@ embed_harmony_section() {
     if [[ -s "$mid_file" ]] && command -v objcopy >/dev/null 2>&1; then
         # Remove any prior or ld-concatenated .canto.harmony before embedding a single valid SMF
         objcopy --remove-section ".canto.harmony" "$elf_target" 2>/dev/null || true
-        objcopy --add-section ".canto.harmony=$mid_file" \
-                --set-section-flags ".canto.harmony=readonly,noload" \
-                "$elf_target" 2>/dev/null || true
+        if ! objcopy --add-section ".canto.harmony=$mid_file" \
+                     --set-section-flags ".canto.harmony=readonly,noload" \
+                     "$elf_target" 2>/dev/null; then
+            echo "[canto-cc] WARN: objcopy failed to embed .canto.harmony into $elf_target" >&2
+        fi
     fi
 }
 
@@ -75,7 +101,7 @@ emit_and_embed_harmony() {
     local ll_tmp="${elf_target}.canto.ll"
 
     "$REAL_CC" -S -emit-llvm "${LL_FLAGS[@]}" "$src" -o "$ll_tmp"
-    sbcl --script "$CANTO_DIR/canto-llvm-bridge.lisp" "$ll_tmp" -o "$mid_out" --pir "$pir_out" >&2
+    run_lisp_script "$CANTO_DIR/canto-llvm-bridge.lisp" "$ll_tmp" -o "$mid_out" --pir "$pir_out" --isa "$CANTO_ISA" >&2
     rm -f "$ll_tmp"
 
     embed_harmony_section "$elf_target" "$mid_out"
@@ -97,7 +123,7 @@ link_pir_proofs() {
     done
 
     if [[ -s "$combined_pir" ]]; then
-        sbcl --script "$CANTO_DIR/canto-stage5.lisp" --pir "$combined_pir" -o "$mid_out" --bpm 112 >&2
+        run_lisp_script "$CANTO_DIR/canto-stage5.lisp" --pir "$combined_pir" -o "$mid_out" --bpm 112 --isa "$CANTO_ISA" >&2
         embed_harmony_section "$elf_target" "$mid_out"
     fi
     rm -f "$combined_pir"
@@ -132,7 +158,7 @@ elif [[ ${#C_FILES[@]} -gt 0 ]]; then
             ll_tmp="${TARGET}.canto.${idx}.ll"
             pir_tmp="${TARGET}.canto.${idx}.pir"
             "$REAL_CC" -S -emit-llvm "${LL_FLAGS[@]}" "$SRC" -o "$ll_tmp"
-            sbcl --script "$CANTO_DIR/canto-llvm-bridge.lisp" "$ll_tmp" --pir "$pir_tmp" --pir-only >&2
+            run_lisp_script "$CANTO_DIR/canto-llvm-bridge.lisp" "$ll_tmp" --pir "$pir_tmp" --pir-only --isa "$CANTO_ISA" >&2
             rm -f "$ll_tmp"
             [[ -s "$pir_tmp" ]] && TMP_PIRS+=("$pir_tmp")
             idx=$((idx + 1))

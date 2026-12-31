@@ -1,0 +1,1433 @@
+;;;; vendor/vacietis/reader.lisp
+;;;; Vendored & remodeled from vsedach/Vacietis (compiler/reader.lisp)
+;;;; Original copyright (C) 2010, 2011, 2012 Vladimir Sedach <vsedach@gmail.com>
+;;;; Licensed under the LLGPL (see vendor/vacietis/LICENSE).
+;;;;
+;;;; Decoupled from Quicklisp, named-readtables, cl-ppcre, cl-fad, and anaphora.
+;;;; Uses a plain ANSI CL readtable (*c-readtable*) bound locally during parsing,
+;;;; supports gcc -E -P preprocessed .i files as default input while retaining
+;;;; standalone read-c-macro support for macro-only C files, and emits structured
+;;;; C89/C99 AST forms ready for direct lowering into CANTO Layer-6 MiniSurface.
+
+(in-package #:vacietis)
+
+;;; ===========================================================================
+;;; 1. Plain ANSI CL Readtable & Error Reporting
+;;; ===========================================================================
+
+(defparameter *c-readtable* (copy-readtable nil)
+  "Plain ANSI CL readtable bound locally during C tokenization/parsing.")
+
+(defvar %in nil)
+(defvar *c-file* nil)
+(defvar *line-number* 1)
+
+(define-condition c-reader-error (error)
+  ((c-file      :reader c-file      :initform *c-file*)
+   (line-number :reader line-number :initform *line-number*)
+   (msg         :reader msg         :initarg  :msg))
+  (:report (lambda (condition stream)
+             (write-string (msg condition) stream))))
+
+(defun read-error (msg &rest args)
+  (error (make-condition
+          'c-reader-error
+          :msg (format nil "Error reading C stream~@[ from ~A~]~@[ at line ~D~]: ~?"
+                       *c-file* *line-number* msg args))))
+
+;;; ===========================================================================
+;;; 2. Token Representation & Pure ANSI CL C Lexer (with read-c-macro)
+;;; ===========================================================================
+
+(defstruct ctok
+  kind  ; :ident :int :float :str :char :op :eof
+  val   ; string or integer
+  line)
+
+(defparameter *multi-char-ops*
+  '("..." "<<=" ">>="
+    "+=" "-=" "*=" "/=" "%=" "&=" "^=" "|="
+    "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--" "->"))
+
+(defun c-ident-start-p (ch)
+  (and ch (or (alpha-char-p ch) (char= ch #\_) (char= ch #\$))))
+
+(defun c-ident-char-p (ch)
+  (and ch (or (alphanumericp ch) (char= ch #\_) (char= ch #\$))))
+
+(defun c-hex-digit-p (ch)
+  (and ch (or (digit-char-p ch 16))))
+
+(defun c-octal-digit-p (ch)
+  (and ch (char<= #\0 ch #\7)))
+
+(defun c-ws-p (ch)
+  (and ch (member ch '(#\Space #\Tab #\Return #\Page #\Vt))))
+
+(defun make-char-buf ()
+  (make-array 16 :element-type 'character :adjustable t :fill-pointer 0))
+
+(defun c-read-char ()
+  (let ((c (read-char %in nil nil)))
+    (when (eql c #\Newline)
+      (incf *line-number*))
+    c))
+
+(defun c-unread-char (c)
+  (when c
+    (when (eql c #\Newline)
+      (decf *line-number*))
+    (unread-char c %in)))
+
+(defun c-peek-char ()
+  (peek-char nil %in nil nil))
+
+(defun skip-c-comment ()
+  "Skip // or /* ... */ comment after initial '/' has been consumed. Returns T if comment skipped."
+  (let ((nxt (c-peek-char)))
+    (cond
+      ((eql nxt #\/)
+       (c-read-char)
+       (loop for ch = (c-read-char)
+             while (and ch (not (char= ch #\Newline))))
+       t)
+      ((eql nxt #\*)
+       (c-read-char)
+       (loop with prev = #\Nul
+             for ch = (c-read-char)
+             while ch
+             do (when (and (char= prev #\*) (char= ch #\/))
+                  (return t))
+                (setf prev ch))
+       t)
+      (t nil))))
+
+(defun read-pp-line ()
+  "Read remainder of a preprocessor line, handling backslash-newline continuations."
+  (let ((buf (make-char-buf)))
+    (loop for ch = (c-read-char)
+          while ch
+          do (cond
+               ((char= ch #\\)
+                (let ((nxt (c-peek-char)))
+                  (cond
+                    ((eql nxt #\Newline) (c-read-char))
+                    ((eql nxt #\Return)
+                     (c-read-char)
+                     (when (eql (c-peek-char) #\Newline) (c-read-char)))
+                    (t (vector-push-extend ch buf)))))
+               ((char= ch #\Newline)
+                (return))
+               (t (vector-push-extend ch buf))))
+    (string-trim '(#\Space #\Tab #\Return) buf)))
+
+(defun parse-hex-escape ()
+  (let ((val 0))
+    (loop for ch = (c-peek-char)
+          while (and ch (digit-char-p ch 16))
+          do (setf val (+ (* val 16) (digit-char-p (c-read-char) 16))))
+    (code-char (logand val #xFF))))
+
+(defun parse-octal-escape (first-ch)
+  (let ((val (- (char-code first-ch) (char-code #\0))))
+    (loop repeat 2
+          for ch = (c-peek-char)
+          while (c-octal-digit-p ch)
+          do (setf val (+ (* val 8) (- (char-code (c-read-char)) (char-code #\0)))))
+    (code-char (logand val #xFF))))
+
+(defun read-c-escaped-char (ch)
+  (if (char= ch #\\)
+      (let ((e (c-read-char)))
+        (case e
+          (#\a (code-char 7))
+          (#\b (code-char 8))
+          (#\f (code-char 12))
+          (#\n #\Newline)
+          (#\r #\Return)
+          (#\t #\Tab)
+          (#\v (code-char 11))
+          (#\\ #\\)
+          (#\' #\')
+          (#\" #\")
+          (#\? #\?)
+          (#\x (parse-hex-escape))
+          (otherwise
+           (if (c-octal-digit-p e)
+               (parse-octal-escape e)
+               e))))
+      ch))
+
+(defun read-c-char-lit ()
+  (let ((ch (c-read-char))
+        (val 0))
+    (loop while (and ch (not (char= ch #\')))
+          do (let ((c2 (read-c-escaped-char ch)))
+               (setf val (+ (ash val 8) (char-code c2))))
+             (setf ch (c-read-char)))
+    val))
+
+(defun read-c-string-lit ()
+  (let ((buf (make-char-buf)))
+    (loop for ch = (c-read-char)
+          while ch
+          do (cond
+               ((char= ch #\") (return))
+               (t (vector-push-extend (read-c-escaped-char ch) buf))))
+    (coerce buf 'string)))
+
+(defun read-c-number-tok (first-ch line)
+  (let ((buf (make-char-buf))
+        (is-float (char= first-ch #\.)))
+    (vector-push-extend first-ch buf)
+    (cond
+      ((and (char= first-ch #\0)
+            (member (c-peek-char) '(#\x #\X)))
+       (vector-push-extend (c-read-char) buf)
+       (loop for ch = (c-peek-char)
+             while (and ch (digit-char-p ch 16))
+             do (vector-push-extend (c-read-char) buf))
+       ;; Skip integer suffixes u/U/l/L
+       (loop while (member (c-peek-char) '(#\u #\U #\l #\L))
+             do (c-read-char))
+       (make-ctok :kind :int
+                  :val (if (> (length buf) 2)
+                           (parse-integer (subseq buf 2) :radix 16)
+                           0)
+                  :line line))
+      ((and (char= first-ch #\0)
+            (member (c-peek-char) '(#\b #\B)))
+       (c-read-char)
+       (let ((bstr (make-char-buf)))
+         (loop for ch = (c-peek-char)
+               while (and ch (member ch '(#\0 #\1)))
+               do (vector-push-extend (c-read-char) bstr))
+         (loop while (member (c-peek-char) '(#\u #\U #\l #\L))
+               do (c-read-char))
+         (make-ctok :kind :int
+                    :val (if (> (length bstr) 0) (parse-integer bstr :radix 2) 0)
+                    :line line)))
+      (t
+       (loop for ch = (c-peek-char)
+             while (and ch (or (digit-char-p ch)
+                               (char= ch #\.)
+                               (member ch '(#\e #\E))))
+             do (cond
+                  ((char= ch #\.)
+                   (setf is-float t)
+                   (vector-push-extend (c-read-char) buf))
+                  ((member ch '(#\e #\E))
+                   (setf is-float t)
+                   (vector-push-extend (c-read-char) buf)
+                   (when (member (c-peek-char) '(#\+ #\-))
+                     (vector-push-extend (c-read-char) buf)))
+                  (t (vector-push-extend (c-read-char) buf))))
+       ;; Skip float/int suffixes
+       (loop while (member (c-peek-char) '(#\u #\U #\l #\L #\f #\F))
+             do (when (member (c-peek-char) '(#\f #\F)) (setf is-float t))
+                (c-read-char))
+       (if is-float
+           (let ((*readtable* (copy-readtable nil)))
+             (make-ctok :kind :float
+                        :val (ignore-errors (read-from-string buf))
+                        :line line))
+           (let ((s (coerce buf 'string)))
+             (make-ctok :kind :int
+                        :val (if (and (> (length s) 1) (char= (char s 0) #\0))
+                                 (parse-integer s :radix 8 :junk-allowed t)
+                                 (parse-integer s :radix 10))
+                        :line line)))))))
+
+(defun read-c-ident-str (first-ch)
+  (let ((buf (make-char-buf)))
+    (vector-push-extend first-ch buf)
+    (loop for ch = (c-peek-char)
+          while (c-ident-char-p ch)
+          do (vector-push-extend (c-read-char) buf))
+    (coerce buf 'string)))
+
+;;; Standalone macro support (Vacietis read-c-macro without cl-ppcre)
+(defun read-c-macro ()
+  "Handle standalone #define / #undef / #line / #pragma directives."
+  (let* ((line (read-pp-line))
+         (trimmed (string-left-trim '(#\Space #\Tab) line)))
+    (when (> (length trimmed) 0)
+      (let* ((sp (position-if (lambda (c) (member c '(#\Space #\Tab #\())) trimmed))
+             (dir (if sp (subseq trimmed 0 sp) trimmed))
+             (rest (if sp (string-left-trim '(#\Space #\Tab) (subseq trimmed sp)) "")))
+        (cond
+          ((string= dir "define")
+           (let* ((end-name (position-if-not #'c-ident-char-p rest))
+                  (mname (if end-name (subseq rest 0 end-name) rest))
+                  (after (if end-name (subseq rest end-name) "")))
+             (when (and (> (length mname) 0)
+                        (not (and (> (length after) 0) (char= (char after 0) #\())))
+               (setf (gethash mname (compiler-state-pp *compiler-state*))
+                     (string-trim '(#\Space #\Tab) after)))))
+          ((string= dir "undef")
+           (let* ((end-name (position-if-not #'c-ident-char-p rest))
+                  (mname (if end-name (subseq rest 0 end-name) rest)))
+             (remhash mname (compiler-state-pp *compiler-state*))))
+          ((string= dir "line")
+           (let ((n (parse-integer rest :junk-allowed t)))
+             (when n (setf *line-number* n))))
+          ((digit-char-p (char dir 0))
+           (let ((n (parse-integer dir :junk-allowed t)))
+             (when n (setf *line-number* n)))))))))
+
+(defun tokenize-c-stream (stream &optional filename)
+  "Tokenize a C89/C99/GNU stream into a vector of CTOK structs (with adjacent string concat)."
+  (let ((*readtable* *c-readtable*)
+        (%in stream)
+        (*c-file* filename)
+        (*line-number* 1)
+        (raw-toks '()))
+    (loop
+      (let ((ch (c-read-char)))
+        (unless ch (return))
+        (cond
+          ((or (c-ws-p ch) (char= ch #\Newline)) nil)
+          ((char= ch #\\)
+           ;; Line continuation outside string
+           (when (eql (c-peek-char) #\Newline) (c-read-char)))
+          ((char= ch #\#)
+           (read-c-macro))
+          ((and (char= ch #\/) (skip-c-comment)) nil)
+          ;; Wide char/string prefix L"..." or L'...'
+          ((and (char= ch #\L) (eql (c-peek-char) #\"))
+           (c-read-char)
+           (push (make-ctok :kind :str :val (read-c-string-lit) :line *line-number*) raw-toks))
+          ((and (char= ch #\L) (eql (c-peek-char) #\'))
+           (c-read-char)
+           (push (make-ctok :kind :int :val (read-c-char-lit) :line *line-number*) raw-toks))
+          ((char= ch #\")
+           (push (make-ctok :kind :str :val (read-c-string-lit) :line *line-number*) raw-toks))
+          ((char= ch #\')
+           (push (make-ctok :kind :int :val (read-c-char-lit) :line *line-number*) raw-toks))
+          ((digit-char-p ch)
+           (push (read-c-number-tok ch *line-number*) raw-toks))
+          ((and (char= ch #\.) (let ((p (c-peek-char))) (and p (digit-char-p p))))
+           (push (read-c-number-tok ch *line-number*) raw-toks))
+          ((c-ident-start-p ch)
+           (let* ((ln *line-number*)
+                  (id (read-c-ident-str ch))
+                  (macro-val (and *compiler-state*
+                                  (gethash id (compiler-state-pp *compiler-state*)))))
+             (if (and macro-val (stringp macro-val) (> (length macro-val) 0))
+                 (let ((sub-toks (with-input-from-string (ms macro-val)
+                                   (tokenize-c-stream ms filename))))
+                   (loop for i from 0 below (1- (length sub-toks))
+                         do (push (aref sub-toks i) raw-toks)))
+                 (push (make-ctok :kind :ident :val id :line ln) raw-toks))))
+          (t
+           (let* ((ln *line-number*)
+                  (c1 (string ch))
+                  (p1 (c-peek-char))
+                  (c2 (when p1 (concatenate 'string c1 (string p1)))))
+             (cond
+               ((and c2 (member c2 '("<<" ">>" "..") :test #'string=))
+                (c-read-char)
+                (let* ((p2 (c-peek-char))
+                       (c3 (when p2 (concatenate 'string c2 (string p2)))))
+                  (if (and c3 (member c3 *multi-char-ops* :test #'string=))
+                      (progn
+                        (c-read-char)
+                        (push (make-ctok :kind :op :val c3 :line ln) raw-toks))
+                      (if (string= c2 "..")
+                          (progn
+                            (c-unread-char p1)
+                            (push (make-ctok :kind :op :val c1 :line ln) raw-toks))
+                          (push (make-ctok :kind :op :val c2 :line ln) raw-toks)))))
+               ((and c2 (member c2 *multi-char-ops* :test #'string=))
+                (c-read-char)
+                (push (make-ctok :kind :op :val c2 :line ln) raw-toks))
+               (t
+                (push (make-ctok :kind :op :val c1 :line ln) raw-toks))))))))
+    ;; Reverse and concatenate adjacent string literals ("a" "b" -> "ab")
+    (let ((ordered (nreverse raw-toks))
+          (merged (make-array 64 :adjustable t :fill-pointer 0)))
+      (loop while ordered
+            for tok = (pop ordered)
+            do (if (eq (ctok-kind tok) :str)
+                   (let ((parts (list (ctok-val tok))))
+                     (loop while (and ordered (eq (ctok-kind (car ordered)) :str))
+                           do (push (ctok-val (pop ordered)) parts))
+                     (vector-push-extend
+                      (make-ctok :kind :str
+                                 :val (apply #'concatenate 'string (nreverse parts))
+                                 :line (ctok-line tok))
+                      merged))
+                   (vector-push-extend tok merged)))
+      (vector-push-extend (make-ctok :kind :eof :val "" :line *line-number*) merged)
+      merged)))
+
+;;; ===========================================================================
+;;; 3. Parser State & GNU Extension Skippers
+;;; ===========================================================================
+
+(defstruct cparser
+  toks
+  (pos 0)
+  (structs-emitted '())  ; reversed list of (:struct name slots packed-p) or (:union ...)
+  (externs-emitted '())  ; reversed list of (:extern name params ret-ty variadic-p)
+  (globals-emitted '())  ; reversed list of (:global name type init static-p)
+  (fns-emitted     '())  ; reversed list of (:fn name params ret-ty body static-p)
+  (local-types-stack '()) ; list of hash-tables for nested block scopes
+  (cur-fn-name     nil)
+  (static-local-idx 0))
+
+(defun cp-peek (cp &optional (offset 0))
+  (let ((i (+ (cparser-pos cp) offset))
+        (v (cparser-toks cp)))
+    (if (< i (length v))
+        (aref v i)
+        (aref v (1- (length v))))))
+
+(defun cp-eof-p (cp)
+  (eq (ctok-kind (cp-peek cp)) :eof))
+
+(defun cp-next (cp)
+  (let ((tok (cp-peek cp)))
+    (unless (eq (ctok-kind tok) :eof)
+      (incf (cparser-pos cp)))
+    tok))
+
+(defun cp-is-op (cp s &optional (offset 0))
+  (let ((t0 (cp-peek cp offset)))
+    (and (eq (ctok-kind t0) :op) (string= (ctok-val t0) s))))
+
+(defun cp-is-ident (cp s &optional (offset 0))
+  (let ((t0 (cp-peek cp offset)))
+    (and (eq (ctok-kind t0) :ident) (string= (ctok-val t0) s))))
+
+(defun cp-eat-op (cp s)
+  (when (cp-is-op cp s)
+    (cp-next cp)
+    t))
+
+(defun cp-expect-op (cp s)
+  (unless (cp-eat-op cp s)
+    (let ((tok (cp-peek cp)))
+      (read-error "Expected '~A' at line ~D, got ~S (~S)"
+                  s (ctok-line tok) (ctok-kind tok) (ctok-val tok)))))
+
+(defun cp-skip-balanced (cp open-op close-op)
+  (when (cp-eat-op cp open-op)
+    (let ((depth 1))
+      (loop while (and (> depth 0) (not (cp-eof-p cp)))
+            for tok = (cp-next cp)
+            do (cond
+                 ((and (eq (ctok-kind tok) :op) (string= (ctok-val tok) open-op))
+                  (incf depth))
+                 ((and (eq (ctok-kind tok) :op) (string= (ctok-val tok) close-op))
+                  (decf depth)))))))
+
+(defun cp-skip-gnu-attrs (cp)
+  "Skip __attribute__((...)), __asm__(...), and return T if packed attribute seen."
+  (let ((packed nil))
+    (loop
+      (cond
+        ((or (cp-is-ident cp "__attribute__")
+             (cp-is-ident cp "__attribute"))
+         (cp-next cp)
+         (let ((start (cparser-pos cp)))
+           (cp-skip-balanced cp "(" ")")
+           (loop for i from start below (cparser-pos cp)
+                 for tk = (aref (cparser-toks cp) i)
+                 when (and (eq (ctok-kind tk) :ident)
+                           (or (string= (ctok-val tk) "packed")
+                               (string= (ctok-val tk) "__packed__")))
+                   do (setf packed t))))
+        ((or (cp-is-ident cp "__asm__")
+             (cp-is-ident cp "__asm")
+             (cp-is-ident cp "asm"))
+         (cp-next cp)
+         (when (cp-is-ident cp "volatile") (cp-next cp))
+         (cp-skip-balanced cp "(" ")"))
+        ((cp-is-ident cp "__extension__")
+         (cp-next cp))
+        (t (return packed))))))
+
+(defun cp-skip-ptr-qualifiers (cp)
+  (loop while (and (eq (ctok-kind (cp-peek cp)) :ident)
+                   (member (ctok-val (cp-peek cp))
+                           '("const" "volatile" "restrict" "__restrict" "__restrict__"
+                             "__const" "__volatile__" "__extension__")
+                           :test #'string=))
+        do (cp-next cp)))
+
+;;; ===========================================================================
+;;; 4. Type Specifiers, Structs, Unions, Enums & Declarators
+;;; ===========================================================================
+
+(defun c-typedef-name-p (name)
+  (and *compiler-state*
+       (not (null (gethash name (compiler-state-typedefs *compiler-state*))))))
+
+(defun c-type-start-p (cp &optional (offset 0))
+  (let ((tok (cp-peek cp offset)))
+    (and (eq (ctok-kind tok) :ident)
+         (let ((s (ctok-val tok)))
+           (or (member s *basic-c-type-names* :test #'string=)
+               (member s *type-qualifier-names* :test #'string=)
+               (member s '("struct" "union" "enum" "typedef"
+                           "__attribute__" "__attribute" "__typeof__" "typeof")
+                       :test #'string=)
+               (c-typedef-name-p s))))))
+
+(defun fresh-anon-name (prefix)
+  (incf (compiler-state-anon-counter *compiler-state*))
+  (format nil "__anon_~A_~D" prefix (compiler-state-anon-counter *compiler-state*)))
+
+(defun parse-struct-or-union-spec (cp is-union)
+  "Parse struct/union [tag] [{ fields... }] [__attribute__((packed))]."
+  (cp-next cp) ; consume 'struct' or 'union'
+  (let ((packed-p (cp-skip-gnu-attrs cp))
+        (tag nil))
+    (when (eq (ctok-kind (cp-peek cp)) :ident)
+      (setf tag (ctok-val (cp-next cp))))
+    (when (cp-skip-gnu-attrs cp) (setf packed-p t))
+    (let ((tbl (if is-union
+                   (compiler-state-unions *compiler-state*)
+                   (compiler-state-structs *compiler-state*))))
+      (if (cp-eat-op cp "{")
+          (let* ((name (or tag (fresh-anon-name (if is-union "union" "struct"))))
+                 (agg (or (gethash name tbl)
+                          (if is-union
+                              (make-union-type :name name :slots nil :packed-p packed-p)
+                              (make-struct-type :name name :slots nil :packed-p packed-p))))
+                 (slots '()))
+            ;; Register early for self-referential pointer fields (e.g. struct mobj_s *next;)
+            (setf (gethash name tbl) agg)
+            (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
+                  do (cp-skip-gnu-attrs cp)
+                     (cond
+                       ((cp-eat-op cp ";") nil)
+                       (t
+                        (multiple-value-bind (base-ty _st _ex _td _pk)
+                            (parse-decl-specifiers cp)
+                          (declare (ignore _st _ex _td _pk))
+                          (if (cp-eat-op cp ";")
+                              ;; Anonymous nested struct/union: flatten its fields directly!
+                              (cond
+                                ((struct-type-p base-ty)
+                                 (dolist (sl (struct-type-slots (resolve-named-aggregate base-ty)))
+                                   (push sl slots)))
+                                ((union-type-p base-ty)
+                                 (dolist (sl (union-type-slots (resolve-named-aggregate base-ty)))
+                                   (push sl slots))))
+                              (loop
+                                (multiple-value-bind (fname ftype)
+                                    (parse-declarator cp base-ty)
+                                  ;; Skip optional bitfield width `: N`
+                                  (when (cp-eat-op cp ":")
+                                    (parse-const-expr cp))
+                                  (cp-skip-gnu-attrs cp)
+                                  (when fname
+                                    (push (cons fname ftype) slots)))
+                                (unless (cp-eat-op cp ",")
+                                  (cp-expect-op cp ";")
+                                  (return))))))))
+            (when (cp-skip-gnu-attrs cp) (setf packed-p t))
+            (if is-union
+                (setf (union-type-slots agg) (nreverse slots)
+                      (union-type-packed-p agg) packed-p)
+                (setf (struct-type-slots agg) (nreverse slots)
+                      (struct-type-packed-p agg) packed-p))
+            (push (list (if is-union :union :struct) name
+                        (if is-union (union-type-slots agg) (struct-type-slots agg))
+                        packed-p)
+                  (cparser-structs-emitted cp))
+            agg)
+          ;; Forward reference: struct Foo
+          (let ((name (or tag (fresh-anon-name (if is-union "union" "struct")))))
+            (or (gethash name tbl)
+                (let ((agg (if is-union
+                               (make-union-type :name name :slots nil)
+                               (make-struct-type :name name :slots nil))))
+                  (setf (gethash name tbl) agg)
+                  agg)))))))
+
+(defun parse-enum-spec (cp)
+  "Parse enum [tag] [{ NAME [= const-expr], ... }]."
+  (cp-next cp) ; consume 'enum'
+  (let ((tag nil))
+    (when (eq (ctok-kind (cp-peek cp)) :ident)
+      (setf tag (ctok-val (cp-next cp))))
+    (when (cp-eat-op cp "{")
+      (let ((cur-val 0))
+        (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
+              do (let ((ename (ctok-val (cp-next cp))))
+                   (when (cp-eat-op cp "=")
+                     (setf cur-val (eval-const-expr cp (parse-assign-expr cp))))
+                   (setf (gethash ename (compiler-state-enums *compiler-state*)) cur-val)
+                   (incf cur-val)
+                   (cp-eat-op cp ",")))))
+    (make-enum-type :name tag)))
+
+(defun parse-decl-specifiers (cp)
+  "Parse C declaration specifiers (storage class, qualifiers, base type).
+Returns (values c-type static-p extern-p typedef-p packed-p)."
+  (let ((static-p nil)
+        (extern-p nil)
+        (typedef-p nil)
+        (packed-p nil)
+        (signed-flag nil)
+        (unsigned-flag nil)
+        (short-flag nil)
+        (long-count 0)
+        (base-kind nil)
+        (resolved-type nil))
+    (loop
+      (when (cp-skip-gnu-attrs cp) (setf packed-p t))
+      (let ((tok (cp-peek cp)))
+        (unless (eq (ctok-kind tok) :ident) (return))
+        (let ((s (ctok-val tok)))
+          (cond
+            ((string= s "static")   (cp-next cp) (setf static-p t))
+            ((string= s "extern")   (cp-next cp) (setf extern-p t))
+            ((string= s "typedef")  (cp-next cp) (setf typedef-p t))
+            ((member s '("const" "volatile" "auto" "register" "inline" "__inline" "__inline__"
+                         "restrict" "__restrict" "__restrict__" "__extension__" "_Noreturn"
+                         "__const" "__volatile__")
+                     :test #'string=)
+             (cp-next cp))
+            ((or (string= s "signed") (string= s "__signed__"))
+             (cp-next cp) (setf signed-flag t))
+            ((string= s "unsigned")
+             (cp-next cp) (setf unsigned-flag t))
+            ((string= s "short")
+             (cp-next cp) (setf short-flag t))
+            ((string= s "long")
+             (cp-next cp) (incf long-count))
+            ((member s '("void" "char" "int" "float" "double" "_Bool" "bool"
+                         "_Float32" "_Float64" "_Float128" "_Float32x" "_Float64x"
+                         "__builtin_va_list" "__int128")
+                     :test #'string=)
+             (cp-next cp)
+             (setf base-kind s))
+            ((string= s "struct")
+             (setf resolved-type (parse-struct-or-union-spec cp nil)))
+            ((string= s "union")
+             (setf resolved-type (parse-struct-or-union-spec cp t)))
+            ((string= s "enum")
+             (setf resolved-type (parse-enum-spec cp)))
+            ((and (null resolved-type) (null base-kind) (null signed-flag)
+                  (null unsigned-flag) (null short-flag) (= long-count 0)
+                  (c-typedef-name-p s))
+             (cp-next cp)
+             (setf resolved-type (gethash s (compiler-state-typedefs *compiler-state*))))
+            (t (return))))))
+    (let ((final-ty
+            (cond
+              (resolved-type resolved-type)
+              ((equal base-kind "void")   (make-c-prim :void))
+              ((equal base-kind "float")  (make-c-prim :f32))
+              ((member base-kind '("double" "_Float32" "_Float64" "_Float128" "_Float32x" "_Float64x") :test #'equal)
+               (make-c-prim :f64))
+              ((or (equal base-kind "_Bool") (equal base-kind "bool")) (make-c-prim :u8))
+              ((equal base-kind "__builtin_va_list") (make-array-type :element-type (make-c-prim :u64) :dimensions '(3)))
+              ((equal base-kind "__int128") (make-c-prim (if unsigned-flag :u64 :i64)))
+              ((equal base-kind "char")
+               (make-c-prim (if unsigned-flag :u8 :i8)))
+              (short-flag
+               (make-c-prim (if unsigned-flag :u16 :i16)))
+              ((>= long-count 1)
+               (make-c-prim (if unsigned-flag :u64 :i64)))
+              (unsigned-flag
+               (make-c-prim :u32))
+              (t (make-c-prim :i32)))))
+      (values final-ty static-p extern-p typedef-p packed-p))))
+
+(defun parse-param-list-decl (cp)
+  "Parse `(param1, param2, ...)` after opening `(` has been consumed.
+Returns (values params variadic-p) where params is list of (name . c-type)."
+  (let ((params '())
+        (variadic-p nil)
+        (anon-idx 0))
+    (cond
+      ((cp-eat-op cp ")") (return-from parse-param-list-decl (values nil nil)))
+      ;; (void) -> 0 params
+      ((and (cp-is-ident cp "void") (cp-is-op cp ")" 1))
+       (cp-next cp) (cp-next cp)
+       (return-from parse-param-list-decl (values nil nil))))
+    (loop
+      (cond
+        ((cp-eat-op cp "...")
+         (setf variadic-p t)
+         (cp-expect-op cp ")")
+         (return))
+        (t
+         (multiple-value-bind (pty _st _ex _td _pk)
+             (parse-decl-specifiers cp)
+           (declare (ignore _st _ex _td _pk))
+           (multiple-value-bind (pname full-ty)
+               (parse-declarator cp pty :allow-abstract t)
+             ;; Array parameters decay to pointers in C!
+             (when (array-type-p full-ty)
+               (setf full-ty (make-pointer-to :type (array-type-element-type full-ty))))
+             (let ((final-name (or pname (format nil "__p~D" (incf anon-idx)))))
+               (push (cons final-name full-ty) params))))
+         (cp-skip-gnu-attrs cp)
+         (unless (cp-eat-op cp ",")
+           (cp-expect-op cp ")")
+           (return)))))
+    (values (nreverse params) variadic-p)))
+
+(defun parse-declarator (cp base-type &key (allow-abstract nil))
+  "Parse C declarator (pointers, parens/fn-ptrs, name, arrays, function params).
+Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
+  (let ((ty base-type)
+        (name nil)
+        (fn-params nil)
+        (variadic-p nil)
+        (is-fn nil)
+        (is-fn-ptr nil)
+        (outer-fn-ret nil))
+    ;; Leading pointers: * [const|restrict|volatile] ...
+    (loop while (cp-eat-op cp "*")
+          do (cp-skip-ptr-qualifiers cp)
+             (setf ty (make-pointer-to :type ty)))
+    (cp-skip-gnu-attrs cp)
+    ;; Direct declarator: name OR ( *name )(params) OR ( declarator )
+    (cond
+      ((cp-is-op cp "(")
+       ;; Check if this is a grouped declarator like (*fn)(int) or (*fn[4])(void)
+       ;; vs an abstract function parameter list
+       (let ((saved-pos (cparser-pos cp)))
+         (cp-next cp) ; eat '('
+         (if (or (cp-is-op cp "*") (cp-is-op cp "(")
+                 (and (eq (ctok-kind (cp-peek cp)) :ident)
+                      (not (c-type-start-p cp))))
+             ;; Inner declarator! E.g. (*fn_name)(args), (*arr[N])(args),
+             ;; or function returning fn-ptr: int (*XSynchronize(Display*, int))(Display*)
+             (let ((inner-ptrs 0)
+                   (inner-dims '())
+                   (inner-fn-params nil)
+                   (inner-variadic-p nil)
+                   (inner-is-fn nil))
+               (loop while (cp-eat-op cp "*")
+                     do (cp-skip-ptr-qualifiers cp)
+                        (incf inner-ptrs))
+               (cp-skip-gnu-attrs cp)
+               (if (cp-is-op cp "(")
+                   (multiple-value-bind (sub-name _sub-ty sub-ps sub-vp sub-is-fn)
+                       (parse-declarator cp ty :allow-abstract t)
+                     (declare (ignore _sub-ty))
+                     (when sub-name (setf name sub-name))
+                     (when sub-is-fn
+                       (setf inner-fn-params sub-ps
+                             inner-variadic-p sub-vp
+                             inner-is-fn t)))
+                   (when (eq (ctok-kind (cp-peek cp)) :ident)
+                     (setf name (ctok-val (cp-next cp)))))
+               (loop
+                 (cond
+                   ((cp-eat-op cp "[")
+                    (if (cp-eat-op cp "]")
+                        (push nil inner-dims)
+                        (let ((d (eval-const-expr cp (parse-assign-expr cp))))
+                          (cp-expect-op cp "]")
+                          (push d inner-dims))))
+                   ((cp-eat-op cp "(")
+                    (multiple-value-bind (ps vp) (parse-param-list-decl cp)
+                      (setf inner-fn-params ps
+                            inner-variadic-p vp
+                            inner-is-fn t)))
+                   (t (return))))
+               (cp-expect-op cp ")")
+               (when (cp-eat-op cp "(")
+                 (multiple-value-bind (ps vp) (parse-param-list-decl cp)
+                   (setf outer-fn-ret ty
+                         ty (make-fn-ptr-type :ret-type outer-fn-ret
+                                              :param-types (mapcar #'cdr ps)
+                                              :variadic-p vp)
+                         is-fn-ptr t)))
+               (when inner-is-fn
+                 (setf fn-params inner-fn-params
+                       variadic-p inner-variadic-p
+                       is-fn t))
+               ;; Extra pointer indirections beyond the 1 for fn-ptr (e.g. void (**pp)(void))
+               (loop repeat (if is-fn-ptr (max 0 (1- inner-ptrs)) inner-ptrs)
+                     do (setf ty (make-pointer-to :type ty)))
+               (when inner-dims
+                 (setf ty (make-array-type :element-type ty :dimensions (nreverse inner-dims)))))
+             ;; Not an inner declarator — restore so postfix handles it
+             (setf (cparser-pos cp) saved-pos))))
+      ((eq (ctok-kind (cp-peek cp)) :ident)
+       (setf name (ctok-val (cp-next cp))))
+      ((not allow-abstract)
+       nil))
+    ;; Postfix declarators: [dim] or (params)
+    (let ((dims '()))
+      (loop
+        (cond
+          ((cp-eat-op cp "[")
+           (if (cp-eat-op cp "]")
+               (push nil dims)
+               (let ((d (eval-const-expr cp (parse-assign-expr cp))))
+                 (cp-expect-op cp "]")
+                 (push d dims))))
+          ((and (not is-fn-ptr) (cp-eat-op cp "("))
+           (multiple-value-bind (ps vp) (parse-param-list-decl cp)
+             (setf fn-params ps
+                   variadic-p vp
+                   is-fn t)))
+          (t (return))))
+      (when dims
+        (setf ty (make-array-type :element-type ty :dimensions (nreverse dims)))))
+    (values name ty fn-params variadic-p is-fn)))
+
+(defun parse-type-name (cp)
+  "Parse an abstract type name (used inside casts `(int *)x` and `sizeof(struct S)`)."
+  (multiple-value-bind (base-ty _st _ex _td _pk)
+      (parse-decl-specifiers cp)
+    (declare (ignore _st _ex _td _pk))
+    (multiple-value-bind (_name full-ty)
+        (parse-declarator cp base-ty :allow-abstract t)
+      (declare (ignore _name))
+      full-ty)))
+
+;;; ===========================================================================
+;;; 5. Expression Parser (Full C89/C99 Precedence & Constant Folding)
+;;; ===========================================================================
+
+(defun parse-expr (cp)
+  "Parse comma-separated expression."
+  (let ((lhs (parse-assign-expr cp)))
+    (loop while (cp-eat-op cp ",")
+          do (setf lhs `(:comma ,lhs ,(parse-assign-expr cp))))
+    lhs))
+
+(defun parse-assign-expr (cp)
+  (let ((lhs (parse-ternary-expr cp)))
+    (let ((tok (cp-peek cp)))
+      (if (and (eq (ctok-kind tok) :op)
+               (member (ctok-val tok)
+                       '("=" "+=" "-=" "*=" "/=" "%=" "<<=" ">>=" "&=" "^=" "|=")
+                       :test #'string=))
+          (let ((op (ctok-val (cp-next cp)))
+                (rhs (parse-assign-expr cp)))
+            (if (string= op "=")
+                `(:assign ,lhs ,rhs)
+                `(:compound-assign ,op ,lhs ,rhs)))
+          lhs))))
+
+(defun parse-ternary-expr (cp)
+  (let ((cond-ex (parse-lor-expr cp)))
+    (if (cp-eat-op cp "?")
+        (let ((then-ex (parse-expr cp)))
+          (cp-expect-op cp ":")
+          (let ((else-ex (parse-ternary-expr cp)))
+            `(:ternary ,cond-ex ,then-ex ,else-ex)))
+        cond-ex)))
+
+(defun parse-lor-expr (cp)
+  (let ((lhs (parse-land-expr cp)))
+    (loop while (cp-eat-op cp "||")
+          do (setf lhs `(:lor ,lhs ,(parse-land-expr cp))))
+    lhs))
+
+(defun parse-land-expr (cp)
+  (let ((lhs (parse-bitor-expr cp)))
+    (loop while (cp-eat-op cp "&&")
+          do (setf lhs `(:land ,lhs ,(parse-bitor-expr cp))))
+    lhs))
+
+(defun parse-bitor-expr (cp)
+  (let ((lhs (parse-bitxor-expr cp)))
+    (loop while (cp-eat-op cp "|")
+          do (setf lhs `(:binop :or ,lhs ,(parse-bitxor-expr cp))))
+    lhs))
+
+(defun parse-bitxor-expr (cp)
+  (let ((lhs (parse-bitand-expr cp)))
+    (loop while (cp-eat-op cp "^")
+          do (setf lhs `(:binop :xor ,lhs ,(parse-bitand-expr cp))))
+    lhs))
+
+(defun parse-bitand-expr (cp)
+  (let ((lhs (parse-eq-expr cp)))
+    (loop while (cp-eat-op cp "&")
+          do (setf lhs `(:binop :and ,lhs ,(parse-eq-expr cp))))
+    lhs))
+
+(defun parse-eq-expr (cp)
+  (let ((lhs (parse-rel-expr cp)))
+    (loop
+      (cond
+        ((cp-eat-op cp "==") (setf lhs `(:binop :eq ,lhs ,(parse-rel-expr cp))))
+        ((cp-eat-op cp "!=") (setf lhs `(:binop :ne ,lhs ,(parse-rel-expr cp))))
+        (t (return lhs))))))
+
+(defun parse-rel-expr (cp)
+  (let ((lhs (parse-shift-expr cp)))
+    (loop
+      (cond
+        ((cp-eat-op cp "<")  (setf lhs `(:binop :lt ,lhs ,(parse-shift-expr cp))))
+        ((cp-eat-op cp "<=") (setf lhs `(:binop :le ,lhs ,(parse-shift-expr cp))))
+        ((cp-eat-op cp ">")  (setf lhs `(:binop :gt ,lhs ,(parse-shift-expr cp))))
+        ((cp-eat-op cp ">=") (setf lhs `(:binop :ge ,lhs ,(parse-shift-expr cp))))
+        (t (return lhs))))))
+
+(defun parse-shift-expr (cp)
+  (let ((lhs (parse-add-expr cp)))
+    (loop
+      (cond
+        ((cp-eat-op cp "<<") (setf lhs `(:binop :shl ,lhs ,(parse-add-expr cp))))
+        ((cp-eat-op cp ">>") (setf lhs `(:binop :shr ,lhs ,(parse-add-expr cp))))
+        (t (return lhs))))))
+
+(defun parse-add-expr (cp)
+  (let ((lhs (parse-mul-expr cp)))
+    (loop
+      (cond
+        ((cp-eat-op cp "+") (setf lhs `(:binop :add ,lhs ,(parse-mul-expr cp))))
+        ((cp-eat-op cp "-") (setf lhs `(:binop :sub ,lhs ,(parse-mul-expr cp))))
+        (t (return lhs))))))
+
+(defun parse-mul-expr (cp)
+  (let ((lhs (parse-cast-expr cp)))
+    (loop
+      (cond
+        ((cp-eat-op cp "*") (setf lhs `(:binop :mul ,lhs ,(parse-cast-expr cp))))
+        ((cp-eat-op cp "/") (setf lhs `(:binop :div ,lhs ,(parse-cast-expr cp))))
+        ((cp-eat-op cp "%") (setf lhs `(:binop :mod ,lhs ,(parse-cast-expr cp))))
+        (t (return lhs))))))
+
+(defun parse-cast-expr (cp)
+  (if (and (cp-is-op cp "(") (c-type-start-p cp 1))
+      (let ((saved (cparser-pos cp)))
+        (cp-next cp) ; eat '('
+        (let ((ty (parse-type-name cp)))
+          (if (cp-eat-op cp ")")
+              (if (cp-is-op cp "{")
+                  ;; C99 compound literal: (struct S){ ... }
+                  `(:compound-lit ,ty ,(parse-initializer cp))
+                  `(:cast ,ty ,(parse-cast-expr cp)))
+              (progn
+                (setf (cparser-pos cp) saved)
+                (parse-unary-expr cp)))))
+      (parse-unary-expr cp)))
+
+(defun parse-unary-expr (cp)
+  (cond
+    ((cp-eat-op cp "++") `(:pre-inc :inc ,(parse-unary-expr cp)))
+    ((cp-eat-op cp "--") `(:pre-inc :dec ,(parse-unary-expr cp)))
+    ((cp-eat-op cp "&")  `(:addr ,(parse-cast-expr cp)))
+    ((cp-eat-op cp "*")  `(:deref ,(parse-cast-expr cp)))
+    ((cp-eat-op cp "+")  (parse-cast-expr cp))
+    ((cp-eat-op cp "-")  `(:unary :neg ,(parse-cast-expr cp)))
+    ((cp-eat-op cp "~")  `(:unary :bitnot ,(parse-cast-expr cp)))
+    ((cp-eat-op cp "!")  `(:unary :not ,(parse-cast-expr cp)))
+    ((cp-is-ident cp "sizeof")
+     (cp-next cp)
+     (if (and (cp-is-op cp "(") (c-type-start-p cp 1))
+         (progn
+           (cp-next cp)
+           (let ((ty (parse-type-name cp)))
+             (cp-expect-op cp ")")
+             `(:sizeof-type ,ty)))
+         `(:sizeof-expr ,(parse-unary-expr cp))))
+    ((cp-is-ident cp "__builtin_va_arg")
+     (cp-next cp)
+     (cp-expect-op cp "(")
+     (let ((ap-expr (parse-assign-expr cp)))
+       (cp-expect-op cp ",")
+       (let ((ty (parse-type-name cp)))
+         (cp-expect-op cp ")")
+         `(:va-arg ,ty ,ap-expr))))
+    ((cp-is-ident cp "__builtin_expect")
+     (cp-next cp)
+     (cp-expect-op cp "(")
+     (let ((e (parse-assign-expr cp)))
+       (when (cp-eat-op cp ",") (parse-assign-expr cp))
+       (cp-expect-op cp ")")
+       e))
+    ((cp-is-ident cp "__extension__")
+     (cp-next cp)
+     (parse-cast-expr cp))
+    (t (parse-postfix-expr cp))))
+
+(defun parse-postfix-expr (cp)
+  (let ((expr (parse-primary-expr cp)))
+    (loop
+      (cond
+        ((cp-eat-op cp "[")
+         (let ((idx (parse-expr cp)))
+           (cp-expect-op cp "]")
+           (setf expr `(:index ,expr ,idx))))
+        ((cp-eat-op cp "(")
+         (let ((args '()))
+           (unless (cp-eat-op cp ")")
+             (loop
+               (push (parse-assign-expr cp) args)
+               (unless (cp-eat-op cp ",")
+                 (cp-expect-op cp ")")
+                 (return))))
+           (setf expr `(:call ,expr ,(nreverse args)))))
+        ((cp-eat-op cp ".")
+         (let ((fld (ctok-val (cp-next cp))))
+           (setf expr `(:field-val ,expr ,fld))))
+        ((cp-eat-op cp "->")
+         (let ((fld (ctok-val (cp-next cp))))
+           (setf expr `(:field-ptr ,expr ,fld))))
+        ((cp-eat-op cp "++")
+         (setf expr `(:post-inc :inc ,expr)))
+        ((cp-eat-op cp "--")
+         (setf expr `(:post-inc :dec ,expr)))
+        (t (return expr))))))
+
+(defun parse-primary-expr (cp)
+  (let ((tok (cp-peek cp)))
+    (cond
+      ((eq (ctok-kind tok) :int)
+       (cp-next cp)
+       `(:lit ,(ctok-val tok)))
+      ((eq (ctok-kind tok) :float)
+       (cp-next cp)
+       `(:lit ,(truncate (or (ctok-val tok) 0))))
+      ((eq (ctok-kind tok) :str)
+       (cp-next cp)
+       `(:str ,(ctok-val tok)))
+      ((eq (ctok-kind tok) :ident)
+       (cp-next cp)
+       (let* ((name (ctok-val tok))
+              (shadowed (some (lambda (tbl) (gethash name tbl))
+                              (cparser-local-types-stack cp)))
+              (enum-v (unless shadowed
+                        (gethash name (compiler-state-enums *compiler-state*)))))
+         (cond
+           (enum-v `(:lit ,enum-v))
+           ((string= name "NULL") '(:lit 0))
+            ((and (not shadowed) (string= name "nullptr")) '(:lit 0))
+            ((and (not shadowed) (string= name "true")) '(:lit 1))
+            ((and (not shadowed) (string= name "false")) '(:lit 0))
+           (t `(:var ,name)))))
+      ((cp-eat-op cp "(")
+       (let ((inner (parse-expr cp)))
+         (cp-expect-op cp ")")
+         inner))
+      (t
+       (read-error "Unexpected token in expression at line ~D: ~S (~S)"
+                   (ctok-line tok) (ctok-kind tok) (ctok-val tok))))))
+
+(defun parse-initializer (cp)
+  "Parse scalar expression or brace-enclosed initializer list `{ ... }`."
+  (if (cp-eat-op cp "{")
+      (let ((items '()))
+        (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
+              do (cond
+                   ;; C99 designated initializer: .field = val
+                   ((cp-eat-op cp ".")
+                    (let ((fname (ctok-val (cp-next cp))))
+                      (cp-expect-op cp "=")
+                      (push `(:desig-field ,fname ,(parse-initializer cp)) items)))
+                   ;; C99 designated initializer: [idx] = val
+                   ((cp-eat-op cp "[")
+                    (let ((idx (eval-const-expr cp (parse-assign-expr cp))))
+                      (cp-expect-op cp "]")
+                      (cp-expect-op cp "=")
+                      (push `(:desig-idx ,idx ,(parse-initializer cp)) items)))
+                   (t
+                    (push (parse-initializer cp) items)))
+                 (cp-eat-op cp ","))
+        `(:init-list ,(nreverse items)))
+      (parse-assign-expr cp)))
+
+(defun parse-const-expr (cp)
+  (eval-const-expr cp (parse-ternary-expr cp)))
+
+(defun eval-expr-c-type (expr)
+  "Infer the static C type of EXPR for constant-expression sizeof(expr) evaluation."
+  (cond
+    ((integerp expr) (make-c-prim :i32))
+    ((not (consp expr)) (make-c-prim :i32))
+    (t
+     (case (car expr)
+       (:lit (make-c-prim :i32))
+       (:str (make-array-type :element-type (make-c-prim :i8)
+                              :dimensions (list (1+ (length (second expr))))))
+       (:var (or (and *compiler-state*
+                      (gethash (second expr) (compiler-state-var-types *compiler-state*)))
+                 (make-c-prim :i32)))
+       (:cast (second expr))
+       ((:deref :index)
+        (let ((inner (eval-expr-c-type (second expr))))
+          (cond
+            ((array-type-p inner)
+             (let ((dims (cdr (array-type-dimensions inner))))
+               (if dims
+                   (make-array-type :element-type (array-type-element-type inner) :dimensions dims)
+                   (array-type-element-type inner))))
+            ((pointer-to-p inner) (pointer-to-type inner))
+            (t (make-c-prim :i32)))))
+       ((:field-val :field-ptr)
+        (let* ((base (eval-expr-c-type (second expr)))
+               (st (cond
+                     ((and (eq (car expr) :field-ptr) (pointer-to-p base)) (pointer-to-type base))
+                     (t base)))
+               (fld (third expr)))
+          (cond
+            ((struct-type-p st)
+             (let ((slot (assoc fld (struct-type-slots st) :test #'string=)))
+               (if slot (cdr slot) (make-c-prim :i32))))
+            ((union-type-p st)
+             (let ((slot (assoc fld (union-type-slots st) :test #'string=)))
+               (if slot (cdr slot) (make-c-prim :i32))))
+            (t (make-c-prim :i32)))))
+       (:addr (make-pointer-to :type (eval-expr-c-type (second expr))))
+       (otherwise (make-c-prim :i32))))))
+
+(defun eval-const-expr (cp expr)
+  "Fold a C constant expression into an integer (for array sizes, enums, cases, globals)."
+  (declare (ignore cp))
+  (cond
+    ((integerp expr) expr)
+    ((not (consp expr)) 0)
+    (t
+     (case (car expr)
+       (:lit (second expr))
+       (:var (or (gethash (second expr) (compiler-state-enums *compiler-state*)) 0))
+       (:sizeof-type (type-size (second expr)))
+       (:sizeof-expr (type-size (eval-expr-c-type (second expr))))
+       (:cast (eval-const-expr nil (third expr)))
+       (:unary
+        (let ((v (eval-const-expr nil (third expr))))
+          (ecase (second expr)
+            (:neg    (- v))
+            (:bitnot (lognot v))
+            (:not    (if (zerop v) 1 0)))))
+       (:ternary
+        (if (not (zerop (eval-const-expr nil (second expr))))
+            (eval-const-expr nil (third expr))
+            (eval-const-expr nil (fourth expr))))
+       (:land (if (and (not (zerop (eval-const-expr nil (second expr))))
+                       (not (zerop (eval-const-expr nil (third expr)))))
+                  1 0))
+       (:lor  (if (or (not (zerop (eval-const-expr nil (second expr))))
+                      (not (zerop (eval-const-expr nil (third expr)))))
+                  1 0))
+       (:binop
+        (let ((l (eval-const-expr nil (third expr)))
+              (r (eval-const-expr nil (fourth expr))))
+          (ecase (second expr)
+            (:add (+ l r))
+            (:sub (- l r))
+            (:mul (* l r))
+            (:div (if (zerop r) 0 (truncate l r)))
+            (:mod (if (zerop r) 0 (rem l r)))
+            (:shl (ash l r))
+            (:shr (ash l (- r)))
+            (:and (logand l r))
+            (:or  (logior l r))
+            (:xor (logxor l r))
+            (:eq  (if (= l r) 1 0))
+            (:ne  (if (/= l r) 1 0))
+            (:lt  (if (< l r) 1 0))
+            (:le  (if (<= l r) 1 0))
+            (:gt  (if (> l r) 1 0))
+            (:ge  (if (>= l r) 1 0)))))
+       (otherwise 0)))))
+
+;;; ===========================================================================
+;;; 6. Statement Parser (Block, Control Flow, Local Declarations)
+;;; ===========================================================================
+
+(defun parse-block-stmts (cp)
+  "Parse `{ stmt* }` after `{` has been consumed. Returns list of statement forms."
+  (push (make-hash-table :test #'equal) (cparser-local-types-stack cp))
+  (let ((stmts '()))
+    (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
+          do (let ((s (parse-statement cp)))
+               (cond
+                 ((null s) nil)
+                 ((and (consp s) (eq (car s) :stmt-list))
+                  (dolist (sub (cdr s)) (when sub (push sub stmts))))
+                 (t (push s stmts)))))
+    (pop (cparser-local-types-stack cp))
+    (nreverse stmts)))
+
+(defun parse-local-decl (cp)
+  "Parse local variable declaration(s) inside a block. Returns (:stmt-list ...)."
+  (multiple-value-bind (base-ty static-p extern-p typedef-p _pk)
+      (parse-decl-specifiers cp)
+    (declare (ignore _pk))
+    (when (cp-eat-op cp ";")
+      (return-from parse-local-decl nil))
+    (let ((stmts '()))
+      (loop
+        (multiple-value-bind (vname vtype fp vp is-fn)
+            (parse-declarator cp base-ty)
+          (cp-skip-gnu-attrs cp)
+          (let ((init (when (cp-eat-op cp "=")
+                        (parse-initializer cp))))
+            ;; Auto-size unsized array from initializer: int a[] = {1,2,3};
+            (when (and (array-type-p vtype)
+                       (null (first (array-type-dimensions vtype)))
+                       init)
+              (let ((n (cond
+                         ((and (consp init) (eq (car init) :init-list)) (length (second init)))
+                         ((and (consp init) (eq (car init) :str)) (1+ (length (second init))))
+                         (t 1))))
+                (setf (array-type-dimensions vtype)
+                      (cons n (cdr (array-type-dimensions vtype))))))
+            (cond
+              (typedef-p
+               (when vname
+                 (setf (gethash vname (compiler-state-typedefs *compiler-state*)) vtype)))
+              (is-fn
+               (when vname
+                 (push (list :extern vname fp vtype vp)
+                       (cparser-externs-emitted cp))))
+              (extern-p
+               (when vname
+                 (push (list :extern-var vname vtype)
+                       (cparser-globals-emitted cp))))
+              (static-p
+               ;; Promote function-local static variable to file-scope static global!
+               (when vname
+                 (when (cparser-local-types-stack cp)
+                   (setf (gethash vname (first (cparser-local-types-stack cp))) vtype))
+                 (let ((mangled (format nil "__sloc_~A_~A_~D"
+                                        (or (cparser-cur-fn-name cp) "fn")
+                                        vname
+                                        (incf (cparser-static-local-idx cp)))))
+                   (push (list :global mangled vtype init t)
+                         (cparser-globals-emitted cp))
+                   (push `(:static-alias ,vname ,mangled ,vtype) stmts))))
+              (vname
+               (when (cparser-local-types-stack cp)
+                 (setf (gethash vname (first (cparser-local-types-stack cp))) vtype))
+               (push `(:let ,vname ,vtype ,init) stmts)))))
+        (unless (cp-eat-op cp ",")
+          (cp-expect-op cp ";")
+          (return)))
+      `(:stmt-list ,@(nreverse stmts)))))
+
+(defun parse-switch-body (cp)
+  "Parse switch `{ case V: ... default: ... }` into list of (val-or-:default . stmts)."
+  (cp-expect-op cp "{")
+  (let ((cases '())
+        (cur-key nil)
+        (cur-stmts '()))
+    (flet ((flush-case ()
+             (when cur-key
+               (push (cons cur-key (nreverse cur-stmts)) cases)
+               (setf cur-key nil cur-stmts '()))))
+      (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
+            do (cond
+                 ((cp-is-ident cp "case")
+                  (flush-case)
+                  (cp-next cp)
+                  (let ((v (parse-const-expr cp)))
+                    (cp-expect-op cp ":")
+                    (setf cur-key v cur-stmts '())))
+                 ((cp-is-ident cp "default")
+                  (flush-case)
+                  (cp-next cp)
+                  (cp-expect-op cp ":")
+                  (setf cur-key :default cur-stmts '()))
+                 (t
+                  (let ((s (parse-statement cp)))
+                    (when cur-key
+                      (cond
+                        ((null s) nil)
+                        ((and (consp s) (eq (car s) :stmt-list))
+                         (dolist (sub (cdr s)) (push sub cur-stmts)))
+                        (t (push s cur-stmts))))))))
+      (flush-case))
+    (nreverse cases)))
+
+(defun wrap-stmt-list (s)
+  (cond
+    ((null s) nil)
+    ((and (consp s) (eq (car s) :block)) (second s))
+    ((and (consp s) (eq (car s) :stmt-list)) (cdr s))
+    (t (list s))))
+
+(defun parse-statement (cp)
+  (cond
+    ((cp-eat-op cp ";") nil)
+    ((cp-eat-op cp "{")
+     `(:block ,(parse-block-stmts cp)))
+    ((cp-is-ident cp "if")
+     (cp-next cp)
+     (cp-expect-op cp "(")
+     (let ((cond-ex (parse-expr cp)))
+       (cp-expect-op cp ")")
+       (let ((then-s (wrap-stmt-list (parse-statement cp)))
+             (else-s (when (cp-is-ident cp "else")
+                       (cp-next cp)
+                       (wrap-stmt-list (parse-statement cp)))))
+         `(:if ,cond-ex ,then-s ,else-s))))
+    ((cp-is-ident cp "while")
+     (cp-next cp)
+     (cp-expect-op cp "(")
+     (let ((cond-ex (parse-expr cp)))
+       (cp-expect-op cp ")")
+       `(:while ,cond-ex ,(wrap-stmt-list (parse-statement cp)))))
+    ((cp-is-ident cp "do")
+     (cp-next cp)
+     (let ((body (wrap-stmt-list (parse-statement cp))))
+       (unless (cp-is-ident cp "while")
+         (read-error "Expected 'while' after 'do' body at line ~D" (ctok-line (cp-peek cp))))
+       (cp-next cp)
+       (cp-expect-op cp "(")
+       (let ((cond-ex (parse-expr cp)))
+         (cp-expect-op cp ")")
+         (cp-expect-op cp ";")
+         `(:do-while ,body ,cond-ex))))
+    ((cp-is-ident cp "for")
+     (cp-next cp)
+     (cp-expect-op cp "(")
+     (let* ((init-stmts
+              (cond
+                ((cp-eat-op cp ";") nil)
+                ((c-type-start-p cp) (wrap-stmt-list (parse-local-decl cp)))
+                (t (let ((e (parse-expr cp)))
+                     (cp-expect-op cp ";")
+                     (list `(:expr-stmt ,e))))))
+            (cond-ex (if (cp-eat-op cp ";")
+                         nil
+                         (prog1 (parse-expr cp) (cp-expect-op cp ";"))))
+            (step-stmts (if (cp-eat-op cp ")")
+                            nil
+                            (prog1 (list `(:expr-stmt ,(parse-expr cp)))
+                              (cp-expect-op cp ")"))))
+            (body (wrap-stmt-list (parse-statement cp))))
+       `(:for ,init-stmts ,cond-ex ,step-stmts ,body)))
+    ((cp-is-ident cp "switch")
+     (cp-next cp)
+     (cp-expect-op cp "(")
+     (let ((expr (parse-expr cp)))
+       (cp-expect-op cp ")")
+       `(:switch ,expr ,(parse-switch-body cp))))
+    ((cp-is-ident cp "break")
+     (cp-next cp) (cp-expect-op cp ";") '(:break))
+    ((cp-is-ident cp "continue")
+     (cp-next cp) (cp-expect-op cp ";") '(:continue))
+    ((cp-is-ident cp "return")
+     (cp-next cp)
+     (if (cp-eat-op cp ";")
+         '(:return nil)
+         (let ((e (parse-expr cp)))
+           (cp-expect-op cp ";")
+           `(:return ,e))))
+    ((cp-is-ident cp "goto")
+     (cp-next cp)
+     (let ((lbl (ctok-val (cp-next cp))))
+       (cp-expect-op cp ";")
+       `(:goto ,lbl)))
+    ;; Labeled statement: `ident : stmt`
+    ((and (eq (ctok-kind (cp-peek cp)) :ident)
+          (cp-is-op cp ":" 1)
+          (not (cp-is-ident cp "default")))
+     (let ((lbl (ctok-val (cp-next cp))))
+       (cp-next cp) ; eat ':'
+       (let ((after (parse-statement cp)))
+         `(:stmt-list (:label ,lbl) ,@(wrap-stmt-list after)))))
+    ;; Local declaration (C89/C99)
+    ((c-type-start-p cp)
+     (parse-local-decl cp))
+    ;; Expression statement
+    (t
+     (let ((e (parse-expr cp)))
+       (cp-expect-op cp ";")
+       `(:expr-stmt ,e)))))
+
+;;; ===========================================================================
+;;; 7. Top-Level Translation Unit Parser
+;;; ===========================================================================
+
+(defun parse-toplevel-decl (cp)
+  (cp-skip-gnu-attrs cp)
+  (cond
+    ((cp-eat-op cp ";") nil)
+    ((cp-is-ident cp "_Static_assert")
+     (cp-next cp) (cp-skip-balanced cp "(" ")") (cp-eat-op cp ";"))
+    (t
+     (multiple-value-bind (base-ty static-p extern-p typedef-p _pk)
+         (parse-decl-specifiers cp)
+       (declare (ignore _pk))
+       (when (cp-eat-op cp ";")
+         (return-from parse-toplevel-decl nil))
+       (loop
+         (multiple-value-bind (name ty fn-params variadic-p is-fn)
+             (parse-declarator cp base-ty)
+           (cp-skip-gnu-attrs cp)
+           (cond
+             (typedef-p
+              (when name
+                (setf (gethash name (compiler-state-typedefs *compiler-state*)) ty)))
+             ;; Function definition: `type name(params) { ... }`
+             ((and is-fn (cp-is-op cp "{"))
+              (cp-next cp)
+              (setf (cparser-cur-fn-name cp) name)
+              (let ((pframe (make-hash-table :test #'equal)))
+                (dolist (pm fn-params)
+                  (setf (gethash (car pm) pframe) (cdr pm)))
+                (push pframe (cparser-local-types-stack cp)))
+              (let ((body (parse-block-stmts cp)))
+                (pop (cparser-local-types-stack cp))
+                (setf (cparser-cur-fn-name cp) nil)
+                (setf (gethash name (compiler-state-fn-sigs *compiler-state*))
+                      (list fn-params ty variadic-p))
+                (push (list :fn name fn-params ty body static-p)
+                      (cparser-fns-emitted cp)))
+              (return))
+             ;; Function prototype / extern declaration
+             (is-fn
+              (when name
+                (setf (gethash name (compiler-state-fn-sigs *compiler-state*))
+                      (list fn-params ty variadic-p))
+                (push (list :extern name fn-params ty variadic-p)
+                      (cparser-externs-emitted cp))))
+             ;; Global variable declaration / definition
+             (t
+              (let ((init (when (cp-eat-op cp "=")
+                            (parse-initializer cp))))
+                ;; Auto-size unsized array from initializer: char *sprnames[] = {"TROO", ...};
+                (when (and (array-type-p ty)
+                           (null (first (array-type-dimensions ty)))
+                           init)
+                  (let ((n (cond
+                             ((and (consp init) (eq (car init) :init-list)) (length (second init)))
+                             ((and (consp init) (eq (car init) :str)) (1+ (length (second init))))
+                             (t 1))))
+                    (setf (array-type-dimensions ty)
+                          (cons n (cdr (array-type-dimensions ty))))))
+                (when name
+                  (setf (gethash name (compiler-state-var-types *compiler-state*)) ty)
+                  (unless (and extern-p (null init))
+                    (push (list :global name ty init static-p)
+                          (cparser-globals-emitted cp)))
+                  (when (and extern-p (null init))
+                    (push (list :extern-var name ty)
+                          (cparser-globals-emitted cp))))))))
+         (unless (cp-eat-op cp ",")
+           (cp-eat-op cp ";")
+           (return)))))))
+
+(defun read-c-unit-from-string (source &optional filename)
+  "Parse a C89/C99 translation unit string using the remodeled Vacietis reader.
+Returns a plist (:structs ... :externs ... :globals ... :fns ... :state ...)."
+  (let* ((*compiler-state* (make-compiler-state))
+         (toks (with-input-from-string (s source)
+                 (tokenize-c-stream s filename)))
+         (cp   (make-cparser :toks toks)))
+    (loop until (cp-eof-p cp)
+          do (parse-toplevel-decl cp))
+    (list :structs (nreverse (cparser-structs-emitted cp))
+          :externs (nreverse (cparser-externs-emitted cp))
+          :globals (nreverse (cparser-globals-emitted cp))
+          :fns     (nreverse (cparser-fns-emitted cp))
+          :state   *compiler-state*)))
+
+(defun read-c-unit-from-file (path)
+  (let ((text (with-open-file (in path :direction :input :external-format :utf-8)
+                (with-output-to-string (out)
+                  (loop for line = (read-line in nil nil)
+                        while line
+                        do (write-line line out))))))
+    (read-c-unit-from-string text (namestring path))))

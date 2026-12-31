@@ -1,0 +1,3242 @@
+;;;; canto-mini.lisp — CANTO-Mini v2: Typed, Structured, Linkable Rhyming Systems Compiler
+;;;; Pure ANSI Common Lisp (zero external dependencies; SBCL / CLISP / ECL).
+;;;;
+;;;; Features:
+;;;;   - Types & C-ABI Memory Layout: u8/i8/u16/i16/i32/u32/i64/u64/void, *T,
+;;;;     struct definitions with SysV C-ABI padding/offsets, sizeof(T), local arrays/structs
+;;;;   - Globals & Strings: .rodata string literals, .data initialized scalars, .bss arrays
+;;;;   - Structured Control Flow: if / else if / else, while, break, continue,
+;;;;     short-circuit && / ||, unary ! / - / ~ / & / * (raw_goto abolished: E0501)
+;;;;   - Real Calls & Linking: internal function calls, extern fn (including variadic
+;;;;     libc functions like printf), PIE-safe SysV AMD64 ABI, standalone ELF executables
+;;;;   - 6-Layer Nanopass Tower (canto.stage4) + Dependency-DAG Prosodic Scheduler +
+;;;;     Auto-Rhymer + Stage 1 Scansion/Rhyme/64B Verifier + Stage 5 D12 Attestation
+;;;;
+;;;; Usage:
+;;;;   sbcl --script canto-mini.lisp --test
+;;;;   sbcl --script canto-mini.lisp --emit-bench <out.s> [--pir <out.pir>] [--midi <out.mid>]
+;;;;   sbcl --script canto-mini.lisp --emit-standalone <out.s> [--pir <out.pir>] [--midi <out.mid>]
+;;;;   sbcl --script canto-mini.lisp <input.canto> <out.s> [--pir <out.pir>] [--midi <out.mid>]
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (labels ((load-without-main (filename)
+             (let ((path (merge-pathnames filename
+                                          (or *load-truename* *default-pathname-defaults*))))
+               (with-open-file (in path :direction :input :external-format :utf-8)
+                 (let ((*package* (find-package '#:cl-user)))
+                   (loop for form = (read in nil :eof)
+                         until (eq form :eof)
+                         unless (and (consp form)
+                                     (symbolp (car form))
+                                     (string= (symbol-name (car form)) "MAIN")
+                                     (null (cdr form)))
+                           do (eval form)))))))
+    (unless (find-package '#:canto.stage1) (load-without-main "canto-stage1.lisp"))
+    (unless (find-package '#:canto.stage2) (load-without-main "canto-stage2.lisp"))
+    (unless (find-package '#:canto.stage3) (load-without-main "canto-stage3.lisp"))
+    (unless (find-package '#:canto.stage4) (load-without-main "canto-stage4.lisp"))
+    (unless (find-package '#:canto.stage5) (load-without-main "canto-stage5.lisp"))))
+
+(defpackage #:canto.mini
+  (:use #:cl)
+  (:export #:compile-mini-source
+           #:compile-mini-ast
+           #:*allow-c-goto*
+           #:*canto-mini-as-library*
+           #:mini-payload-p
+           #:mini-payload-asm-text
+           #:mini-payload-pir-text
+           #:mini-payload-d12-seals
+           #:mini-payload-stanza-count
+           #:mini-payload-real-ops
+           #:mini-payload-dag-reordered
+           #:mini-payload-pad-ops
+           #:*bench-programs-source*
+           #:*standalone-sys-source*
+           #:run-tests
+           #:main))
+
+(in-package #:canto.mini)
+
+(defvar *allow-c-goto* nil
+  "When T, permits legacy C89 goto/label lowering (mini-c-goto/mini-label). Default NIL keeps goto abolished (E0501).")
+
+(defvar *canto-mini-as-library* nil
+  "When T, suppresses auto-running (main) when canto-mini.lisp is loaded as a library.")
+
+;;; ===========================================================================
+;;; 1. Lexer (Types, Structs, Globals, Strings, Control Flow, Calls)
+;;; ===========================================================================
+
+(defstruct tok kind val line)
+
+(defparameter *mini-keywords*
+  '(("fn"       . :fn)
+    ("extern"   . :extern)
+    ("struct"   . :struct)
+    ("global"   . :global)
+    ("let"      . :let)
+    ("if"       . :if)
+    ("else"     . :else)
+    ("while"    . :while)
+    ("break"    . :break)
+    ("continue" . :continue)
+    ("return"   . :return)
+    ("sizeof"   . :sizeof)
+    ("raw_goto" . :raw-goto)))
+
+(defun ident-start-p (ch)
+  (or (alpha-char-p ch) (char= ch #\_)))
+
+(defun ident-char-p (ch)
+  (or (alphanumericp ch) (char= ch #\_)))
+
+(defun hex-digit-p (ch)
+  (or (digit-char-p ch)
+      (and (characterp ch)
+           (find (char-downcase ch) "abcdef"))))
+
+(defun tokenize-mini (src)
+  "Tokenize Canto-Mini source into a list of TOK structs."
+  (let ((len (length src))
+        (i 0)
+        (line 1)
+        (tokens '()))
+    (labels ((peek (&optional (offset 0))
+               (let ((idx (+ i offset)))
+                 (when (< idx len) (char src idx))))
+             (emit (kind val)
+               (push (make-tok :kind kind :val val :line line) tokens)))
+      (loop while (< i len)
+            for ch = (peek)
+            do (cond
+                 ((char= ch #\Newline)
+                  (incf line) (incf i))
+                 ((member ch '(#\Space #\Tab #\Return))
+                  (incf i))
+                 ;; Line comment //
+                 ((and (char= ch #\/) (eql (peek 1) #\/))
+                  (loop while (and (< i len) (char/= (peek) #\Newline))
+                        do (incf i)))
+                 ;; String literal "..."
+                 ((char= ch #\")
+                  (incf i)
+                  (let ((s (with-output-to-string (out)
+                             (loop while (< i len)
+                                   for c = (peek)
+                                   do (incf i)
+                                      (cond
+                                        ((char= c #\") (return))
+                                        ((char= c #\\)
+                                         (when (< i len)
+                                           (let ((e (peek)))
+                                             (incf i)
+                                             (write-char
+                                              (case e
+                                                (#\n #\Newline)
+                                                (#\t #\Tab)
+                                                (#\r #\Return)
+                                                (#\0 (code-char 0))
+                                                (#\" #\")
+                                                (#\\ #\\)
+                                                (otherwise e))
+                                              out))))
+                                        (t (write-char c out)))))))
+                    (emit :str s)))
+                 ;; 3-char ops
+                 ((and (char= ch #\<) (eql (peek 1) #\<) (eql (peek 2) #\<))
+                  (emit :rol "<<<") (incf i 3))
+                 ((and (char= ch #\.) (eql (peek 1) #\.) (eql (peek 2) #\.))
+                  (emit :ellipsis "...") (incf i 3))
+                 ;; 2-char ops
+                 ((and (char= ch #\-) (eql (peek 1) #\>)) (emit :arrow "->") (incf i 2))
+                 ((and (char= ch #\&) (eql (peek 1) #\&)) (emit :land  "&&") (incf i 2))
+                 ((and (char= ch #\|) (eql (peek 1) #\|)) (emit :lor   "||") (incf i 2))
+                 ((and (char= ch #\<) (eql (peek 1) #\<)) (emit :shl   "<<") (incf i 2))
+                 ((and (char= ch #\>) (eql (peek 1) #\>)) (emit :shr   ">>") (incf i 2))
+                 ((and (char= ch #\=) (eql (peek 1) #\=)) (emit :eq    "==") (incf i 2))
+                 ((and (char= ch #\!) (eql (peek 1) #\=)) (emit :ne    "!=") (incf i 2))
+                 ((and (char= ch #\<) (eql (peek 1) #\=)) (emit :le    "<=") (incf i 2))
+                 ((and (char= ch #\>) (eql (peek 1) #\=)) (emit :ge    ">=") (incf i 2))
+                 ;; Single-char ops & delimiters
+                 ((char= ch #\+) (emit :plus   "+") (incf i))
+                 ((char= ch #\-) (emit :minus  "-") (incf i))
+                 ((char= ch #\*) (emit :star   "*") (incf i))
+                 ((char= ch #\/) (emit :slash  "/") (incf i))
+                 ((char= ch #\%) (emit :pct    "%") (incf i))
+                 ((char= ch #\&) (emit :amp    "&") (incf i))
+                 ((char= ch #\|) (emit :pipe   "|") (incf i))
+                 ((char= ch #\^) (emit :caret  "^") (incf i))
+                 ((char= ch #\~) (emit :tilde  "~") (incf i))
+                 ((char= ch #\!) (emit :bang   "!") (incf i))
+                 ((char= ch #\<) (emit :lt     "<") (incf i))
+                 ((char= ch #\>) (emit :gt     ">") (incf i))
+                 ((char= ch #\=) (emit :assign "=") (incf i))
+                 ((char= ch #\() (emit :lparen "(") (incf i))
+                 ((char= ch #\)) (emit :rparen ")") (incf i))
+                 ((char= ch #\{) (emit :lbrace "{") (incf i))
+                 ((char= ch #\}) (emit :rbrace "}") (incf i))
+                 ((char= ch #\[) (emit :lbrack "[") (incf i))
+                 ((char= ch #\]) (emit :rbrack "]") (incf i))
+                 ((char= ch #\,) (emit :comma  ",") (incf i))
+                 ((char= ch #\:) (emit :colon  ":") (incf i))
+                 ((char= ch #\;) (emit :semi   ";") (incf i))
+                 ((char= ch #\.) (emit :dot    ".") (incf i))
+                 ;; Hex literal 0x...
+                 ((and (char= ch #\0)
+                       (member (peek 1) '(#\x #\X)))
+                  (incf i 2)
+                  (let ((start i))
+                    (loop while (and (< i len) (hex-digit-p (peek))) do (incf i))
+                    (when (= i start)
+                      (error "Canto-Mini lex error at L~D: empty hex literal" line))
+                    (emit :int (parse-integer (subseq src start i) :radix 16))))
+                 ;; Decimal literal
+                 ((digit-char-p ch)
+                  (let ((start i))
+                    (loop while (and (< i len) (digit-char-p (peek))) do (incf i))
+                    (emit :int (parse-integer (subseq src start i)))))
+                 ;; Identifier / keyword
+                 ((ident-start-p ch)
+                  (let ((start i))
+                    (loop while (and (< i len) (ident-char-p (peek))) do (incf i))
+                    (let* ((word (subseq src start i))
+                           (kw (assoc word *mini-keywords* :test #'string=)))
+                      (if kw
+                          (emit (cdr kw) word)
+                          (emit :ident word)))))
+                 (t
+                  (error "Canto-Mini lex error at L~D: unexpected character '~C'" line ch))))
+      (emit :eof "")
+      (nreverse tokens))))
+
+;;; ===========================================================================
+;;; 2. Type System & System V C-ABI Struct Layout
+;;; ===========================================================================
+;;; Types are pure keyword/string/integer trees (no non-keyword symbols as CARs),
+;;; so canto.stage4's walk-ast-tags never mistakes a type for an AST tag:
+;;;   (:u8) (:i8) (:u16) (:i16) (:u32) (:i32) (:u64) (:i64) (:void)
+;;;   (:ptr <base-type>)
+;;;   (:array <elem-type> <count>)
+;;;   (:struct "Name")
+
+(defstruct struct-layout
+  name
+  size
+  align
+  union-p
+  packed-p
+  fields) ; list of (field-name type offset size)
+
+(defun type-prim-p (ty)
+  (and (consp ty)
+       (member (car ty) '(:u8 :i8 :u16 :i16 :u32 :i32 :u64 :i64 :void))))
+
+(defun type-signed-p (ty)
+  (and (consp ty) (member (car ty) '(:i8 :i16 :i32 :i64))))
+
+(defun type-64-p (ty)
+  (and (consp ty) (member (car ty) '(:i64 :u64 :ptr :fn-ptr))))
+
+(defun type-ptr-p (ty)
+  (and (consp ty) (eq (car ty) :ptr)))
+
+(defun type-fn-ptr-p (ty)
+  (and (consp ty) (eq (car ty) :fn-ptr)))
+
+(defun type-array-p (ty)
+  (and (consp ty) (eq (car ty) :array)))
+
+(defun type-struct-p (ty)
+  (and (consp ty) (eq (car ty) :struct)))
+
+(defun type-union-p (ty)
+  (and (consp ty) (eq (car ty) :union)))
+
+(defun type-aggregate-p (ty)
+  (or (type-struct-p ty) (type-union-p ty)))
+
+(defun type-pointee (ty)
+  (cond
+    ((type-ptr-p ty) (second ty))
+    ((type-array-p ty) (second ty))
+    ;; Untyped parameter indexed as array defaults to 32-bit element stride
+    (t '(:i32))))
+
+(defun align-up (n align)
+  (if (<= align 1)
+      n
+      (* align (ceiling n align))))
+
+(defun type-size (ty struct-table)
+  (cond
+    ((null ty) 4)
+    (t
+     (ecase (car ty)
+       ((:u8 :i8)   1)
+       ((:u16 :i16) 2)
+       ((:u32 :i32) 4)
+       ((:u64 :i64) 8)
+       (:void       0)
+       ((:ptr :fn-ptr) 8)
+       (:array      (* (third ty) (type-size (second ty) struct-table)))
+       ((:struct :union)
+        (let ((lay (gethash (second ty) struct-table)))
+          (if lay (struct-layout-size lay) 8)))))))
+
+(defun type-align (ty struct-table)
+  (cond
+    ((null ty) 4)
+    (t
+     (ecase (car ty)
+       ((:u8 :i8)   1)
+       ((:u16 :i16) 2)
+       ((:u32 :i32) 4)
+       ((:u64 :i64) 8)
+       (:void       1)
+       ((:ptr :fn-ptr) 8)
+       (:array      (type-align (second ty) struct-table))
+       ((:struct :union)
+        (let ((lay (gethash (second ty) struct-table)))
+          (if lay (struct-layout-align lay) 8)))))))
+
+(defun compute-struct-layouts (struct-defs)
+  "Compute System V AMD64 C-ABI field offsets, alignment, and tail-padded size for structs & unions."
+  (let ((table (make-hash-table :test #'equal)))
+    ;; Pre-seed placeholders for forward/mutually-recursive pointer references
+    (dolist (sd struct-defs)
+      (let ((name (second sd))
+            (union-p (member (car sd) '(mini-union typed-union))))
+        (unless (gethash name table)
+          (setf (gethash name table)
+                (make-struct-layout :name name :size 1 :align 1 :union-p union-p :fields '())))))
+    ;; Two passes ensure nested structs/unions declared out-of-order settle cleanly
+    (dotimes (_pass 2)
+      (declare (ignore _pass))
+      (dolist (sd struct-defs)
+        (let* ((union-p  (member (car sd) '(mini-union typed-union)))
+               (name     (second sd))
+               (fspecs   (third sd))
+               (packed-p (fourth sd)))
+          (when fspecs
+            (if union-p
+                (let ((max-sz 0)
+                      (max-al 1)
+                      (fields '()))
+                  (dolist (fs fspecs)
+                    (let* ((fname (first fs))
+                           (fty   (second fs))
+                           (fal   (if packed-p 1 (type-align fty table)))
+                           (fsz   (type-size fty table)))
+                      (when (> fal max-al) (setf max-al fal))
+                      (when (> fsz max-sz) (setf max-sz fsz))
+                      (push (list fname fty 0 fsz) fields)))
+                  (let ((total-sz (align-up max-sz (if packed-p 1 max-al))))
+                    (setf (gethash name table)
+                          (make-struct-layout :name name
+                                              :size (max 1 total-sz)
+                                              :align (if packed-p 1 max-al)
+                                              :union-p t
+                                              :packed-p packed-p
+                                              :fields (nreverse fields)))))
+                (let ((off    0)
+                      (max-al 1)
+                      (fields '()))
+                  (dolist (fs fspecs)
+                    (let* ((fname (first fs))
+                           (fty   (second fs))
+                           (fal   (if packed-p 1 (type-align fty table)))
+                           (fsz   (type-size  fty table)))
+                      (setf off (align-up off fal))
+                      (when (> fal max-al) (setf max-al fal))
+                      (push (list fname fty off fsz) fields)
+                      (incf off fsz)))
+                  (let ((total-sz (align-up off (if packed-p 1 max-al))))
+                    (setf (gethash name table)
+                          (make-struct-layout :name name
+                                              :size (max 1 total-sz)
+                                              :align (if packed-p 1 max-al)
+                                              :union-p nil
+                                              :packed-p packed-p
+                                              :fields (nreverse fields))))))))))
+    table))
+
+(defun lookup-struct-field (struct-name field-name struct-table)
+  (let ((lay (gethash struct-name struct-table)))
+    (unless lay (error "Unknown struct/union '~A'" struct-name))
+    (or (assoc field-name (struct-layout-fields lay) :test #'string=)
+        (error "Struct/union '~A' has no field '~A'" struct-name field-name))))
+
+;;; ===========================================================================
+;;; 3. Recursive-Descent Parser -> Layer 6 AST (MiniSurface)
+;;; ===========================================================================
+
+(defstruct pstate tokens)
+
+(defun p-peek (ps &optional (n 0))
+  (nth n (pstate-tokens ps)))
+
+(defun p-kind (ps &optional (n 0))
+  (let ((tk (p-peek ps n)))
+    (if tk (tok-kind tk) :eof)))
+
+(defun p-next (ps)
+  (pop (pstate-tokens ps)))
+
+(defun p-expect (ps kind)
+  (let ((tk (p-peek ps)))
+    (unless (and tk (eq (tok-kind tk) kind))
+      (error "Canto-Mini parse error at L~D: expected ~A, got ~A (~S)"
+             (if tk (tok-line tk) 0) kind (if tk (tok-kind tk) :eof) (if tk (tok-val tk) "")))
+    (p-next ps)))
+
+(defun parse-type (ps)
+  "Parse type syntax: *T, u8/i8/u16/i16/i32/u32/i64/u64/void, StructName, or T[N]."
+  (let ((base
+          (cond
+            ((eq (p-kind ps) :star)
+             (p-next ps)
+             `(:ptr ,(parse-type ps)))
+            ((eq (p-kind ps) :ident)
+             (let ((w (tok-val (p-next ps))))
+               (cond
+                 ((string= w "u8")   '(:u8))
+                 ((string= w "i8")   '(:i8))
+                 ((string= w "u16")  '(:u16))
+                 ((string= w "i16")  '(:i16))
+                 ((string= w "u32")  '(:u32))
+                 ((string= w "i32")  '(:i32))
+                 ((string= w "u64")  '(:u64))
+                 ((string= w "i64")  '(:i64))
+                 ((string= w "void") '(:void))
+                 (t `(:struct ,w)))))
+            (t
+             (error "Canto-Mini parse error at L~D: expected type, got ~A"
+                    (tok-line (p-peek ps)) (p-kind ps))))))
+    (if (eq (p-kind ps) :lbrack)
+        (progn
+          (p-next ps)
+          (let ((cnt (tok-val (p-expect ps :int))))
+            (p-expect ps :rbrack)
+            `(:array ,base ,cnt)))
+        base)))
+
+(defun parse-expr (ps)
+  (parse-lor ps))
+
+(defun parse-lor (ps)
+  (let ((lhs (parse-land ps)))
+    (loop while (eq (p-kind ps) :lor)
+          do (p-next ps)
+             (setf lhs `(mini-lor ,lhs ,(parse-land ps))))
+    lhs))
+
+(defun parse-land (ps)
+  (let ((lhs (parse-cmp ps)))
+    (loop while (eq (p-kind ps) :land)
+          do (p-next ps)
+             (setf lhs `(mini-land ,lhs ,(parse-cmp ps))))
+    lhs))
+
+(defun parse-cmp (ps)
+  (let ((lhs (parse-bitor ps)))
+    (loop while (member (p-kind ps) '(:eq :ne :lt :le :gt :ge))
+          for op = (p-kind ps)
+          do (p-next ps)
+             (setf lhs `(mini-binop ,op ,lhs ,(parse-bitor ps))))
+    lhs))
+
+(defun parse-bitor (ps)
+  (let ((lhs (parse-bitxor ps)))
+    (loop while (eq (p-kind ps) :pipe)
+          do (p-next ps)
+             (setf lhs `(mini-binop :or ,lhs ,(parse-bitxor ps))))
+    lhs))
+
+(defun parse-bitxor (ps)
+  (let ((lhs (parse-bitand ps)))
+    (loop while (eq (p-kind ps) :caret)
+          do (p-next ps)
+             (setf lhs `(mini-binop :xor ,lhs ,(parse-bitand ps))))
+    lhs))
+
+(defun parse-bitand (ps)
+  (let ((lhs (parse-shift ps)))
+    (loop while (eq (p-kind ps) :amp)
+          do (p-next ps)
+             (setf lhs `(mini-binop :and ,lhs ,(parse-shift ps))))
+    lhs))
+
+(defun parse-shift (ps)
+  (let ((lhs (parse-add ps)))
+    (loop while (member (p-kind ps) '(:shl :shr :rol))
+          for op = (p-kind ps)
+          do (p-next ps)
+             (setf lhs `(mini-binop ,op ,lhs ,(parse-add ps))))
+    lhs))
+
+(defun parse-add (ps)
+  (let ((lhs (parse-mul ps)))
+    (loop while (member (p-kind ps) '(:plus :minus))
+          for op = (if (eq (p-kind ps) :plus) :add :sub)
+          do (p-next ps)
+             (setf lhs `(mini-binop ,op ,lhs ,(parse-mul ps))))
+    lhs))
+
+(defun parse-mul (ps)
+  (let ((lhs (parse-unary ps)))
+    (loop while (member (p-kind ps) '(:star :slash :pct))
+          for op = (ecase (p-kind ps)
+                     (:star  :mul)
+                     (:slash :div)
+                     (:pct   :mod))
+          do (p-next ps)
+             (setf lhs `(mini-binop ,op ,lhs ,(parse-unary ps))))
+    lhs))
+
+(defun parse-unary (ps)
+  (cond
+    ((eq (p-kind ps) :minus)
+     (p-next ps)
+     `(mini-binop :sub (mini-lit 0) ,(parse-unary ps)))
+    ((eq (p-kind ps) :tilde)
+     (p-next ps)
+     `(mini-binop :xor ,(parse-unary ps) (mini-lit #xFFFFFFFF)))
+    ((eq (p-kind ps) :bang)
+     (p-next ps)
+     `(mini-binop :eq ,(parse-unary ps) (mini-lit 0)))
+    ((eq (p-kind ps) :amp)
+     (p-next ps)
+     `(mini-addr ,(parse-unary ps)))
+    ((eq (p-kind ps) :star)
+     (p-next ps)
+     `(mini-deref ,(parse-unary ps)))
+    (t (parse-postfix ps))))
+
+(defun parse-arg-list (ps)
+  (p-expect ps :lparen)
+  (let ((args '()))
+    (unless (eq (p-kind ps) :rparen)
+      (push (parse-expr ps) args)
+      (loop while (eq (p-kind ps) :comma)
+            do (p-next ps)
+               (push (parse-expr ps) args)))
+    (p-expect ps :rparen)
+    (nreverse args)))
+
+(defun parse-postfix (ps)
+  (let ((node (parse-primary ps)))
+    (loop
+      (cond
+        ((eq (p-kind ps) :lbrack)
+         (p-next ps)
+         (let ((idx (parse-expr ps)))
+           (p-expect ps :rbrack)
+           (setf node `(mini-index ,node ,idx))))
+        ((eq (p-kind ps) :arrow)
+         (p-next ps)
+         (let ((fld (tok-val (p-expect ps :ident))))
+           (setf node `(mini-field-ptr ,node ,fld))))
+        ((eq (p-kind ps) :dot)
+         (p-next ps)
+         (let ((fld (tok-val (p-expect ps :ident))))
+           (setf node `(mini-field-val ,node ,fld))))
+        (t (return node))))))
+
+(defun parse-primary (ps)
+  (ecase (p-kind ps)
+    (:int
+     `(mini-lit ,(tok-val (p-next ps))))
+    (:str
+     `(mini-str ,(tok-val (p-next ps))))
+    (:sizeof
+     (p-next ps)
+     (p-expect ps :lparen)
+     (let ((ty (parse-type ps)))
+       (p-expect ps :rparen)
+       `(mini-sizeof ,ty)))
+    (:ident
+     (let ((name (tok-val (p-next ps))))
+       (if (eq (p-kind ps) :lparen)
+           `(mini-call ,name ,(parse-arg-list ps))
+           `(mini-var ,name))))
+    (:lparen
+     (p-next ps)
+     (let ((e (parse-expr ps)))
+       (p-expect ps :rparen)
+       e))))
+
+(defun parse-block (ps)
+  (p-expect ps :lbrace)
+  (let ((stmts '()))
+    (loop until (member (p-kind ps) '(:rbrace :eof))
+          do (push (parse-stmt ps) stmts))
+    (p-expect ps :rbrace)
+    (nreverse stmts)))
+
+(defun parse-if-stmt (ps)
+  (p-expect ps :if)
+  (p-expect ps :lparen)
+  (let ((cond-e (parse-expr ps)))
+    (p-expect ps :rparen)
+    (let ((then-body (parse-block ps))
+          (else-body (when (eq (p-kind ps) :else)
+                       (p-next ps)
+                       (if (eq (p-kind ps) :if)
+                           (list (parse-if-stmt ps))
+                           (parse-block ps)))))
+      `(mini-if ,cond-e ,then-body ,else-body))))
+
+(defun parse-stmt (ps)
+  (case (p-kind ps)
+    (:let
+     (p-next ps)
+     (let ((name (tok-val (p-expect ps :ident)))
+           (ty   nil)
+           (init nil))
+       (when (eq (p-kind ps) :colon)
+         (p-next ps)
+         (setf ty (parse-type ps)))
+       (when (eq (p-kind ps) :assign)
+         (p-next ps)
+         (setf init (parse-expr ps)))
+       (p-expect ps :semi)
+       `(mini-let ,name ,ty ,init)))
+    (:if
+     (parse-if-stmt ps))
+    (:while
+     (p-next ps)
+     (p-expect ps :lparen)
+     (let ((cond-e (parse-expr ps)))
+       (p-expect ps :rparen)
+       (let ((body (parse-block ps)))
+         `(mini-while ,cond-e ,body))))
+    (:break
+     (p-next ps)
+     (p-expect ps :semi)
+     '(mini-break))
+    (:continue
+     (p-next ps)
+     (p-expect ps :semi)
+     '(mini-continue))
+    (:return
+     (p-next ps)
+     (if (eq (p-kind ps) :semi)
+         (progn (p-next ps) '(mini-return nil))
+         (let ((expr (parse-expr ps)))
+           (p-expect ps :semi)
+           `(mini-return ,expr))))
+    (:raw-goto
+     (p-next ps)
+     (let ((target (tok-val (p-expect ps :ident))))
+       (p-expect ps :semi)
+       `(raw-goto ,target)))
+    (otherwise
+     ;; Assignment target (var, arr[i], p->f, s.f, *p) or expression statement (e.g. fn call)
+     (let ((lhs (parse-expr ps)))
+       (cond
+         ((eq (p-kind ps) :assign)
+          (p-next ps)
+          (let ((rhs (parse-expr ps)))
+            (p-expect ps :semi)
+            `(mini-set ,lhs ,rhs)))
+         (t
+          (p-expect ps :semi)
+          `(mini-expr-stmt ,lhs)))))))
+
+(defun parse-struct-decl (ps)
+  (p-expect ps :struct)
+  (let ((name (tok-val (p-expect ps :ident)))
+        (fields '()))
+    (p-expect ps :lbrace)
+    (loop until (member (p-kind ps) '(:rbrace :eof))
+          do (let ((fname (tok-val (p-expect ps :ident))))
+               (p-expect ps :colon)
+               (let ((fty (parse-type ps)))
+                 (p-expect ps :semi)
+                 (push (list fname fty) fields))))
+    (p-expect ps :rbrace)
+    `(mini-struct ,name ,(nreverse fields))))
+
+(defun parse-global-decl (ps)
+  (p-expect ps :global)
+  (let ((name (tok-val (p-expect ps :ident)))
+        (ty   nil)
+        (init nil))
+    (p-expect ps :colon)
+    (setf ty (parse-type ps))
+    (when (eq (p-kind ps) :assign)
+      (p-next ps)
+      (let ((neg nil))
+        (when (eq (p-kind ps) :minus)
+          (p-next ps)
+          (setf neg t))
+        (let ((v (tok-val (p-expect ps :int))))
+          (setf init (if neg (- v) v)))))
+    (p-expect ps :semi)
+    `(mini-global ,name ,ty ,init)))
+
+(defun parse-param-list (ps)
+  "Parse parameter list: (a, b) or (a: i32, b: *u8, ...). Returns (values params variadic-p)."
+  (p-expect ps :lparen)
+  (let ((params '())
+        (variadic nil))
+    (unless (eq (p-kind ps) :rparen)
+      (loop
+        (if (eq (p-kind ps) :ellipsis)
+            (progn (p-next ps) (setf variadic t) (return))
+            (let ((pname (tok-val (p-expect ps :ident)))
+                  (pty   '(:i32)))
+              (when (eq (p-kind ps) :colon)
+                (p-next ps)
+                (setf pty (parse-type ps)))
+              (push (list pname pty) params)))
+        (if (eq (p-kind ps) :comma)
+            (p-next ps)
+            (return))))
+    (p-expect ps :rparen)
+    (values (nreverse params) variadic)))
+
+(defun parse-extern-decl (ps)
+  (p-expect ps :extern)
+  (p-expect ps :fn)
+  (let ((name (tok-val (p-expect ps :ident))))
+    (multiple-value-bind (params variadic) (parse-param-list ps)
+      (let ((ret-ty '(:i32)))
+        (when (eq (p-kind ps) :arrow)
+          (p-next ps)
+          (setf ret-ty (parse-type ps)))
+        (p-expect ps :semi)
+        `(mini-extern ,name ,params ,ret-ty ,variadic)))))
+
+(defun parse-fn-decl (ps)
+  (p-expect ps :fn)
+  (let ((name (tok-val (p-expect ps :ident))))
+    (multiple-value-bind (params variadic) (parse-param-list ps)
+      (declare (ignore variadic))
+      (let ((ret-ty '(:i32)))
+        (when (eq (p-kind ps) :arrow)
+          (p-next ps)
+          (setf ret-ty (parse-type ps)))
+        (let ((body (parse-block ps)))
+          `(mini-fn ,name ,params ,ret-ty ,body))))))
+
+(defun parse-mini-program (src)
+  "Parse Canto-Mini source string into Layer 6 (mini-module structs externs globals fns) AST."
+  (let ((ps (make-pstate :tokens (tokenize-mini src)))
+        (structs '())
+        (externs '())
+        (globals '())
+        (fns     '()))
+    (loop until (eq (p-kind ps) :eof)
+          do (ecase (p-kind ps)
+               (:struct (push (parse-struct-decl ps) structs))
+               (:extern (push (parse-extern-decl ps) externs))
+               (:global (push (parse-global-decl ps) globals))
+               (:fn     (push (parse-fn-decl ps) fns))))
+    `(mini-module ,(nreverse structs)
+                  ,(nreverse externs)
+                  ,(nreverse globals)
+                  ,(nreverse fns))))
+
+;;; ===========================================================================
+;;; 4. Helpers: Alphabetic Registers, Rhyme Quartets & DAG Prosodic Packer
+;;; ===========================================================================
+
+(defparameter *mini-rhyme-quartets*
+  '(("rate"  "gate"  "cap"   "trap")
+    ("state" "wait"  "map"   "snap")
+    ("late"  "date"  "gap"   "wrap")
+    ("weight" "fate" "tap"   "lap")
+    ("count" "mount" "bound" "round")
+    ("sum"   "num"   "done"  "one")
+    ("node"  "code"  "go"    "flow")
+    ("load"  "mode"  "low"   "row")
+    ("check" "deck"  "pen"   "len")
+    ("line"  "sign"  "byte"  "write")
+    ("bit"   "hit"   "end"   "send")
+    ("lock"  "block" "jump"  "bump")
+    ("flag"  "tag"   "slot"  "hot")
+    ("loop"  "group" "found" "sound")))
+
+(defun select-mini-quartet (idx)
+  (nth (mod idx (length *mini-rhyme-quartets*)) *mini-rhyme-quartets*))
+
+(defun idx-to-alpha (n)
+  "Convert non-negative integer N to strictly alphabetic tag (a..z, aa..)."
+  (let ((chars '())
+        (x n))
+    (loop
+      (multiple-value-bind (q r) (floor x 26)
+        (push (code-char (+ (char-code #\a) r)) chars)
+        (if (zerop q)
+            (return (coerce chars 'string))
+            (setf x (1- q)))))))
+
+(defun var-to-reg (name)
+  (format nil "%v_~A" name))
+
+(defun op-stress (kind)
+  "Map CFG op keyword to prosodic stress: 0 (unstressed ALU) or 1 (stressed MEM/MUL/CALL/CTRL)."
+  (ecase kind
+    ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :neg :bitnot
+      :add :sub :and :or :xor :shl :shr :rol :cmp :pad-alu) 0)
+    ((:load-idx :store-idx :load-off :store-off :load-global :store-global :memcpy :memzero
+      :mul :div :mod :call :call-indirect :va-start :va-arg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
+
+(defun op-pir-mnemonic (kind)
+  (ecase kind
+    ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast) "mov")
+    ((:neg :bitnot) "xor")
+    (:add "add") (:sub "sub") (:mul "mul") (:div "div") (:mod "mod")
+    (:and "and") (:or  "or")  (:xor "xor") (:shl "shl") (:shr "shr") (:rol "rol")
+    (:cmp "cmp")
+    ((:load-idx :load-off :load-global :va-arg) "load")
+    ((:store-idx :store-off :store-global :memcpy :memzero :va-start) "store")
+    ((:call :call-indirect) "call")
+    (:pad-alu "xor") (:pad-mem-mid "mul") (:pad-mem-rhyme "mul")
+    (:br "br") (:jmp "jmp") (:ret "ret")))
+
+(defun reg-operand-p (x)
+  (and (stringp x) (> (length x) 0) (char= (char x 0) #\%)))
+
+(defun collect-regs-in-list (xs)
+  (loop for x in xs
+        if (reg-operand-p x) collect x
+        else if (consp x) append (collect-regs-in-list x)))
+
+(defun cfg-op-reads (op)
+  "Return list of virtual registers (and :mem for memory/call ops) read by CFG-OP."
+  ;; cfg-op shape: (cfg-op kind dst args...)
+  (let* ((kind (second op))
+         (dst  (third op))
+         (args (cdddr op))
+         (regs (collect-regs-in-list args)))
+    (case kind
+      ((:load-idx :load-off :load-global :call :call-indirect :va-start :va-arg) (cons :mem regs))
+      ((:store-idx :store-off :store-global :memcpy :memzero)
+       (cons :mem (if (reg-operand-p dst) (cons dst regs) regs)))
+      (otherwise regs))))
+
+(defun cfg-op-writes (op)
+  "Return list of virtual registers (and :mem for stores/calls) written by CFG-OP."
+  (let ((kind (second op))
+        (dst  (third op)))
+    (case kind
+      ((:store-idx :store-off :store-global :memcpy :memzero) (list :mem))
+      ((:call :call-indirect :va-start :va-arg) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
+      (otherwise (when (reg-operand-p dst) (list dst))))))
+
+(defun ops-conflict-p (earlier later)
+  "True if EARLIER and LATER have a RAW, WAR, WAW, or memory/call ordering dependency."
+  (let ((w1 (cfg-op-writes earlier))
+        (r1 (cfg-op-reads  earlier))
+        (w2 (cfg-op-writes later))
+        (r2 (cfg-op-reads  later)))
+    (or (intersection w1 r2 :test #'equal)
+        (intersection r1 w2 :test #'equal)
+        (intersection w1 w2 :test #'equal))))
+
+(defun pick-ready-op (pending target-stress)
+  "Dependency-DAG lookahead: return the earliest ready op in PENDING with TARGET-STRESS, or NIL."
+  (let ((prior '()))
+    (dolist (op pending)
+      (when (= (op-stress (second op)) target-stress)
+        (unless (some (lambda (prev) (ops-conflict-p prev op)) prior)
+          (return-from pick-ready-op op)))
+      (push op prior))
+    nil))
+
+(defun schedule-block-to-stanzas (fn-name block-label ops term stanza-counter-cell)
+  "DAG-schedule OPS + TERM into one or more 2-line (couplet) or 4-line (quatrain)
+iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
+  (let ((pending (copy-list ops))
+        (stanzas '())
+        (cur-lines '())
+        (cur-quartet nil)
+        (real-scheduled 0)
+        (dag-reordered 0)
+        (pad-count 0))
+    (labels ((ensure-quartet ()
+               (unless cur-quartet
+                 (setf cur-quartet (select-mini-quartet (car stanza-counter-cell)))
+                 (incf (car stanza-counter-cell))))
+             (line-rhyme-word (line-idx)
+               (nth (mod line-idx 4) cur-quartet))
+             (take-op (stress)
+               (let ((chosen (pick-ready-op pending stress)))
+                 (when chosen
+                   (unless (eq chosen (first pending))
+                     (incf dag-reordered))
+                   (setf pending (remove chosen pending :count 1))
+                   (incf real-scheduled))
+                 chosen))
+             (flush-stanza (stanza-sub-idx)
+               (when cur-lines
+                 (let ((sname (if (zerop stanza-sub-idx)
+                                  (format nil "~A_~A" fn-name block-label)
+                                  (format nil "~A_~A_s~D" fn-name block-label stanza-sub-idx))))
+                   (push `(sched-stanza ,sname ,(nreverse cur-lines)) stanzas)
+                   (setf cur-lines '()
+                         cur-quartet nil)))))
+      (let ((sub-idx 0)
+            (term-emitted nil))
+        (loop until term-emitted
+              do (ensure-quartet)
+                 (let* ((line-idx (length cur-lines))
+                        (rword (line-rhyme-word line-idx))
+                        (s0 (take-op 0))
+                        (s1 (take-op 1))
+                        (s2 (take-op 0))
+                        (op0 (or s0 (progn (incf pad-count) '(sched-op :pad-alu "%pad" "%pad" "%pad"))))
+                        (op1 (or s1 (progn (incf pad-count) '(sched-op :pad-mem-mid "%pad" "%pad" "%pad"))))
+                        (op2 (or s2 (progn (incf pad-count) '(sched-op :pad-alu "%pad" "%pad" "%pad")))))
+                   (when s0 (setf op0 `(sched-op ,@(cdr s0))))
+                   (when s1 (setf op1 `(sched-op ,@(cdr s1))))
+                   (when s2 (setf op2 `(sched-op ,@(cdr s2))))
+                   (cond
+                     ((and (null pending) (oddp line-idx))
+                      (let ((op3 `(sched-term ,(car term) ,rword ,@(cdr term))))
+                        (push `(sched-line ,rword ,op0 ,op1 ,op2 ,op3) cur-lines)
+                        (setf term-emitted t)
+                        (flush-stanza sub-idx)))
+                     (t
+                      (incf pad-count)
+                      (let ((op3 `(sched-op :pad-mem-rhyme "%pad" "%pad" ,(format nil "%~A" rword))))
+                        (push `(sched-line ,rword ,op0 ,op1 ,op2 ,op3) cur-lines)
+                        (when (= (length cur-lines) 4)
+                          (flush-stanza sub-idx)
+                          (incf sub-idx)))))))))
+    (values (nreverse stanzas) real-scheduled dag-reordered pad-count)))
+
+;;; ===========================================================================
+;;; 5. Layer 5 -> Layer 4 CFG Lowering (Types, Structs, Globals, Control Flow, Calls)
+;;; ===========================================================================
+
+(defstruct mod-env
+  structs     ; hash-table: name -> struct-layout
+  globals     ; hash-table: name -> (ty init size static-p)
+  fns         ; hash-table: name -> (params ret-ty extern-p variadic-p static-p)
+  (strings '()) ; list of (label . string-text)
+  (str-idx 0))
+
+(defun me-intern-string (me text)
+  (let ((existing (rassoc text (mod-env-strings me) :test #'string=)))
+    (if existing
+        (car existing)
+        (let ((lbl (format nil ".L_str_~D" (mod-env-str-idx me))))
+          (incf (mod-env-str-idx me))
+          (push (cons lbl text) (mod-env-strings me))
+          lbl))))
+
+(defstruct cfg-builder
+  fn-name
+  env           ; mod-env
+  (num-params 0)
+  (temp-idx 0)
+  (lbl-idx 0)
+  (locals '())      ; list of reg names
+  (local-types (make-hash-table :test #'equal)) ; var-name -> type
+  (regions '())     ; list of (reg-name . byte-size) for inline stack structs/arrays
+  (blocks '())
+  (loop-stack '())  ; list of (continue-label . break-label)
+  (break-stack '()) ; list of break-label (for both loops and switch)
+  cur-label
+  cur-ops)
+
+(defun cb-fresh-temp (cb)
+  (let ((reg (format nil "%t~A" (idx-to-alpha (cfg-builder-temp-idx cb)))))
+    (incf (cfg-builder-temp-idx cb))
+    (pushnew reg (cfg-builder-locals cb) :test #'string=)
+    reg))
+
+(defun cb-fresh-label (cb prefix)
+  (let ((lbl (format nil "~A_~A" prefix (idx-to-alpha (cfg-builder-lbl-idx cb)))))
+    (incf (cfg-builder-lbl-idx cb))
+    lbl))
+
+(defun cb-emit (cb op)
+  (push op (cfg-builder-cur-ops cb)))
+
+(defun cb-start-block (cb label)
+  (setf (cfg-builder-cur-label cb) label
+        (cfg-builder-cur-ops cb) '()))
+
+(defun cb-finish-block (cb term)
+  (when (cfg-builder-cur-label cb)
+    (push `(cfg-block ,(cfg-builder-cur-label cb)
+                      ,(nreverse (cfg-builder-cur-ops cb))
+                      ,term)
+          (cfg-builder-blocks cb))
+    (setf (cfg-builder-cur-label cb) nil
+          (cfg-builder-cur-ops cb) '())))
+
+(defun lookup-var-type (cb name)
+  (or (gethash name (cfg-builder-local-types cb))
+      (let ((g (gethash name (mod-env-globals (cfg-builder-env cb)))))
+        (when g (first g)))
+      (let ((f (gethash name (mod-env-fns (cfg-builder-env cb)))))
+        (when f `(:fn-ptr ,(second f))))
+      '(:i32)))
+
+(defun global-var-p (cb name)
+  (and (not (gethash name (cfg-builder-local-types cb)))
+       (not (null (gethash name (mod-env-globals (cfg-builder-env cb)))))))
+
+(defun fn-symbol-p (cb name)
+  (and (not (gethash name (cfg-builder-local-types cb)))
+       (not (gethash name (mod-env-globals (cfg-builder-env cb))))
+       (not (null (gethash name (mod-env-fns (cfg-builder-env cb)))))))
+
+(defun promote-binop-type (lt rt)
+  (cond
+    ((type-ptr-p lt) lt)
+    ((type-ptr-p rt) rt)
+    ((or (equal lt '(:u64)) (equal rt '(:u64))) '(:u64))
+    ((or (equal lt '(:i64)) (equal rt '(:i64))) '(:i64))
+    ((or (equal lt '(:u32)) (equal rt '(:u32))) '(:u32))
+    (t '(:i32))))
+
+(defun infer-expr-type (cb expr)
+  "Infer static type of a Layer 5 typed expression."
+  (let ((st (mod-env-structs (cfg-builder-env cb))))
+    (ecase (car expr)
+      (t-lit
+       (let ((v (second expr)))
+         (if (or (> v #x7FFFFFFF) (< v (- #x80000000)))
+             '(:i64)
+             '(:i32))))
+      (t-sizeof      '(:u64))
+      (t-sizeof-expr '(:u64))
+      (t-str         '(:ptr (:i8)))
+      (t-fn-ref
+       (let ((finfo (gethash (second expr) (mod-env-fns (cfg-builder-env cb)))))
+         `(:fn-ptr ,(if finfo (second finfo) '(:i32)))))
+      (t-var
+       (let ((ty (lookup-var-type cb (second expr))))
+         (if (type-array-p ty)
+             `(:ptr ,(second ty))
+             ty)))
+      (t-cast (second expr))
+      (t-addr
+       (let ((inner (second expr)))
+         (if (eq (car inner) 't-var)
+             `(:ptr ,(lookup-var-type cb (second inner)))
+             `(:ptr ,(infer-expr-type cb inner)))))
+      (t-deref
+       (let ((pty (infer-expr-type cb (second expr))))
+         (if (type-fn-ptr-p pty)
+             pty
+             (type-pointee pty))))
+      (t-index
+       (type-pointee (infer-expr-type cb (second expr))))
+      (t-field-ptr
+       (let* ((pty (infer-expr-type cb (second expr)))
+              (sty (type-pointee pty)))
+         (unless (type-aggregate-p sty)
+           (error "Arrow '->' applied to non-struct/union pointer type ~S" pty))
+         (second (lookup-struct-field (second sty) (third expr) st))))
+      (t-field-val
+       (let ((sty (infer-expr-type cb (second expr))))
+         (unless (type-aggregate-p sty)
+           (error "Dot '.' applied to non-struct/union type ~S" sty))
+         (second (lookup-struct-field (second sty) (third expr) st))))
+      (t-call
+       (let ((finfo (gethash (second expr) (mod-env-fns (cfg-builder-env cb)))))
+         (if finfo (second finfo) '(:i32))))
+      (t-va-start '(:i32))
+      (t-va-arg (second expr))
+      (t-call-indirect
+       (let ((fty (infer-expr-type cb (second expr))))
+         (cond
+           ((type-fn-ptr-p fty) (second fty))
+           ((and (type-ptr-p fty) (type-fn-ptr-p (second fty))) (second (second fty)))
+           (t '(:i32)))))
+      (t-land '(:i32))
+      (t-lor  '(:i32))
+      (t-ternary
+       (let ((tt (infer-expr-type cb (third expr)))
+             (et (infer-expr-type cb (fourth expr))))
+         (if (type-ptr-p tt) tt (promote-binop-type tt et))))
+      (t-comma
+       (infer-expr-type cb (third expr)))
+      (t-unary
+       (if (eq (second expr) :not)
+           '(:i32)
+           (let ((it (infer-expr-type cb (third expr))))
+             (if (type-64-p it) it '(:i32)))))
+      ((t-pre-inc t-post-inc)
+       (infer-expr-type cb (third expr)))
+      (t-assign
+       (infer-expr-type cb (second expr)))
+      (t-compound-assign
+       (infer-expr-type cb (third expr)))
+      (t-binop
+       (let ((op (second expr)))
+         (if (member op '(:eq :ne :lt :le :gt :ge))
+             '(:i32)
+             (let ((lt (infer-expr-type cb (third expr)))
+                   (rt (infer-expr-type cb (fourth expr))))
+               (cond
+                 ((and (eq op :sub) (type-ptr-p lt) (type-ptr-p rt)) '(:i64))
+                 ((and (member op '(:add :sub)) (type-ptr-p lt)) lt)
+                 ((and (eq op :add) (type-ptr-p rt)) rt)
+                 ((member op '(:shl :shr))
+                  (if (type-64-p lt) lt (if (equal lt '(:u32)) '(:u32) '(:i32))))
+                 (t (promote-binop-type lt rt))))))))))
+
+(defun lower-lvalue-addr (cb lval)
+  "Lower an lvalue expression to a virtual register holding its memory address."
+  (let* ((me (cfg-builder-env cb))
+         (st (mod-env-structs me)))
+    (ecase (car lval)
+      (t-var
+       (let ((name (second lval))
+             (dst  (cb-fresh-temp cb)))
+         (cond
+           ((global-var-p cb name)
+            (cb-emit cb `(cfg-op :lea-global ,dst ,name)))
+           ((fn-symbol-p cb name)
+            (cb-emit cb `(cfg-op :lea-fn ,dst ,name)))
+           (t
+            (let ((vty (lookup-var-type cb name)))
+              (if (or (type-aggregate-p vty) (type-array-p vty))
+                  (cb-emit cb `(cfg-op :mov ,dst ,(var-to-reg name)))
+                  (cb-emit cb `(cfg-op :lea-local ,dst ,(var-to-reg name)))))))
+         dst))
+      (t-deref
+       (lower-expr-to-cfg cb (second lval)))
+      (t-index
+       (let* ((base-reg (lower-expr-to-cfg cb (second lval)))
+              (idx-reg  (lower-expr-to-cfg cb (third lval)))
+              (idx-ty   (infer-expr-type cb (third lval)))
+              (ety      (infer-expr-type cb lval))
+              (stride   (max 1 (type-size ety st)))
+              (idx64    (cb-fresh-temp cb))
+              (scaled   (cb-fresh-temp cb))
+              (dst      (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :cast ,idx64 ,idx-reg
+                              ,(if (type-64-p idx-ty) 8 4)
+                              ,(if (type-signed-p idx-ty) 1 0) 8 1))
+         (if (= stride 1)
+             (cb-emit cb `(cfg-op :add ,dst ,base-reg ,idx64 8))
+             (progn
+               (cb-emit cb `(cfg-op :mul ,scaled ,idx64 ,stride 8))
+               (cb-emit cb `(cfg-op :add ,dst ,base-reg ,scaled 8))))
+         dst))
+      (t-field-ptr
+       (let* ((ptr-reg (lower-expr-to-cfg cb (second lval)))
+              (pty     (infer-expr-type cb (second lval)))
+              (sty     (type-pointee pty))
+              (finfo   (lookup-struct-field (second sty) (third lval) st))
+              (foff    (third finfo))
+              (dst     (cb-fresh-temp cb)))
+         (if (zerop foff)
+             ptr-reg
+             (progn
+               (cb-emit cb `(cfg-op :add-off ,dst ,ptr-reg ,foff))
+               dst))))
+      (t-field-val
+       (let* ((base-reg (lower-lvalue-addr cb (second lval)))
+              (sty      (infer-expr-type cb (second lval)))
+              (finfo    (lookup-struct-field (second sty) (third lval) st))
+              (foff     (third finfo))
+              (dst      (cb-fresh-temp cb)))
+         (if (zerop foff)
+             base-reg
+             (progn
+               (cb-emit cb `(cfg-op :add-off ,dst ,base-reg ,foff))
+               dst)))))))
+
+(defun emit-store-lvalue (cb lhs val)
+  "Emit store of VAL register into LHS lvalue."
+  (let* ((me (cfg-builder-env cb))
+         (st (mod-env-structs me))
+         (lty (infer-expr-type cb lhs)))
+    (cond
+      ((type-aggregate-p lty)
+       (let ((dst-addr (lower-lvalue-addr cb lhs)))
+         (cb-emit cb `(cfg-op :memcpy ,dst-addr ,val ,(type-size lty st)))))
+      ((eq (car lhs) 't-var)
+       (let ((name (second lhs)))
+         (if (global-var-p cb name)
+             (let ((gty (first (gethash name (mod-env-globals me)))))
+               (cb-emit cb `(cfg-op :store-global ,val ,name ,(type-size gty st))))
+             (cb-emit cb `(cfg-op :mov ,(var-to-reg name) ,val)))))
+      ((and (eq (car lhs) 't-index)
+            (member (type-size lty st) '(1 2 4 8)))
+       (let ((base-reg (lower-expr-to-cfg cb (second lhs)))
+             (idx-reg  (lower-expr-to-cfg cb (third lhs))))
+         (cb-emit cb `(cfg-op :store-idx ,val ,base-reg ,idx-reg ,(type-size lty st)))))
+      (t
+       (let ((addr (lower-lvalue-addr cb lhs)))
+         (cb-emit cb `(cfg-op :store-off ,val ,addr 0 ,(type-size lty st))))))))
+
+(defun emit-binary-op-val (cb op lhs-reg rhs-reg lt rt rty)
+  "Emit CFG ops for binary operator OP on already-evaluated LHS-REG and RHS-REG."
+  (let* ((me (cfg-builder-env cb))
+         (st (mod-env-structs me))
+         (dst (cb-fresh-temp cb)))
+    (cond
+      ;; Pointer + int
+      ((and (eq op :add) (type-ptr-p lt))
+       (let ((stride (max 1 (type-size (type-pointee lt) st)))
+             (idx64  (cb-fresh-temp cb))
+             (scaled (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :cast ,idx64 ,rhs-reg
+                              ,(if (type-64-p rt) 8 4) ,(if (type-signed-p rt) 1 0) 8 1))
+         (if (= stride 1)
+             (cb-emit cb `(cfg-op :add ,dst ,lhs-reg ,idx64 8))
+             (progn
+               (cb-emit cb `(cfg-op :mul ,scaled ,idx64 ,stride 8))
+               (cb-emit cb `(cfg-op :add ,dst ,lhs-reg ,scaled 8))))
+         dst))
+      ;; int + Pointer
+      ((and (eq op :add) (type-ptr-p rt))
+       (let ((stride (max 1 (type-size (type-pointee rt) st)))
+             (idx64  (cb-fresh-temp cb))
+             (scaled (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :cast ,idx64 ,lhs-reg
+                              ,(if (type-64-p lt) 8 4) ,(if (type-signed-p lt) 1 0) 8 1))
+         (if (= stride 1)
+             (cb-emit cb `(cfg-op :add ,dst ,rhs-reg ,idx64 8))
+             (progn
+               (cb-emit cb `(cfg-op :mul ,scaled ,idx64 ,stride 8))
+               (cb-emit cb `(cfg-op :add ,dst ,rhs-reg ,scaled 8))))
+         dst))
+      ;; Pointer - Pointer -> (ptr1 - ptr2) / sizeof(*ptr1)
+      ((and (eq op :sub) (type-ptr-p lt) (type-ptr-p rt))
+       (let ((stride (max 1 (type-size (type-pointee lt) st)))
+             (diff   (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :sub ,diff ,lhs-reg ,rhs-reg 8))
+         (if (= stride 1)
+             diff
+             (progn
+               (cb-emit cb `(cfg-op :div ,dst ,diff ,stride 8 1))
+               dst))))
+      ;; Pointer - int
+      ((and (eq op :sub) (type-ptr-p lt))
+       (let ((stride (max 1 (type-size (type-pointee lt) st)))
+             (idx64  (cb-fresh-temp cb))
+             (scaled (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :cast ,idx64 ,rhs-reg
+                              ,(if (type-64-p rt) 8 4) ,(if (type-signed-p rt) 1 0) 8 1))
+         (if (= stride 1)
+             (cb-emit cb `(cfg-op :sub ,dst ,lhs-reg ,idx64 8))
+             (progn
+               (cb-emit cb `(cfg-op :mul ,scaled ,idx64 ,stride 8))
+               (cb-emit cb `(cfg-op :sub ,dst ,lhs-reg ,scaled 8))))
+         dst))
+      ;; Comparisons (signed vs unsigned, 32-bit vs 64-bit)
+      ((member op '(:eq :ne :lt :le :gt :ge))
+       (let* ((cty (promote-binop-type lt rt))
+              (w   (if (type-64-p cty) 8 4))
+              (sgn (if (type-signed-p cty) 1 0))
+              (l   lhs-reg)
+              (r   rhs-reg))
+         (when (and (= w 8) (not (type-64-p lt)))
+           (setf l (cb-fresh-temp cb))
+           (cb-emit cb `(cfg-op :cast ,l ,lhs-reg 4 ,(if (type-signed-p lt) 1 0) 8 ,sgn)))
+         (when (and (= w 8) (not (type-64-p rt)))
+           (setf r (cb-fresh-temp cb))
+           (cb-emit cb `(cfg-op :cast ,r ,rhs-reg 4 ,(if (type-signed-p rt) 1 0) 8 ,sgn)))
+         (cb-emit cb `(cfg-op :cmp ,dst ,op ,l ,r ,w ,sgn))
+         dst))
+      ;; Right shift (arithmetic vs logical based on LHS signedness)
+      ((eq op :shr)
+       (let ((w   (if (type-64-p rty) 8 4))
+             (sgn (if (type-signed-p lt) 1 0)))
+         (cb-emit cb `(cfg-op :shr ,dst ,lhs-reg ,rhs-reg ,w ,sgn))
+         dst))
+      ;; Division / Modulo (signed vs unsigned, 32-bit vs 64-bit)
+      ((member op '(:div :mod))
+       (let* ((w   (if (type-64-p rty) 8 4))
+              (sgn (if (type-signed-p rty) 1 0))
+              (l   lhs-reg)
+              (r   rhs-reg))
+         (when (and (= w 8) (not (type-64-p lt)))
+           (setf l (cb-fresh-temp cb))
+           (cb-emit cb `(cfg-op :cast ,l ,lhs-reg 4 ,(if (type-signed-p lt) 1 0) 8 ,sgn)))
+         (when (and (= w 8) (not (type-64-p rt)))
+           (setf r (cb-fresh-temp cb))
+           (cb-emit cb `(cfg-op :cast ,r ,rhs-reg 4 ,(if (type-signed-p rt) 1 0) 8 ,sgn)))
+         (cb-emit cb `(cfg-op ,op ,dst ,l ,r ,w ,sgn))
+         dst))
+      ;; General ALU (+, -, *, &, |, ^, <<, <<<)
+      (t
+       (let* ((w   (if (type-64-p rty) 8 4))
+              (sgn (if (type-signed-p rty) 1 0))
+              (l   lhs-reg)
+              (r   rhs-reg))
+         (when (and (= w 8) (not (eq op :shl)) (not (type-64-p lt)))
+           (setf l (cb-fresh-temp cb))
+           (cb-emit cb `(cfg-op :cast ,l ,lhs-reg 4 ,(if (type-signed-p lt) 1 0) 8 ,sgn)))
+         (when (and (= w 8) (not (eq op :shl)) (not (type-64-p rt)))
+           (setf r (cb-fresh-temp cb))
+           (cb-emit cb `(cfg-op :cast ,r ,rhs-reg 4 ,(if (type-signed-p rt) 1 0) 8 ,sgn)))
+         (cb-emit cb `(cfg-op ,op ,dst ,l ,r ,w))
+         dst)))))
+
+(defun lower-expr-to-cfg (cb expr)
+  "Lower a Layer 5 typed expression into CFG ops; return virtual register holding result."
+  (let* ((me (cfg-builder-env cb))
+         (st (mod-env-structs me)))
+    (ecase (car expr)
+      (t-lit
+       (let ((dst (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :mov ,dst ,(second expr)))
+         dst))
+      (t-sizeof
+       (let ((dst (cb-fresh-temp cb))
+             (sz  (type-size (second expr) st)))
+         (cb-emit cb `(cfg-op :mov ,dst ,sz))
+         dst))
+      (t-sizeof-expr
+       (let* ((inner (second expr))
+              (ty (if (eq (car inner) 't-var)
+                      (lookup-var-type cb (second inner))
+                      (infer-expr-type cb inner)))
+              (dst (cb-fresh-temp cb))
+              (sz  (type-size ty st)))
+         (cb-emit cb `(cfg-op :mov ,dst ,sz))
+         dst))
+      (t-str
+       (let ((lbl (me-intern-string me (second expr)))
+             (dst (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :lea-str ,dst ,lbl))
+         dst))
+      (t-fn-ref
+       (let ((dst (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :lea-fn ,dst ,(second expr)))
+         dst))
+      (t-var
+       (let ((name (second expr)))
+         (cond
+           ((global-var-p cb name)
+            (let* ((ginfo (gethash name (mod-env-globals me)))
+                   (gty   (first ginfo))
+                   (dst   (cb-fresh-temp cb)))
+              (if (or (type-array-p gty) (type-aggregate-p gty))
+                  (cb-emit cb `(cfg-op :lea-global ,dst ,name))
+                  (cb-emit cb `(cfg-op :load-global ,dst ,name
+                                       ,(type-size gty st)
+                                       ,(if (type-signed-p gty) 1 0))))
+              dst))
+           ((fn-symbol-p cb name)
+            (let ((dst (cb-fresh-temp cb)))
+              (cb-emit cb `(cfg-op :lea-fn ,dst ,name))
+              dst))
+           (t
+            (var-to-reg name)))))
+      (t-cast
+       (let* ((dst-ty (second expr))
+              (src-ex (third expr))
+              (src-ty (infer-expr-type cb src-ex))
+              (src-reg (lower-expr-to-cfg cb src-ex)))
+         (if (equal dst-ty '(:void))
+             src-reg
+             (let ((dst (cb-fresh-temp cb))
+                   (sw  (max 1 (type-size src-ty st)))
+                   (ss  (if (type-signed-p src-ty) 1 0))
+                   (dw  (max 1 (type-size dst-ty st)))
+                   (ds  (if (type-signed-p dst-ty) 1 0)))
+               (cb-emit cb `(cfg-op :cast ,dst ,src-reg ,sw ,ss ,dw ,ds))
+               dst))))
+      (t-addr
+       (lower-lvalue-addr cb (second expr)))
+      (t-deref
+       (let* ((pty     (infer-expr-type cb (second expr)))
+              (ptr-reg (lower-expr-to-cfg cb (second expr)))
+              (ety     (infer-expr-type cb expr)))
+         (if (or (type-fn-ptr-p pty) (type-aggregate-p ety) (type-array-p ety))
+             ptr-reg
+             (let ((w   (max 1 (type-size ety st)))
+                   (sgn (if (type-signed-p ety) 1 0))
+                   (dst (cb-fresh-temp cb)))
+               (cb-emit cb `(cfg-op :load-off ,dst ,ptr-reg 0 ,w ,sgn))
+               dst))))
+      (t-index
+       (let* ((ety (infer-expr-type cb expr))
+              (w   (max 1 (type-size ety st))))
+         (cond
+           ((or (type-aggregate-p ety) (type-array-p ety))
+            (lower-lvalue-addr cb expr))
+           ((member w '(1 2 4 8))
+            (let ((base-reg (lower-expr-to-cfg cb (second expr)))
+                  (idx-reg  (lower-expr-to-cfg cb (third expr)))
+                  (sgn      (if (type-signed-p ety) 1 0))
+                  (dst      (cb-fresh-temp cb)))
+              (cb-emit cb `(cfg-op :load-idx ,dst ,base-reg ,idx-reg ,w ,sgn))
+              dst))
+           (t
+            (let ((addr (lower-lvalue-addr cb expr))
+                  (sgn  (if (type-signed-p ety) 1 0))
+                  (dst  (cb-fresh-temp cb)))
+              (cb-emit cb `(cfg-op :load-off ,dst ,addr 0 ,w ,sgn))
+              dst)))))
+      (t-field-ptr
+       (let* ((ptr-reg (lower-expr-to-cfg cb (second expr)))
+              (pty     (infer-expr-type cb (second expr)))
+              (sty     (type-pointee pty))
+              (finfo   (lookup-struct-field (second sty) (third expr) st))
+              (fty     (second finfo))
+              (foff    (third finfo))
+              (fsz     (fourth finfo))
+              (sgn     (if (type-signed-p fty) 1 0))
+              (dst     (cb-fresh-temp cb)))
+         (if (or (type-aggregate-p fty) (type-array-p fty))
+             (if (zerop foff)
+                 ptr-reg
+                 (progn
+                   (cb-emit cb `(cfg-op :add-off ,dst ,ptr-reg ,foff))
+                   dst))
+             (progn
+               (cb-emit cb `(cfg-op :load-off ,dst ,ptr-reg ,foff ,fsz ,sgn))
+               dst))))
+      (t-field-val
+       (let* ((base-reg (lower-lvalue-addr cb (second expr)))
+              (sty      (infer-expr-type cb (second expr)))
+              (finfo    (lookup-struct-field (second sty) (third expr) st))
+              (fty      (second finfo))
+              (foff     (third finfo))
+              (fsz      (fourth finfo))
+              (sgn      (if (type-signed-p fty) 1 0))
+              (dst      (cb-fresh-temp cb)))
+         (if (or (type-aggregate-p fty) (type-array-p fty))
+             (if (zerop foff)
+                 base-reg
+                 (progn
+                   (cb-emit cb `(cfg-op :add-off ,dst ,base-reg ,foff))
+                   dst))
+             (progn
+               (cb-emit cb `(cfg-op :load-off ,dst ,base-reg ,foff ,fsz ,sgn))
+               dst))))
+      (t-call
+       (let* ((fname    (second expr))
+              (arg-regs (mapcar (lambda (ae) (lower-expr-to-cfg cb ae)) (third expr)))
+              (finfo    (gethash fname (mod-env-fns me)))
+              (ext-p    (if (and finfo (third finfo)) 1 0))
+              (var-p    (if (and finfo (fourth finfo)) 1 0))
+              (dst      (cb-fresh-temp cb)))
+         (if (or (gethash fname (cfg-builder-local-types cb))
+                 (gethash fname (mod-env-globals me)))
+             ;; Calling through a variable holding a function pointer!
+             (let ((fptr-reg (lower-expr-to-cfg cb `(t-var ,fname))))
+               (cb-emit cb `(cfg-op :call-indirect ,dst ,fptr-reg ,arg-regs)))
+             (cb-emit cb `(cfg-op :call ,dst ,fname ,ext-p ,var-p ,arg-regs)))
+         dst))
+      (t-va-start
+       (let* ((ap-reg (lower-expr-to-cfg cb (second expr)))
+              (dst    (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :va-start ,dst ,ap-reg ,(cfg-builder-num-params cb)))
+         dst))
+      (t-va-arg
+       (let* ((ap-reg (lower-expr-to-cfg cb (third expr)))
+              (dst    (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :va-arg ,dst ,ap-reg))
+         dst))
+      (t-call-indirect
+       (let* ((fptr-reg (lower-expr-to-cfg cb (second expr)))
+              (arg-regs (mapcar (lambda (ae) (lower-expr-to-cfg cb ae)) (third expr)))
+              (dst      (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :call-indirect ,dst ,fptr-reg ,arg-regs))
+         dst))
+      (t-land
+       (let* ((res       (cb-fresh-temp cb))
+              (rhs-lbl   (cb-fresh-label cb "land_rhs"))
+              (false-lbl (cb-fresh-label cb "land_f"))
+              (end-lbl   (cb-fresh-label cb "land_end"))
+              (lreg      (lower-expr-to-cfg cb (second expr))))
+         (cb-finish-block cb `(cfg-br ,lreg ,rhs-lbl ,false-lbl))
+         (cb-start-block cb rhs-lbl)
+         (let ((rreg (lower-expr-to-cfg cb (third expr))))
+           (cb-emit cb `(cfg-op :cmp ,res :ne ,rreg 0 8 0))
+           (cb-finish-block cb `(cfg-jmp ,end-lbl)))
+         (cb-start-block cb false-lbl)
+         (cb-emit cb `(cfg-op :mov ,res 0))
+         (cb-finish-block cb `(cfg-jmp ,end-lbl))
+         (cb-start-block cb end-lbl)
+         res))
+      (t-lor
+       (let* ((res      (cb-fresh-temp cb))
+              (true-lbl (cb-fresh-label cb "lor_t"))
+              (rhs-lbl  (cb-fresh-label cb "lor_rhs"))
+              (end-lbl  (cb-fresh-label cb "lor_end"))
+              (lreg     (lower-expr-to-cfg cb (second expr))))
+         (cb-finish-block cb `(cfg-br ,lreg ,true-lbl ,rhs-lbl))
+         (cb-start-block cb true-lbl)
+         (cb-emit cb `(cfg-op :mov ,res 1))
+         (cb-finish-block cb `(cfg-jmp ,end-lbl))
+         (cb-start-block cb rhs-lbl)
+         (let ((rreg (lower-expr-to-cfg cb (third expr))))
+           (cb-emit cb `(cfg-op :cmp ,res :ne ,rreg 0 8 0))
+           (cb-finish-block cb `(cfg-jmp ,end-lbl)))
+         (cb-start-block cb end-lbl)
+         res))
+      (t-ternary
+       (let* ((res      (cb-fresh-temp cb))
+              (then-lbl (cb-fresh-label cb "tern_t"))
+              (else-lbl (cb-fresh-label cb "tern_e"))
+              (end-lbl  (cb-fresh-label cb "tern_end"))
+              (cond-reg (lower-expr-to-cfg cb (second expr))))
+         (cb-finish-block cb `(cfg-br ,cond-reg ,then-lbl ,else-lbl))
+         (cb-start-block cb then-lbl)
+         (let ((treg (lower-expr-to-cfg cb (third expr))))
+           (cb-emit cb `(cfg-op :mov ,res ,treg))
+           (cb-finish-block cb `(cfg-jmp ,end-lbl)))
+         (cb-start-block cb else-lbl)
+         (let ((ereg (lower-expr-to-cfg cb (fourth expr))))
+           (cb-emit cb `(cfg-op :mov ,res ,ereg))
+           (cb-finish-block cb `(cfg-jmp ,end-lbl)))
+         (cb-start-block cb end-lbl)
+         res))
+      (t-comma
+       (lower-expr-to-cfg cb (second expr))
+       (lower-expr-to-cfg cb (third expr)))
+      (t-unary
+       (let* ((op (second expr))
+              (val (lower-expr-to-cfg cb (third expr)))
+              (ty  (infer-expr-type cb (third expr)))
+              (w   (if (type-64-p ty) 8 4))
+              (dst (cb-fresh-temp cb)))
+         (ecase op
+           (:not    (cb-emit cb `(cfg-op :cmp ,dst :eq ,val 0 ,w 0)))
+           (:neg    (cb-emit cb `(cfg-op :neg ,dst ,val ,w)))
+           (:bitnot (cb-emit cb `(cfg-op :bitnot ,dst ,val ,w))))
+         dst))
+      ((t-pre-inc t-post-inc)
+       (let* ((post-p (eq (car expr) 't-post-inc))
+              (binop  (if (eq (second expr) :inc) :add :sub))
+              (lval   (third expr))
+              (lty    (infer-expr-type cb lval))
+              (one    (cb-fresh-temp cb))
+              (old    (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :mov ,one 1))
+         (if (and (eq (car lval) 't-var) (not (global-var-p cb (second lval))))
+             (let* ((vreg (var-to-reg (second lval))))
+               (cb-emit cb `(cfg-op :mov ,old ,vreg))
+               (let ((new (emit-binary-op-val cb binop old one lty '(:i32) lty)))
+                 (cb-emit cb `(cfg-op :mov ,vreg ,new))
+                 (if post-p old new)))
+             (let* ((addr (lower-lvalue-addr cb lval))
+                    (w    (max 1 (type-size lty st)))
+                    (sgn  (if (type-signed-p lty) 1 0)))
+               (cb-emit cb `(cfg-op :load-off ,old ,addr 0 ,w ,sgn))
+               (let ((new (emit-binary-op-val cb binop old one lty '(:i32) lty)))
+                 (cb-emit cb `(cfg-op :store-off ,new ,addr 0 ,w))
+                 (if post-p old new))))))
+      (t-assign
+       (let* ((lhs (second expr))
+              (val (lower-expr-to-cfg cb (third expr))))
+         (emit-store-lvalue cb lhs val)
+         val))
+      (t-compound-assign
+       (let* ((op   (second expr))
+              (lhs  (third expr))
+              (rhs-ex (fourth expr))
+              (lty  (infer-expr-type cb lhs))
+              (rty  (infer-expr-type cb rhs-ex))
+              (res-ty (if (type-ptr-p lty) lty (promote-binop-type lty rty))))
+         (if (and (eq (car lhs) 't-var) (not (global-var-p cb (second lhs))))
+             (let* ((vreg (var-to-reg (second lhs)))
+                    (rreg (lower-expr-to-cfg cb rhs-ex))
+                    (new  (emit-binary-op-val cb op vreg rreg lty rty res-ty)))
+               (cb-emit cb `(cfg-op :mov ,vreg ,new))
+               new)
+             (let* ((addr (lower-lvalue-addr cb lhs))
+                    (w    (max 1 (type-size lty st)))
+                    (sgn  (if (type-signed-p lty) 1 0))
+                    (old  (cb-fresh-temp cb)))
+               (cb-emit cb `(cfg-op :load-off ,old ,addr 0 ,w ,sgn))
+               (let* ((rreg (lower-expr-to-cfg cb rhs-ex))
+                      (new  (emit-binary-op-val cb op old rreg lty rty res-ty)))
+                 (cb-emit cb `(cfg-op :store-off ,new ,addr 0 ,w))
+                 new)))))
+      (t-binop
+       (let* ((op   (second expr))
+              (lt   (infer-expr-type cb (third expr)))
+              (rt   (infer-expr-type cb (fourth expr)))
+              (lhs  (lower-expr-to-cfg cb (third expr)))
+              (rhs  (lower-expr-to-cfg cb (fourth expr)))
+              (rty  (infer-expr-type cb expr)))
+         (emit-binary-op-val cb op lhs rhs lt rt rty))))))
+
+(defun lower-local-init-list (cb base-reg ty init-elems base-off)
+  "Store elements of a local aggregate initializer list into stack region at BASE-REG + BASE-OFF."
+  (let ((st (mod-env-structs (cfg-builder-env cb))))
+    (cond
+      ((type-array-p ty)
+       (let* ((ety (second ty))
+              (esz (max 1 (type-size ety st))))
+         (loop for el in init-elems
+               for idx from 0
+               for off = (+ base-off (* idx esz))
+               do (if (and (consp el) (eq (car el) 't-init-list))
+                      (lower-local-init-list cb base-reg ety (second el) off)
+                      (let ((vreg (lower-expr-to-cfg cb el)))
+                        (cb-emit cb `(cfg-op :store-off ,vreg ,base-reg ,off ,esz)))))))
+      ((type-aggregate-p ty)
+       (let* ((lay (gethash (second ty) st))
+              (fields (when lay (struct-layout-fields lay))))
+         (loop for el in init-elems
+               for f in fields
+               for fty = (second f)
+               for foff = (+ base-off (third f))
+               for fsz  = (fourth f)
+               do (if (and (consp el) (eq (car el) 't-init-list))
+                      (lower-local-init-list cb base-reg fty (second el) foff)
+                      (let ((vreg (lower-expr-to-cfg cb el)))
+                        (cb-emit cb `(cfg-op :store-off ,vreg ,base-reg ,foff ,fsz))))))))))
+
+(defun lower-stmts-to-cfg (cb stmts)
+  (let* ((me (cfg-builder-env cb))
+         (st (mod-env-structs me)))
+    (dolist (stmt stmts)
+      ;; Allow labels to start a new reachable block even after a return/break/goto!
+      (when (eq (car stmt) 't-label)
+        (let ((lbl (format nil "clbl_~A" (second stmt))))
+          (when (cfg-builder-cur-label cb)
+            (cb-finish-block cb `(cfg-jmp ,lbl)))
+          (cb-start-block cb lbl)))
+      (unless (or (cfg-builder-cur-label cb) (eq (car stmt) 't-label))
+        (return))
+      (ecase (car stmt)
+        (t-label nil)
+        (t-c-goto
+         (let ((lbl (format nil "clbl_~A" (second stmt))))
+           (cb-finish-block cb `(cfg-jmp ,lbl))))
+        (t-block
+         (lower-stmts-to-cfg cb (second stmt)))
+        (t-let
+         (let* ((name (second stmt))
+                (ty   (or (third stmt)
+                          (when (fourth stmt) (infer-expr-type cb (fourth stmt)))
+                          '(:i32)))
+                (init (fourth stmt))
+                (vreg (var-to-reg name)))
+           (setf (gethash name (cfg-builder-local-types cb)) ty)
+           (pushnew vreg (cfg-builder-locals cb) :test #'string=)
+           (cond
+             ((or (type-array-p ty) (type-aggregate-p ty))
+              (let ((sz (max 1 (type-size ty st))))
+                (push (cons vreg sz) (cfg-builder-regions cb))
+                (cb-emit cb `(cfg-op :lea-local ,vreg ,vreg))
+                (when init
+                  (cb-emit cb `(cfg-op :memzero ,vreg ,sz))
+                  (cond
+                    ((and (consp init) (eq (car init) 't-init-list))
+                     (lower-local-init-list cb vreg ty (second init) 0))
+                    ((and (consp init) (eq (car init) 't-str) (type-array-p ty))
+                     (let ((sreg (lower-expr-to-cfg cb init))
+                           (cpy-sz (min sz (1+ (length (second init))))))
+                       (cb-emit cb `(cfg-op :memcpy ,vreg ,sreg ,cpy-sz))))
+                    (t
+                     (let ((sreg (lower-expr-to-cfg cb init)))
+                       (cb-emit cb `(cfg-op :memcpy ,vreg ,sreg ,sz))))))))
+             (init
+              (let ((val (lower-expr-to-cfg cb init)))
+                (cb-emit cb `(cfg-op :mov ,vreg ,val))))
+             (t
+              (cb-emit cb `(cfg-op :mov ,vreg 0))))))
+        (t-set
+         (let ((lhs (second stmt))
+               (val (lower-expr-to-cfg cb (third stmt))))
+           (emit-store-lvalue cb lhs val)))
+        (t-expr-stmt
+         (lower-expr-to-cfg cb (second stmt)))
+        (t-return
+         (if (second stmt)
+             (let ((val-reg (lower-expr-to-cfg cb (second stmt))))
+               (cb-finish-block cb `(cfg-ret ,val-reg)))
+             (let ((z (cb-fresh-temp cb)))
+               (cb-emit cb `(cfg-op :mov ,z 0))
+               (cb-finish-block cb `(cfg-ret ,z)))))
+        (t-break
+         (let ((brk (first (cfg-builder-break-stack cb))))
+           (unless brk (error "MiniCFG: 'break' outside of loop/switch in ~A" (cfg-builder-fn-name cb)))
+           (cb-finish-block cb `(cfg-jmp ,brk))))
+        (t-continue
+         (let ((top (first (cfg-builder-loop-stack cb))))
+           (unless top (error "MiniCFG: 'continue' outside of loop in ~A" (cfg-builder-fn-name cb)))
+           (cb-finish-block cb `(cfg-jmp ,(car top)))))
+        (t-if
+         (let* ((cond-reg  (lower-expr-to-cfg cb (second stmt)))
+                (then-body (third stmt))
+                (else-body (fourth stmt))
+                (then-lbl  (cb-fresh-label cb "then"))
+                (else-lbl  (when else-body (cb-fresh-label cb "else")))
+                (merge-lbl (cb-fresh-label cb "endif")))
+           (cb-finish-block cb `(cfg-br ,cond-reg ,then-lbl ,(or else-lbl merge-lbl)))
+           (cb-start-block cb then-lbl)
+           (lower-stmts-to-cfg cb then-body)
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,merge-lbl)))
+           (when else-body
+             (cb-start-block cb else-lbl)
+             (lower-stmts-to-cfg cb else-body)
+             (when (cfg-builder-cur-label cb)
+               (cb-finish-block cb `(cfg-jmp ,merge-lbl))))
+           (cb-start-block cb merge-lbl)))
+        (t-while
+         (let* ((hdr-lbl  (cb-fresh-label cb "loop"))
+                (body-lbl (cb-fresh-label cb "body"))
+                (exit-lbl (cb-fresh-label cb "done")))
+           (cb-finish-block cb `(cfg-jmp ,hdr-lbl))
+           (cb-start-block cb hdr-lbl)
+           (let ((cond-reg (lower-expr-to-cfg cb (second stmt))))
+             (cb-finish-block cb `(cfg-br ,cond-reg ,body-lbl ,exit-lbl)))
+           (push (cons hdr-lbl exit-lbl) (cfg-builder-loop-stack cb))
+           (push exit-lbl (cfg-builder-break-stack cb))
+           (cb-start-block cb body-lbl)
+           (lower-stmts-to-cfg cb (third stmt))
+           (pop (cfg-builder-break-stack cb))
+           (pop (cfg-builder-loop-stack cb))
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,hdr-lbl)))
+           (cb-start-block cb exit-lbl)))
+        (t-for
+         (let* ((init-stmts (second stmt))
+                (cond-expr  (third stmt))
+                (step-stmts (fourth stmt))
+                (body-stmts (fifth stmt))
+                (hdr-lbl    (cb-fresh-label cb "for_hdr"))
+                (body-lbl   (cb-fresh-label cb "for_body"))
+                (step-lbl   (cb-fresh-label cb "for_step"))
+                (exit-lbl   (cb-fresh-label cb "for_done")))
+           (lower-stmts-to-cfg cb init-stmts)
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,hdr-lbl)))
+           (cb-start-block cb hdr-lbl)
+           (if cond-expr
+               (let ((cond-reg (lower-expr-to-cfg cb cond-expr)))
+                 (cb-finish-block cb `(cfg-br ,cond-reg ,body-lbl ,exit-lbl)))
+               (cb-finish-block cb `(cfg-jmp ,body-lbl)))
+           (push (cons step-lbl exit-lbl) (cfg-builder-loop-stack cb))
+           (push exit-lbl (cfg-builder-break-stack cb))
+           (cb-start-block cb body-lbl)
+           (lower-stmts-to-cfg cb body-stmts)
+           (pop (cfg-builder-break-stack cb))
+           (pop (cfg-builder-loop-stack cb))
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,step-lbl)))
+           (cb-start-block cb step-lbl)
+           (lower-stmts-to-cfg cb step-stmts)
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,hdr-lbl)))
+           (cb-start-block cb exit-lbl)))
+        (t-do-while
+         (let* ((body-stmts (second stmt))
+                (cond-expr  (third stmt))
+                (body-lbl   (cb-fresh-label cb "do_body"))
+                (cond-lbl   (cb-fresh-label cb "do_cond"))
+                (exit-lbl   (cb-fresh-label cb "do_done")))
+           (cb-finish-block cb `(cfg-jmp ,body-lbl))
+           (push (cons cond-lbl exit-lbl) (cfg-builder-loop-stack cb))
+           (push exit-lbl (cfg-builder-break-stack cb))
+           (cb-start-block cb body-lbl)
+           (lower-stmts-to-cfg cb body-stmts)
+           (pop (cfg-builder-break-stack cb))
+           (pop (cfg-builder-loop-stack cb))
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,cond-lbl)))
+           (cb-start-block cb cond-lbl)
+           (let ((cond-reg (lower-expr-to-cfg cb cond-expr)))
+             (cb-finish-block cb `(cfg-br ,cond-reg ,body-lbl ,exit-lbl)))
+           (cb-start-block cb exit-lbl)))
+        (t-switch
+         ;; cases: list of (case-val-or-:default . stmts)
+         (let* ((val-reg  (lower-expr-to-cfg cb (second stmt)))
+                (cases    (third stmt))
+                (exit-lbl (cb-fresh-label cb "sw_done"))
+                (case-lbls (loop for c in cases
+                                 collect (cb-fresh-label cb (if (eq (car c) :default) "sw_def" "sw_case"))))
+                (def-lbl  (or (loop for c in cases for l in case-lbls
+                                    when (eq (car c) :default) return l)
+                              exit-lbl)))
+           ;; Emit dispatch chain
+           (let ((non-def (loop for c in cases for l in case-lbls
+                                unless (eq (car c) :default) collect (cons (car c) l))))
+             (if (null non-def)
+                 (cb-finish-block cb `(cfg-jmp ,def-lbl))
+                 (loop for (cval . clbl) in non-def
+                       for rest on non-def
+                       for next-lbl = (if (cdr rest) (cb-fresh-label cb "sw_chk") def-lbl)
+                       do (let ((cmp-reg (cb-fresh-temp cb)))
+                            (cb-emit cb `(cfg-op :cmp ,cmp-reg :eq ,val-reg ,cval 4 1))
+                            (cb-finish-block cb `(cfg-br ,cmp-reg ,clbl ,next-lbl)))
+                          (when (cdr rest)
+                            (cb-start-block cb next-lbl)))))
+           ;; Emit case bodies with fallthrough to next case block
+           (push exit-lbl (cfg-builder-break-stack cb))
+           (loop for c in cases
+                 for l in case-lbls
+                 for rest-lbls on case-lbls
+                 for fall-lbl = (or (second rest-lbls) exit-lbl)
+                 do (cb-start-block cb l)
+                    (lower-stmts-to-cfg cb (cdr c))
+                    (when (cfg-builder-cur-label cb)
+                      (cb-finish-block cb `(cfg-jmp ,fall-lbl))))
+           (pop (cfg-builder-break-stack cb))
+           (cb-start-block cb exit-lbl)))))))
+
+(defun lower-fn-to-cfg (tfn me)
+  (let* ((name     (second tfn))
+         (params   (third tfn))
+         (body     (fifth tfn))
+         (static-p (sixth tfn))
+         (cb       (make-cfg-builder :fn-name name :env me :num-params (length params))))
+    (dolist (p params)
+      (let ((pname (first p))
+            (pty   (second p)))
+        (setf (gethash pname (cfg-builder-local-types cb)) pty)
+        (pushnew (var-to-reg pname) (cfg-builder-locals cb) :test #'string=)))
+    (cb-start-block cb "entry")
+    (lower-stmts-to-cfg cb body)
+    (when (cfg-builder-cur-label cb)
+      (let ((z (cb-fresh-temp cb)))
+        (cb-emit cb `(cfg-op :mov ,z 0))
+        (cb-finish-block cb `(cfg-ret ,z))))
+    `(cfg-fn ,name ,(mapcar #'first params)
+             ,(nreverse (cfg-builder-locals cb))
+             ,(nreverse (cfg-builder-regions cb))
+             ,(nreverse (cfg-builder-blocks cb))
+             ,static-p)))
+
+;;; ===========================================================================
+;;; 6. P-IR Rendering & PIE-Safe SysV AMD64 x86-64 Codegen
+;;; ===========================================================================
+
+(defstruct mini-payload
+  sched-ast
+  mod-env
+  pir-text
+  asm-text
+  d12-seals
+  stanza-count
+  real-ops
+  dag-reordered
+  pad-ops)
+
+(defun format-pir-op (op)
+  "Render a SCHED-OP or SCHED-TERM as a valid Stage 1 P-IR instruction string."
+  (ecase (car op)
+    (sched-op
+     (let ((kind (second op))
+           (dst  (third op))
+           (args (cdddr op)))
+       (case kind
+         (:pad-alu       "xor %pad, %pad, %pad")
+         (:pad-mem-mid   "mul %pad, %pad, %pad")
+         (:pad-mem-rhyme (format nil "mul %pad, %pad, ~A" (second args)))
+         (:mov           (format nil "mov ~A, ~A" dst (first args)))
+         (:cast          (format nil "mov ~A, ~A" dst (first args)))
+         (:add-off       (format nil "mov ~A, ~A" dst (first args)))
+         (:lea-local     (format nil "mov ~A, ~A" dst (first args)))
+         (:lea-global    (format nil "mov ~A, %g_~A" dst (first args)))
+         (:lea-fn        (format nil "mov ~A, %fn_~A" dst (first args)))
+         (:lea-str       (format nil "mov ~A, %str" dst))
+         ((:neg :bitnot) (format nil "xor ~A, ~A, %zero" dst (first args)))
+         (:cmp           (format nil "cmp ~A, ~A, ~A" dst (second args) (third args)))
+         (:load-idx      (format nil "load ~A, [~A]" dst (first args)))
+         (:load-off      (format nil "load ~A, [~A]" dst (first args)))
+         (:load-global   (format nil "load ~A, [%g_~A]" dst (first args)))
+         (:store-idx     (format nil "store ~A, [~A]" dst (first args)))
+         (:store-off     (format nil "store ~A, [~A]" dst (first args)))
+         (:store-global  (format nil "store ~A, [%g_~A]" dst (first args)))
+         (:memcpy        (format nil "store ~A, [~A]" dst (first args)))
+         (:memzero       (format nil "store ~A, [~A]" dst dst))
+         (:call          (format nil "call ~A, ~A" dst (first args)))
+         (:call-indirect (format nil "call ~A, ~A" dst (first args)))
+         (:va-start      (format nil "store ~A, [~A]" dst (first args)))
+         (:va-arg        (format nil "load ~A, [~A]" dst (first args)))
+         (otherwise      (format nil "~A ~A, ~A, ~A"
+                                 (op-pir-mnemonic kind) dst (first args) (second args))))))
+    (sched-term
+     (let ((tkind (second op))
+           (rword (third op))
+           (targs (cdddr op)))
+       (ecase tkind
+         (cfg-br  (format nil "br ~A, label %~A" (first targs) rword))
+         (cfg-jmp (format nil "jmp label %~A" rword))
+         (cfg-ret (format nil "ret %~A" rword)))))))
+
+(defun render-sched-to-pir (sched-ast)
+  (with-output-to-string (out)
+    (dolist (sfn (second sched-ast))
+      (dolist (stz (sixth sfn))
+        (format out "; Stanza ~A:~%" (second stz))
+        (dolist (ln (third stz))
+          (let ((ops (cddr ln)))
+            (format out "  ~{~A~^ | ~}~%" (mapcar #'format-pir-op ops))))
+        (terpri out)))))
+
+(defparameter *sysv-arg-regs* '("%rdi" "%rsi" "%rdx" "%rcx" "%r8" "%r9"))
+
+(defun cmp-setcc (pred &optional (signed-p t))
+  (ecase pred
+    (:eq "sete")
+    (:ne "setne")
+    (:lt (if signed-p "setl" "setb"))
+    (:le (if signed-p "setle" "setbe"))
+    (:gt (if signed-p "setg" "seta"))
+    (:ge (if signed-p "setge" "setae"))))
+
+(defun asm-label (fn-name block-label)
+  (format nil ".L_~A_~A" fn-name block-label))
+
+(defun emit-escaped-asciz (out str)
+  (write-char #\" out)
+  (loop for ch across str
+        for code = (char-code ch)
+        do (cond
+             ((char= ch #\\) (write-string "\\\\" out))
+             ((char= ch #\") (write-string "\\\"" out))
+             ((char= ch #\Newline) (write-string "\\n" out))
+             ((char= ch #\Tab) (write-string "\\t" out))
+             ((char= ch #\Return) (write-string "\\r" out))
+             ((or (< code 32) (> code 126))
+              (format out "\\~3,'0O" code))
+             (t (write-char ch out))))
+  (write-char #\" out))
+
+(defun emit-global-data-item (out ty init me)
+  "Recursively emit .data directives for scalar, pointer, string, array, struct, or union initializers."
+  (let* ((st (mod-env-structs me))
+         (sz (type-size ty st)))
+    (cond
+      ((or (null init) (eq init :zero))
+       (when (> sz 0) (format out "    .zero ~D~%" sz)))
+      ;; Char array initialized by string literal: char s[8] = "DOOM";
+      ((and (type-array-p ty)
+            (member (car (second ty)) '(:i8 :u8))
+            (consp init) (eq (car init) :str))
+       (let* ((text (second init))
+              (len  (length text))
+              (cap  (third ty)))
+         (loop for i from 0 below (min len cap)
+               do (format out "    .byte ~D~%" (char-code (char text i))))
+         (when (< len cap)
+           (format out "    .zero ~D~%" (- cap len)))))
+      ;; Array initialized by list
+      ((and (type-array-p ty) (consp init) (eq (car init) :init-list))
+       (let* ((ety   (second ty))
+              (count (third ty))
+              (esz   (type-size ety st))
+              (elems (second init))
+              (emitted 0))
+         (dolist (el elems)
+           (when (< emitted count)
+             (emit-global-data-item out ety el me)
+             (incf emitted)))
+         (when (< emitted count)
+           (format out "    .zero ~D~%" (* (- count emitted) esz)))))
+      ;; Struct initialized by list
+      ((and (type-struct-p ty) (consp init) (eq (car init) :init-list))
+       (let* ((lay    (gethash (second ty) st))
+              (fields (struct-layout-fields lay))
+              (elems  (second init))
+              (cur-off 0))
+         (loop for f in fields
+               for fty  = (second f)
+               for foff = (third f)
+               for fsz  = (fourth f)
+               for el   = (if elems (pop elems) nil)
+               do (when (> foff cur-off)
+                    (format out "    .zero ~D~%" (- foff cur-off))
+                    (setf cur-off foff))
+                  (emit-global-data-item out fty el me)
+                  (incf cur-off fsz))
+         (when (> sz cur-off)
+           (format out "    .zero ~D~%" (- sz cur-off)))))
+      ;; Union initialized by list (initializes first field, zero-pads remainder)
+      ((and (type-union-p ty) (consp init) (eq (car init) :init-list))
+       (let* ((lay    (gethash (second ty) st))
+              (f0     (first (struct-layout-fields lay)))
+              (el0    (first (second init))))
+         (if f0
+             (progn
+               (emit-global-data-item out (second f0) el0 me)
+               (when (> sz (fourth f0))
+                 (format out "    .zero ~D~%" (- sz (fourth f0)))))
+             (format out "    .zero ~D~%" sz))))
+      ;; Unwrap single-element init list for scalar
+      ((and (consp init) (eq (car init) :init-list))
+       (emit-global-data-item out ty (first (second init)) me))
+      ;; String literal pointer
+      ((and (consp init) (eq (car init) :str))
+       (let ((lbl (me-intern-string me (second init))))
+         (format out "    .quad ~A~%" lbl)))
+      ;; Symbol reference (function pointer or global address)
+      ((and (consp init) (eq (car init) :sym))
+       (format out "    .quad ~A~%" (second init)))
+      ;; Symbol + constant byte offset
+      ((and (consp init) (eq (car init) :sym-off))
+       (format out "    .quad ~A+~D~%" (second init) (third init)))
+      ;; Integer scalar
+      ((integerp init)
+       (ecase sz
+         (1 (format out "    .byte ~D~%" (logand init #xFF)))
+         (2 (format out "    .word ~D~%" (logand init #xFFFF)))
+         (4 (format out "    .long ~D~%" (logand init #xFFFFFFFF)))
+         (8 (format out "    .quad ~D~%" init))))
+      (t
+       (when (> sz 0) (format out "    .zero ~D~%" sz))))))
+
+(defun emit-x86-64-module (sched-ast me)
+  "Emit standalone PIE-safe SysV AMD64 AT&T x86-64 assembly with .rodata/.data/.bss and .p2align 6 stanzas."
+  ;; Pre-render .data globals into a buffer FIRST so any string literals inside
+  ;; global initializers (e.g. char *sprnames[] = {\"TROO\", ...}) are interned
+  ;; into (mod-env-strings me) BEFORE .rodata is emitted!
+  (let* ((data-globals '())
+         (bss-globals  '())
+         (data-str
+           (with-output-to-string (dout)
+             (maphash (lambda (gname ginfo)
+                        (unless (fifth ginfo) ; extern-p: declared external, do not define storage
+                          (if (second ginfo)
+                              (push (cons gname ginfo) data-globals)
+                              (push (cons gname ginfo) bss-globals))))
+                      (mod-env-globals me))
+             (when data-globals
+               (format dout ".data~%")
+               (dolist (g (reverse data-globals))
+                 (let* ((gname    (car g))
+                        (gty      (second g))
+                        (ginit    (third g))
+                        (static-p (fifth g)))
+                   (unless static-p
+                     (format dout ".globl ~A~%" gname))
+                   (format dout ".p2align 3~%~A:~%" gname)
+                   (emit-global-data-item dout gty ginit me)))
+               (terpri dout)))))
+    (with-output-to-string (out)
+      (format out "# CANTO Verified Rhyming x86-64 Assembly (PIE-Safe SysV AMD64 ABI)~%")
+      ;; 1. .rodata string literals
+      (when (mod-env-strings me)
+        (format out ".section .rodata~%")
+        (dolist (pair (reverse (mod-env-strings me)))
+          (format out "~A:~%    .asciz " (car pair))
+          (emit-escaped-asciz out (cdr pair))
+          (terpri out))
+        (terpri out))
+      ;; 2. .data & .bss globals
+      (when (> (length data-str) 0)
+        (write-string data-str out))
+      (when bss-globals
+        (format out ".bss~%")
+        (dolist (g (reverse bss-globals))
+          (let* ((gname    (car g))
+                 (gsz      (max 1 (fourth g)))
+                 (static-p (fifth g)))
+            (unless static-p
+              (format out ".globl ~A~%" gname))
+            (format out ".p2align 4~%~A:~%    .zero ~D~%" gname gsz)))
+        (terpri out))
+      ;; 3. .text functions
+      (format out ".text~%~%")
+      (dolist (sfn (second sched-ast))
+        (let* ((fn-name  (second sfn))
+               (params   (third sfn))
+               (locals   (fourth sfn))
+               (regions  (fifth sfn))
+               (stanzas  (sixth sfn))
+               (static-p (seventh sfn))
+               (slots    (make-hash-table :test #'equal))
+               (reg-offs (make-hash-table :test #'equal))
+               (next-off 8))
+          ;; Assign 64-bit stack slots to every local/param/temp
+          (dolist (loc locals)
+            (setf (gethash loc slots) (- next-off))
+            (incf next-off 8))
+          ;; Assign inline stack regions for local structs & arrays (16-byte aligned)
+          (dolist (reg-spec regions)
+            (let* ((rname (car reg-spec))
+                   (rsz   (align-up (cdr reg-spec) 8)))
+              (setf next-off (align-up (+ next-off rsz) 16))
+              (setf (gethash rname reg-offs) (- next-off))))
+          (let* ((uses-va-p
+                   (some (lambda (stz)
+                           (some (lambda (ln)
+                                   (some (lambda (op)
+                                           (and (eq (car op) 'sched-op)
+                                                (eq (second op) :va-start)))
+                                         (cddr ln)))
+                                 (third stz)))
+                         stanzas))
+                 (va-save-off
+                   (when uses-va-p
+                     (setf next-off (align-up (+ next-off 48) 16))
+                     (- next-off)))
+                 (va-lbl-idx 0)
+                 (frame-bytes (align-up (max 16 (- next-off 8)) 16)))
+            (labels ((slot-ref (reg)
+                       (let ((off (gethash reg slots)))
+                         (unless off (error "Unallocated register slot: ~A" reg))
+                         (format nil "~D(%rbp)" off)))
+                     (emit-load-32 (operand reg32)
+                       (if (integerp operand)
+                           (format out "    movl $0x~X, ~A~%" (logand operand #xFFFFFFFF) reg32)
+                           (format out "    movl ~A, ~A~%" (slot-ref operand) reg32)))
+                     (emit-load-64 (operand reg64)
+                       (if (integerp operand)
+                           (if (and (>= operand (- #x80000000)) (<= operand #x7FFFFFFF))
+                               (format out "    movq $~D, ~A~%" operand reg64)
+                               (format out "    movabsq $0x~X, ~A~%" (logand operand #xFFFFFFFFFFFFFFFF) reg64))
+                           (format out "    movq ~A, ~A~%" (slot-ref operand) reg64)))
+                     (emit-mem-load (addr-expr w sgn dst)
+                       (ecase w
+                         (1 (format out "    ~A ~A, %eax~%    movq %rax, ~A~%"
+                                    (if (= sgn 1) "movsbl" "movzbl") addr-expr (slot-ref dst)))
+                         (2 (format out "    ~A ~A, %eax~%    movq %rax, ~A~%"
+                                    (if (= sgn 1) "movswl" "movzwl") addr-expr (slot-ref dst)))
+                         (4 (format out "    movl ~A, %eax~%    movq %rax, ~A~%"
+                                    addr-expr (slot-ref dst)))
+                         (8 (format out "    movq ~A, %rax~%    movq %rax, ~A~%"
+                                    addr-expr (slot-ref dst)))))
+                     (emit-mem-store (val-reg addr-expr w)
+                       (ecase w
+                         (1 (format out "    movl ~A, %edx~%    movb %dl, ~A~%"
+                                    (slot-ref val-reg) addr-expr))
+                         (2 (format out "    movl ~A, %edx~%    movw %dx, ~A~%"
+                                    (slot-ref val-reg) addr-expr))
+                         (4 (format out "    movl ~A, %edx~%    movl %edx, ~A~%"
+                                    (slot-ref val-reg) addr-expr))
+                         (8 (format out "    movq ~A, %rdx~%    movq %rdx, ~A~%"
+                                    (slot-ref val-reg) addr-expr))))
+                     (emit-call-args-and-invoke (arg-regs invoke-fn)
+                       (let* ((n-args (length arg-regs))
+                              (extra  (if (> n-args 6) (nthcdr 6 arg-regs) nil))
+                              (n-extra (length extra))
+                              (pad-bytes (if (oddp n-extra) 8 0))
+                              (total-stack (+ pad-bytes (* 8 n-extra))))
+                         (when (> pad-bytes 0)
+                           (format out "    subq $8, %rsp~%"))
+                         (dolist (ar (reverse extra))
+                           (format out "    pushq ~A~%" (slot-ref ar)))
+                         (loop for ar in arg-regs
+                               for areg in *sysv-arg-regs*
+                               do (format out "    movq ~A, ~A~%" (slot-ref ar) areg))
+                         (funcall invoke-fn)
+                         (when (> total-stack 0)
+                           (format out "    addq $~D, %rsp~%" total-stack)))))
+              ;; Function prologue (maintains 16-byte stack alignment for all CALLs)
+              (unless static-p
+                (format out ".globl ~A~%" fn-name))
+              (format out ".type ~A, @function~%" fn-name)
+              (format out ".p2align 6~%")
+              (format out "~A:~%" fn-name)
+              (format out "    pushq %rbp~%")
+              (format out "    movq %rsp, %rbp~%")
+              (format out "    subq $~D, %rsp~%" frame-bytes)
+              ;; Save SysV AMD64 GP arg registers into reg_save_area if function uses va_start
+              (when va-save-off
+                (loop for areg in *sysv-arg-regs*
+                      for off from va-save-off by 8
+                      do (format out "    movq ~A, ~D(%rbp)~%" areg off)))
+              ;; Save register params (0..5) and stack params (6+)
+              (loop for p in params
+                    for idx from 0
+                    for ps = (slot-ref (var-to-reg p))
+                    do (if (< idx 6)
+                           (format out "    movq ~A, ~A~%" (nth idx *sysv-arg-regs*) ps)
+                           (format out "    movq ~D(%rbp), %rax~%    movq %rax, ~A~%"
+                                   (+ 16 (* 8 (- idx 6))) ps)))
+              ;; Stanzas
+              (dolist (stz stanzas)
+                (let ((sname (second stz))
+                      (lines (third stz)))
+                  (format out ".p2align 6~%")
+                  (format out ".L_~A:~%" sname)
+                  (dolist (ln lines)
+                    (let ((rword (second ln))
+                          (ops   (cddr ln)))
+                      (format out "    # rhyme: ~A~%" rword)
+                      (dolist (op ops)
+                        (ecase (car op)
+                          (sched-op
+                           (let ((kind (second op))
+                                 (dst  (third op))
+                                 (args (cdddr op)))
+                             (ecase kind
+                               (:pad-alu
+                                (format out "    xorl %r11d, %r11d~%"))
+                               ((:pad-mem-mid :pad-mem-rhyme)
+                                (format out "    imull $1, %r11d, %r11d~%"))
+                               (:mov
+                                (let ((src (first args)))
+                                  (if (integerp src)
+                                      (if (and (>= src (- #x80000000)) (<= src #x7FFFFFFF))
+                                          (format out "    movq $~D, ~A~%" src (slot-ref dst))
+                                          (progn
+                                            (format out "    movabsq $0x~X, %rax~%" (logand src #xFFFFFFFFFFFFFFFF))
+                                            (format out "    movq %rax, ~A~%" (slot-ref dst))))
+                                      (progn
+                                        (format out "    movq ~A, %rax~%" (slot-ref src))
+                                        (format out "    movq %rax, ~A~%" (slot-ref dst))))))
+                               (:cast
+                                (let ((src (first args))
+                                      (sw  (second args))
+                                      (ss  (third args))
+                                      (dw  (fourth args))
+                                      (ds  (fifth args)))
+                                  (format out "    movq ~A, %rax~%" (slot-ref src))
+                                  (cond
+                                    ((= dw 1)
+                                     (format out "    ~A %al, %eax~%" (if (= ds 1) "movsbl" "movzbl"))
+                                     (when (= ds 1) (format out "    movslq %eax, %rax~%")))
+                                    ((= dw 2)
+                                     (format out "    ~A %ax, %eax~%" (if (= ds 1) "movswl" "movzwl"))
+                                     (when (= ds 1) (format out "    movslq %eax, %rax~%")))
+                                    ((= dw 4)
+                                     (if (= ds 1)
+                                         (format out "    movslq %eax, %rax~%")
+                                         (format out "    movl %eax, %eax~%")))
+                                    ((= dw 8)
+                                     (cond
+                                       ((and (< sw 8) (= ss 1))
+                                        (format out "    movslq %eax, %rax~%"))
+                                       ((and (< sw 8) (= ss 0))
+                                        (format out "    movl %eax, %eax~%")))))
+                                  (format out "    movq %rax, ~A~%" (slot-ref dst))))
+                               (:add-off
+                                (format out "    movq ~A, %rax~%    addq $~D, %rax~%    movq %rax, ~A~%"
+                                        (slot-ref (first args)) (second args) (slot-ref dst)))
+                               (:lea-local
+                                (let ((reg-off (or (gethash (first args) reg-offs)
+                                                   (gethash (first args) slots))))
+                                  (format out "    leaq ~D(%rbp), %rax~%" reg-off)
+                                  (format out "    movq %rax, ~A~%" (slot-ref dst))))
+                               (:lea-global
+                                (format out "    leaq ~A(%rip), %rax~%" (first args))
+                                (format out "    movq %rax, ~A~%" (slot-ref dst)))
+                               (:lea-fn
+                                (format out "    leaq ~A(%rip), %rax~%" (first args))
+                                (format out "    movq %rax, ~A~%" (slot-ref dst)))
+                               (:lea-str
+                                (format out "    leaq ~A(%rip), %rax~%" (first args))
+                                (format out "    movq %rax, ~A~%" (slot-ref dst)))
+                               (:neg
+                                (if (eql (second args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (format out "    negq %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (format out "    negl %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:bitnot
+                                (if (eql (second args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (format out "    notq %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (format out "    notl %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:add
+                                (if (eql (third args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (emit-load-64 (second args) "%rcx")
+                                      (format out "    addq %rcx, %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (emit-load-32 (second args) "%ecx")
+                                      (format out "    addl %ecx, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:sub
+                                (if (eql (third args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (emit-load-64 (second args) "%rcx")
+                                      (format out "    subq %rcx, %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (emit-load-32 (second args) "%ecx")
+                                      (format out "    subl %ecx, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:mul
+                                (if (eql (third args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (emit-load-64 (second args) "%rcx")
+                                      (format out "    imulq %rcx, %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (emit-load-32 (second args) "%ecx")
+                                      (format out "    imull %ecx, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:div
+                                (let ((w   (or (third args) 4))
+                                      (sgn (if (fourth args) (fourth args) 1)))
+                                  (if (= w 8)
+                                      (progn
+                                        (emit-load-64 (first args) "%rax")
+                                        (emit-load-64 (second args) "%rcx")
+                                        (if (= sgn 1)
+                                            (format out "    cqto~%    idivq %rcx~%")
+                                            (format out "    xorq %rdx, %rdx~%    divq %rcx~%"))
+                                        (format out "    movq %rax, ~A~%" (slot-ref dst)))
+                                      (progn
+                                        (emit-load-32 (first args) "%eax")
+                                        (emit-load-32 (second args) "%ecx")
+                                        (if (= sgn 1)
+                                            (format out "    cltd~%    idivl %ecx~%")
+                                            (format out "    xorl %edx, %edx~%    divl %ecx~%"))
+                                        (format out "    movq %rax, ~A~%" (slot-ref dst))))))
+                               (:mod
+                                (let ((w   (or (third args) 4))
+                                      (sgn (if (fourth args) (fourth args) 1)))
+                                  (if (= w 8)
+                                      (progn
+                                        (emit-load-64 (first args) "%rax")
+                                        (emit-load-64 (second args) "%rcx")
+                                        (if (= sgn 1)
+                                            (format out "    cqto~%    idivq %rcx~%")
+                                            (format out "    xorq %rdx, %rdx~%    divq %rcx~%"))
+                                        (format out "    movq %rdx, ~A~%" (slot-ref dst)))
+                                      (progn
+                                        (emit-load-32 (first args) "%eax")
+                                        (emit-load-32 (second args) "%ecx")
+                                        (if (= sgn 1)
+                                            (format out "    cltd~%    idivl %ecx~%")
+                                            (format out "    xorl %edx, %edx~%    divl %ecx~%"))
+                                        (format out "    movq %rdx, ~A~%" (slot-ref dst))))))
+                               (:and
+                                (if (eql (third args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (emit-load-64 (second args) "%rcx")
+                                      (format out "    andq %rcx, %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (emit-load-32 (second args) "%ecx")
+                                      (format out "    andl %ecx, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:or
+                                (if (eql (third args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (emit-load-64 (second args) "%rcx")
+                                      (format out "    orq %rcx, %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (emit-load-32 (second args) "%ecx")
+                                      (format out "    orl %ecx, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:xor
+                                (if (eql (third args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (emit-load-64 (second args) "%rcx")
+                                      (format out "    xorq %rcx, %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (emit-load-32 (second args) "%ecx")
+                                      (format out "    xorl %ecx, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:shl
+                                (if (eql (third args) 8)
+                                    (progn
+                                      (emit-load-64 (first args) "%rax")
+                                      (emit-load-32 (second args) "%ecx")
+                                      (format out "    shlq %cl, %rax~%    movq %rax, ~A~%" (slot-ref dst)))
+                                    (progn
+                                      (emit-load-32 (first args) "%eax")
+                                      (emit-load-32 (second args) "%ecx")
+                                      (format out "    shll %cl, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                               (:shr
+                                (let ((w   (or (third args) 4))
+                                      (sgn (if (fourth args) (fourth args) 0)))
+                                  (if (= w 8)
+                                      (progn
+                                        (emit-load-64 (first args) "%rax")
+                                        (emit-load-32 (second args) "%ecx")
+                                        (format out "    ~A %cl, %rax~%    movq %rax, ~A~%"
+                                                (if (= sgn 1) "sarq" "shrq") (slot-ref dst)))
+                                      (progn
+                                        (emit-load-32 (first args) "%eax")
+                                        (emit-load-32 (second args) "%ecx")
+                                        (format out "    ~A %cl, %eax~%    movq %rax, ~A~%"
+                                                (if (= sgn 1) "sarl" "shrl") (slot-ref dst))))))
+                               (:rol
+                                (emit-load-32 (first args) "%eax")
+                                (emit-load-32 (second args) "%ecx")
+                                (format out "    roll %cl, %eax~%    movq %rax, ~A~%" (slot-ref dst)))
+                               (:cmp
+                                (let ((pred (first args))
+                                      (w    (or (fourth args) 4))
+                                      (sgn  (if (fifth args) (= (fifth args) 1) t)))
+                                  (if (= w 8)
+                                      (progn
+                                        (emit-load-64 (second args) "%rax")
+                                        (emit-load-64 (third args) "%rcx")
+                                        (format out "    cmpq %rcx, %rax~%    ~A %al~%    movzbl %al, %eax~%    movq %rax, ~A~%"
+                                                (cmp-setcc pred sgn) (slot-ref dst)))
+                                      (progn
+                                        (emit-load-32 (second args) "%eax")
+                                        (emit-load-32 (third args) "%ecx")
+                                        (format out "    cmpl %ecx, %eax~%    ~A %al~%    movzbl %al, %eax~%    movq %rax, ~A~%"
+                                                (cmp-setcc pred sgn) (slot-ref dst))))))
+                               (:load-idx
+                                (let ((base (first args)) (idx (second args))
+                                      (w (third args)) (sgn (fourth args)))
+                                  (format out "    movq ~A, %rax~%    movslq ~A, %rcx~%"
+                                          (slot-ref base) (slot-ref idx))
+                                  (emit-mem-load (format nil "(%rax,%rcx,~D)" w) w sgn dst)))
+                               (:store-idx
+                                (let ((base (first args)) (idx (second args)) (w (third args)))
+                                  (format out "    movq ~A, %rax~%    movslq ~A, %rcx~%"
+                                          (slot-ref base) (slot-ref idx))
+                                  (emit-mem-store dst (format nil "(%rax,%rcx,~D)" w) w)))
+                               (:load-off
+                                (let ((base (first args)) (off (second args))
+                                      (w (third args)) (sgn (fourth args)))
+                                  (format out "    movq ~A, %rax~%" (slot-ref base))
+                                  (emit-mem-load (format nil "~D(%rax)" off) w sgn dst)))
+                               (:store-off
+                                (let ((base (first args)) (off (second args)) (w (third args)))
+                                  (format out "    movq ~A, %rax~%" (slot-ref base))
+                                  (emit-mem-store dst (format nil "~D(%rax)" off) w)))
+                               (:load-global
+                                (let ((gname (first args)) (w (second args)) (sgn (third args)))
+                                  (emit-mem-load (format nil "~A(%rip)" gname) w sgn dst)))
+                               (:store-global
+                                (let ((gname (first args)) (w (second args)))
+                                  (emit-mem-store dst (format nil "~A(%rip)" gname) w)))
+                               (:memcpy
+                                (let ((src-reg (first args)) (nbytes (second args)))
+                                  (format out "    movq ~A, %rdi~%    movq ~A, %rsi~%    movq $~D, %rcx~%    rep movsb~%"
+                                          (slot-ref dst) (slot-ref src-reg) nbytes)))
+                               (:memzero
+                                (let ((nbytes (first args)))
+                                  (format out "    movq ~A, %rdi~%    xorl %eax, %eax~%    movq $~D, %rcx~%    rep stosb~%"
+                                          (slot-ref dst) nbytes)))
+                               (:call
+                                (let ((callee   (first args))
+                                      (ext-p    (second args))
+                                      (var-p    (third args))
+                                      (arg-regs (fourth args)))
+                                  (emit-call-args-and-invoke
+                                   arg-regs
+                                   (lambda ()
+                                     (when (= var-p 1)
+                                       (format out "    xorl %eax, %eax~%"))
+                                     (format out "    call ~A~A~%" callee (if (= ext-p 1) "@PLT" ""))))
+                                  (format out "    movq %rax, ~A~%" (slot-ref dst))))
+                               (:va-start
+                              (let* ((ap-reg (first args))
+                                     (nfixed (second args))
+                                     (gp-off (min 48 (* 8 nfixed)))
+                                     (ovf-off (+ 16 (* 8 (max 0 (- nfixed 6))))))
+                                (format out "    movq ~A, %rax~%" (slot-ref ap-reg))
+                                (format out "    movl $~D, 0(%rax)~%" gp-off)
+                                (format out "    movl $48, 4(%rax)~%")
+                                (format out "    leaq ~D(%rbp), %rdx~%" ovf-off)
+                                (format out "    movq %rdx, 8(%rax)~%")
+                                (format out "    leaq ~D(%rbp), %rdx~%" (or va-save-off -48))
+                                (format out "    movq %rdx, 16(%rax)~%")
+                                (format out "    movq $0, ~A~%" (slot-ref dst))))
+                               (:va-arg
+                              (let ((ap-reg (first args))
+                                    (id (incf va-lbl-idx)))
+                                (format out "    movq ~A, %rcx~%" (slot-ref ap-reg))
+                                (format out "    movl 0(%rcx), %eax~%")
+                                (format out "    cmpl $48, %eax~%")
+                                (format out "    jae .L_va_ovf_~A_~D~%" fn-name id)
+                                (format out "    movq 16(%rcx), %rdx~%")
+                                (format out "    movl %eax, %eax~%")
+                                (format out "    addq %rax, %rdx~%")
+                                (format out "    movq 0(%rdx), %rdx~%")
+                                (format out "    addl $8, %eax~%")
+                                (format out "    movl %eax, 0(%rcx)~%")
+                                (format out "    jmp .L_va_done_~A_~D~%" fn-name id)
+                                (format out ".L_va_ovf_~A_~D:~%" fn-name id)
+                                (format out "    movq 8(%rcx), %rax~%")
+                                (format out "    movq 0(%rax), %rdx~%")
+                                (format out "    addq $8, %rax~%")
+                                (format out "    movq %rax, 8(%rcx)~%")
+                                (format out ".L_va_done_~A_~D:~%" fn-name id)
+                                (format out "    movq %rdx, ~A~%" (slot-ref dst))))
+                               (:call-indirect
+                              (let ((fptr-reg (first args))
+                                      (arg-regs (second args)))
+                                  (emit-call-args-and-invoke
+                                   arg-regs
+                                   (lambda ()
+                                     (format out "    movq ~A, %r10~%" (slot-ref fptr-reg))
+                                     (format out "    xorl %eax, %eax~%")
+                                     (format out "    call *%r10~%")))
+                                  (format out "    movq %rax, ~A~%" (slot-ref dst)))))))
+                          (sched-term
+                           (let ((tkind (second op))
+                                 (targs (cdddr op)))
+                             (ecase tkind
+                               (cfg-br
+                                (emit-load-64 (first targs) "%rax")
+                                (format out "    testq %rax, %rax~%    jne ~A~%    jmp ~A~%"
+                                        (asm-label fn-name (second targs))
+                                        (asm-label fn-name (third targs))))
+                               (cfg-jmp
+                                (format out "    jmp ~A~%" (asm-label fn-name (first targs))))
+                               (cfg-ret
+                                (emit-load-64 (first targs) "%rax")
+                                (format out "    leave~%    ret~%")))))))))))
+              (format out ".size ~A, .-~A~%~%" fn-name fn-name)))))
+      (format out ".section .note.GNU-stack,\"\",@progbits~%"))))
+
+;;; ===========================================================================
+;;; 7. 6-Layer Canto-Mini Nanopass Tower (Registered in canto.stage4)
+;;; ===========================================================================
+
+(defparameter *last-sched-stats* nil)
+(defparameter *last-mod-env* nil)
+
+(defun rewrite-surface-expr (expr)
+  (ecase (car expr)
+    (mini-lit         `(t-lit ,(second expr)))
+    (mini-str         `(t-str ,(second expr)))
+    (mini-fn-ref      `(t-fn-ref ,(second expr)))
+    (mini-sizeof      `(t-sizeof ,(second expr)))
+    (mini-sizeof-expr `(t-sizeof-expr ,(rewrite-surface-expr (second expr))))
+    (mini-var         `(t-var ,(second expr)))
+    (mini-cast        `(t-cast ,(second expr) ,(rewrite-surface-expr (third expr))))
+    (mini-va-start    `(t-va-start ,(rewrite-surface-expr (second expr))))
+    (mini-va-arg      `(t-va-arg ,(second expr) ,(rewrite-surface-expr (third expr))))
+    (mini-addr        `(t-addr ,(rewrite-surface-expr (second expr))))
+    (mini-deref       `(t-deref ,(rewrite-surface-expr (second expr))))
+    (mini-index       `(t-index ,(rewrite-surface-expr (second expr))
+                                ,(rewrite-surface-expr (third expr))))
+    (mini-field-ptr   `(t-field-ptr ,(rewrite-surface-expr (second expr)) ,(third expr)))
+    (mini-field-val   `(t-field-val ,(rewrite-surface-expr (second expr)) ,(third expr)))
+    (mini-call        `(t-call ,(second expr) ,(mapcar #'rewrite-surface-expr (third expr))))
+    (mini-call-indirect `(t-call-indirect ,(rewrite-surface-expr (second expr))
+                                          ,(mapcar #'rewrite-surface-expr (third expr))))
+    (mini-land        `(t-land ,(rewrite-surface-expr (second expr))
+                               ,(rewrite-surface-expr (third expr))))
+    (mini-lor         `(t-lor  ,(rewrite-surface-expr (second expr))
+                               ,(rewrite-surface-expr (third expr))))
+    (mini-ternary     `(t-ternary ,(rewrite-surface-expr (second expr))
+                                  ,(rewrite-surface-expr (third expr))
+                                  ,(rewrite-surface-expr (fourth expr))))
+    (mini-comma       `(t-comma ,(rewrite-surface-expr (second expr))
+                                ,(rewrite-surface-expr (third expr))))
+    (mini-unary       `(t-unary ,(second expr) ,(rewrite-surface-expr (third expr))))
+    (mini-pre-inc     `(t-pre-inc ,(second expr) ,(rewrite-surface-expr (third expr))))
+    (mini-post-inc    `(t-post-inc ,(second expr) ,(rewrite-surface-expr (third expr))))
+    (mini-assign      `(t-assign ,(rewrite-surface-expr (second expr))
+                                 ,(rewrite-surface-expr (third expr))))
+    (mini-compound-assign `(t-compound-assign ,(second expr)
+                                              ,(rewrite-surface-expr (third expr))
+                                              ,(rewrite-surface-expr (fourth expr))))
+    (mini-init-list   `(t-init-list ,(mapcar #'rewrite-surface-expr (second expr))))
+    (mini-binop       `(t-binop ,(second expr)
+                                ,(rewrite-surface-expr (third expr))
+                                ,(rewrite-surface-expr (fourth expr))))))
+
+(defun rewrite-surface-stmts (stmts)
+  (mapcar (lambda (st)
+            (ecase (car st)
+              (mini-let       `(t-let ,(second st) ,(third st)
+                                      ,(when (fourth st) (rewrite-surface-expr (fourth st)))))
+              (mini-set       `(t-set ,(rewrite-surface-expr (second st))
+                                      ,(rewrite-surface-expr (third st))))
+              (mini-expr-stmt `(t-expr-stmt ,(rewrite-surface-expr (second st))))
+              (mini-block     `(t-block ,(rewrite-surface-stmts (second st))))
+              (mini-if        `(t-if ,(rewrite-surface-expr (second st))
+                                     ,(rewrite-surface-stmts (third st))
+                                     ,(when (fourth st) (rewrite-surface-stmts (fourth st)))))
+              (mini-while     `(t-while ,(rewrite-surface-expr (second st))
+                                        ,(rewrite-surface-stmts (third st))))
+              (mini-for       `(t-for ,(rewrite-surface-stmts (second st))
+                                      ,(when (third st) (rewrite-surface-expr (third st)))
+                                      ,(rewrite-surface-stmts (fourth st))
+                                      ,(rewrite-surface-stmts (fifth st))))
+              (mini-do-while  `(t-do-while ,(rewrite-surface-stmts (second st))
+                                           ,(rewrite-surface-expr (third st))))
+              (mini-switch    `(t-switch ,(rewrite-surface-expr (second st))
+                                         ,(mapcar (lambda (c)
+                                                    (cons (car c) (rewrite-surface-stmts (cdr c))))
+                                                  (third st))))
+              (mini-label     `(t-label ,(second st)))
+              (mini-c-goto    `(t-c-goto ,(second st)))
+              (mini-break     '(t-break))
+              (mini-continue  '(t-continue))
+              (mini-return    `(t-return ,(when (second st) (rewrite-surface-expr (second st)))))))
+          stmts))
+
+(defun check-scope-expr (expr scope globals fns fn-name errors)
+  (case (car expr)
+    (mini-var
+     (unless (or (member (second expr) scope :test #'string=)
+                 (member (second expr) globals :test #'string=)
+                 (member (second expr) fns :test #'string=))
+       (push (format nil "[ERROR] MiniSurface: undeclared variable '~A' in ~A."
+                     (second expr) fn-name)
+             errors)))
+    (mini-call
+     (unless (or (member (second expr) fns :test #'string=)
+                 (member (second expr) scope :test #'string=)
+                 (member (second expr) globals :test #'string=))
+       (push (format nil "[ERROR] MiniSurface: call to undeclared function '~A' in ~A."
+                     (second expr) fn-name)
+             errors))
+     (dolist (a (third expr))
+       (setf errors (check-scope-expr a scope globals fns fn-name errors))))
+    (mini-call-indirect
+     (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors))
+     (dolist (a (third expr))
+       (setf errors (check-scope-expr a scope globals fns fn-name errors))))
+    ((mini-addr mini-deref mini-field-ptr mini-field-val mini-sizeof-expr mini-va-start)
+     (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors)))
+    (mini-va-arg
+     (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors)))
+    ((mini-cast mini-unary mini-pre-inc mini-post-inc)
+     (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors)))
+    ((mini-index mini-land mini-lor mini-comma mini-assign)
+     (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors))
+     (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors)))
+    (mini-ternary
+     (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors))
+     (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors))
+     (setf errors (check-scope-expr (fourth expr) scope globals fns fn-name errors)))
+    ((mini-binop mini-compound-assign)
+     (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors))
+     (setf errors (check-scope-expr (fourth expr) scope globals fns fn-name errors)))
+    (mini-init-list
+     (dolist (e (second expr))
+       (setf errors (check-scope-expr e scope globals fns fn-name errors)))))
+  errors)
+
+(defun check-scope-stmts (stmts scope globals fns fn-name errors)
+  (let ((cur-scope (copy-list scope)))
+    (dolist (st stmts)
+      (case (car st)
+        (mini-let
+         (when (fourth st)
+           (setf errors (check-scope-expr (fourth st) cur-scope globals fns fn-name errors)))
+         (pushnew (second st) cur-scope :test #'string=))
+        (mini-set
+         (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors))
+         (setf errors (check-scope-expr (third st) cur-scope globals fns fn-name errors)))
+        (mini-expr-stmt
+         (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors)))
+        (mini-block
+         (setf errors (check-scope-stmts (second st) cur-scope globals fns fn-name errors)))
+        (mini-if
+         (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors))
+         (setf errors (check-scope-stmts (third st) cur-scope globals fns fn-name errors))
+         (when (fourth st)
+           (setf errors (check-scope-stmts (fourth st) cur-scope globals fns fn-name errors))))
+        (mini-while
+         (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors))
+         (setf errors (check-scope-stmts (third st) cur-scope globals fns fn-name errors)))
+        (mini-for
+         (let ((for-scope (copy-list cur-scope)))
+           (dolist (ist (second st))
+             (when (eq (car ist) 'mini-let) (pushnew (second ist) for-scope :test #'string=)))
+           (setf errors (check-scope-stmts (second st) for-scope globals fns fn-name errors))
+           (when (third st)
+             (setf errors (check-scope-expr (third st) for-scope globals fns fn-name errors)))
+           (setf errors (check-scope-stmts (fourth st) for-scope globals fns fn-name errors))
+           (setf errors (check-scope-stmts (fifth st) for-scope globals fns fn-name errors))))
+        (mini-do-while
+         (setf errors (check-scope-stmts (second st) cur-scope globals fns fn-name errors))
+         (setf errors (check-scope-expr (third st) cur-scope globals fns fn-name errors)))
+        (mini-switch
+         (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors))
+         (dolist (c (third st))
+           (setf errors (check-scope-stmts (cdr c) cur-scope globals fns fn-name errors))))
+        (mini-c-goto
+         (unless *allow-c-goto*
+           (push (format nil "[ERROR] E0501 (TowerLeakage): Legacy C goto '~A' in ~A requires --allow-c-goto."
+                         (second st) fn-name)
+                 errors)))
+        (mini-return
+         (when (second st)
+           (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors)))))))
+  errors)
+
+;; Layer 1: MiniX86 (Native PIE-Safe SysV AMD64 Machine Code)
+(canto.stage4::define-canto-layer MiniX86
+  (:layer 1)
+  (:extends nil)
+  (:prosody :machine-code)
+  (:syntax (+ x86-artifact))
+  (:verify (ast ctx)
+    (declare (ignore ctx))
+    (let ((payload (second ast)))
+      (unless (and (mini-payload-p payload)
+                   (> (length (mini-payload-asm-text payload)) 0)
+                   (or (null (second (mini-payload-sched-ast payload)))
+                       (search ".p2align 6" (mini-payload-asm-text payload))))
+        (list "[ERROR] MiniX86: empty or unaligned x86-64 assembly output.")))))
+
+;; Layer 2: MiniPIR (Stage 1 Scansion/Rhyme/64B L1i + Stage 5 D12 Attestation)
+(canto.stage4::define-canto-layer MiniPIR
+  (:layer 2)
+  (:extends MiniX86)
+  (:prosody :heroic-couplets)
+  (:syntax (+ pir-bundle))
+  (:verify (ast ctx)
+    (declare (ignore ctx))
+    (let* ((payload (second ast))
+           (pir (mini-payload-pir-text payload)))
+      (multiple-value-bind (ok-p diags)
+          (canto.stage1:verify-pir pir :isa :fixed32)
+        (declare (ignore ok-p))
+        (let* ((stanzas (canto.stage1::parse-pir pir))
+               (errs (remove-if-not (lambda (d) (eq (canto.stage1::diagnostic-severity d) :error))
+                                    diags)))
+          (if errs
+              (mapcar (lambda (d)
+                        (format nil "[ERROR] ~A (~A) in ~A L~D: ~A"
+                                (canto.stage1::diagnostic-code d)
+                                (canto.stage1::diagnostic-name d)
+                                (canto.stage1::diagnostic-stanza d)
+                                (canto.stage1::diagnostic-line d)
+                                (canto.stage1::diagnostic-message d)))
+                      errs)
+              (progn
+                (setf (mini-payload-stanza-count payload) (length stanzas)
+                      (mini-payload-d12-seals payload)
+                      (mapcar (lambda (stz)
+                                (multiple-value-bind (chords walk tonic final seal-str closed-p)
+                                    (canto.stage5::build-stanza-chords stz diags)
+                                  (declare (ignore chords walk tonic final closed-p))
+                                  (cons (canto.stage1::pir-stanza-name stz) seal-str)))
+                              stanzas))
+                nil))))))
+  (:lower-to MiniX86 (ast ctx)
+    (declare (ignore ctx))
+    (let ((payload (second ast)))
+      (setf (mini-payload-asm-text payload)
+            (emit-x86-64-module (mini-payload-sched-ast payload)
+                                (mini-payload-mod-env payload)))
+      `(x86-artifact ,payload))))
+
+;; Layer 3: MiniScheduled (Prosodically Scheduled & Auto-Rhymed Quatrains/Couplets)
+(canto.stage4::define-canto-layer MiniScheduled
+  (:layer 3)
+  (:extends MiniPIR)
+  (:prosody :quatrain)
+  (:syntax (+ sched-module sched-fn sched-stanza sched-line sched-op sched-term))
+  (:verify (ast ctx)
+    (declare (ignore ctx))
+    (let ((errors '()))
+      (dolist (sfn (second ast))
+        (dolist (stz (sixth sfn))
+          (let ((n (length (third stz))))
+            (unless (member n '(2 4))
+              (push (format nil "[ERROR] MiniScheduled: stanza ~A has ~D lines (expected 2 or 4)."
+                            (second stz) n)
+                    errors)))))
+      (nreverse errors)))
+  (:lower-to MiniPIR (ast ctx)
+    (declare (ignore ctx))
+    (let* ((pir-text (render-sched-to-pir ast))
+           (stats    *last-sched-stats*)
+           (payload  (make-mini-payload
+                      :sched-ast ast
+                      :mod-env *last-mod-env*
+                      :pir-text pir-text
+                      :real-ops (or (getf stats :real-ops) 0)
+                      :dag-reordered (or (getf stats :dag-reordered) 0)
+                      :pad-ops (or (getf stats :pad-ops) 0))))
+      `(pir-bundle ,payload))))
+
+;; Layer 4: MiniCFG (Structured Basic-Block CFG; Abolishes raw-goto)
+(canto.stage4::define-canto-layer MiniCFG
+  (:layer 4)
+  (:extends MiniScheduled)
+  (:prosody :blank-verse)
+  (:syntax
+    (+ cfg-module cfg-fn cfg-block cfg-op cfg-br cfg-jmp cfg-ret)
+    (- raw-goto))
+  (:verify (ast ctx)
+    (declare (ignore ctx))
+    (let ((errors '()))
+      (dolist (cfn (second ast))
+        (let ((labels (mapcar #'second (sixth cfn))))
+          (dolist (blk (sixth cfn))
+            (let ((term (fourth blk)))
+              (case (car term)
+                (cfg-jmp
+                 (unless (member (second term) labels :test #'string=)
+                   (push (format nil "[ERROR] MiniCFG: unknown jmp target ~A in ~A."
+                                 (second term) (second cfn))
+                         errors)))
+                (cfg-br
+                 (unless (and (member (third term) labels :test #'string=)
+                              (member (fourth term) labels :test #'string=))
+                   (push (format nil "[ERROR] MiniCFG: unknown br target in ~A." (second cfn))
+                         errors))))))))
+      (nreverse errors)))
+  (:lower-to MiniScheduled (ast ctx)
+    (declare (ignore ctx))
+    (let ((stanza-counter (list 0))
+          (total-real 0)
+          (total-reord 0)
+          (total-pad 0))
+      (let ((sched-fns
+              (loop for cfn in (second ast)
+                    for fname    = (second cfn)
+                    for params   = (third cfn)
+                    for locals   = (fourth cfn)
+                    for regions  = (fifth cfn)
+                    for blocks   = (sixth cfn)
+                    for static-p = (seventh cfn)
+                    collect
+                    (let ((all-stanzas '()))
+                      (dolist (blk blocks)
+                        (multiple-value-bind (stzs r d p)
+                            (schedule-block-to-stanzas fname (second blk) (third blk) (fourth blk) stanza-counter)
+                          (setf all-stanzas (append all-stanzas stzs))
+                          (incf total-real r)
+                          (incf total-reord d)
+                          (incf total-pad p)))
+                      `(sched-fn ,fname ,params ,locals ,regions ,all-stanzas ,static-p)))))
+        (setf *last-sched-stats*
+              (list :real-ops total-real :dag-reordered total-reord :pad-ops total-pad))
+        `(sched-module ,sched-fns)))))
+
+;; Layer 5: MiniTyped (Types, C-ABI Struct/Union Layouts, Globals & Extern Signatures)
+(canto.stage4::define-canto-layer MiniTyped
+  (:layer 5)
+  (:extends MiniCFG)
+  (:prosody :syllabic-count)
+  (:syntax (+ typed-mini-module typed-struct typed-union typed-extern typed-global typed-fn
+              t-let t-set t-expr-stmt t-block t-if t-while t-for t-do-while t-switch
+              t-label t-c-goto t-break t-continue t-return
+              t-binop t-land t-lor t-ternary t-comma t-unary t-pre-inc t-post-inc
+              t-assign t-compound-assign t-cast t-init-list
+              t-index t-field-ptr t-field-val t-addr t-deref
+              t-call t-call-indirect t-va-start t-va-arg t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
+  (:verify (ast ctx)
+    (declare (ignore ast ctx))
+    nil)
+  (:lower-to MiniCFG (ast ctx)
+    (declare (ignore ctx))
+    (let* ((structs (second ast))
+           (externs (third ast))
+           (globals (fourth ast))
+           (fns     (fifth ast))
+           (st-tbl  (compute-struct-layouts structs))
+           (gl-tbl  (make-hash-table :test #'equal))
+           (fn-tbl  (make-hash-table :test #'equal)))
+      (dolist (g globals)
+        (let* ((gname    (second g))
+               (gty      (third g))
+               (ginit    (fourth g))
+               (static-p (fifth g))
+               (extern-p (sixth g))
+               (gsz      (type-size gty st-tbl)))
+          (setf (gethash gname gl-tbl) (list gty ginit gsz static-p extern-p))))
+      (dolist (ex externs)
+        (setf (gethash (second ex) fn-tbl)
+              (list (third ex) (fourth ex) t (fifth ex) nil)))
+      (dolist (fn fns)
+        (setf (gethash (second fn) fn-tbl)
+              (list (third fn) (fourth fn) nil nil (sixth fn))))
+      (let ((me (make-mod-env :structs st-tbl :globals gl-tbl :fns fn-tbl)))
+        (setf *last-mod-env* me)
+        `(cfg-module ,(mapcar (lambda (f) (lower-fn-to-cfg f me)) fns))))))
+
+;; Layer 6: MiniSurface (Canto-Mini & C89/C99 Surface AST)
+(canto.stage4::define-canto-layer MiniSurface
+  (:layer 6)
+  (:extends MiniTyped)
+  (:prosody :free-verse)
+  (:syntax (+ mini-module mini-struct mini-union mini-extern mini-global mini-fn
+              mini-let mini-set mini-expr-stmt mini-block mini-if mini-while mini-for
+              mini-do-while mini-switch mini-label mini-c-goto mini-break mini-continue
+              mini-return mini-binop mini-land mini-lor mini-ternary mini-comma mini-unary
+              mini-pre-inc mini-post-inc mini-assign mini-compound-assign mini-cast mini-init-list
+              mini-index mini-field-ptr mini-field-val mini-addr mini-deref
+              mini-call mini-call-indirect mini-va-start mini-va-arg mini-fn-ref mini-sizeof mini-sizeof-expr
+              mini-str mini-var mini-lit))
+  (:verify (ast ctx)
+    (declare (ignore ctx))
+    (let* ((externs (third ast))
+           (globals (fourth ast))
+           (fns     (fifth ast))
+           (global-names (mapcar #'second globals))
+           (fn-names     (append (mapcar #'second externs) (mapcar #'second fns)))
+           (errors '())
+           (seen-fns '()))
+      (dolist (fn fns)
+        (let* ((fname  (second fn))
+               (params (mapcar #'first (third fn)))
+               (body   (fifth fn)))
+          (when (member fname seen-fns :test #'string=)
+            (push (format nil "[ERROR] MiniSurface: duplicate function '~A'." fname) errors))
+          (push fname seen-fns)
+          (when (/= (length params) (length (remove-duplicates params :test #'string=)))
+            (push (format nil "[ERROR] MiniSurface: duplicate parameter in '~A'." fname) errors))
+          (setf errors (check-scope-stmts body params global-names fn-names fname errors))))
+      (nreverse errors)))
+  (:lower-to MiniTyped (ast ctx)
+    (declare (ignore ctx))
+    `(typed-mini-module
+      ,(mapcar (lambda (s)
+                 (if (eq (car s) 'mini-union)
+                     `(typed-union ,(second s) ,(third s) ,(fourth s))
+                     `(typed-struct ,(second s) ,(third s) ,(fourth s))))
+               (second ast))
+      ,(mapcar (lambda (e) `(typed-extern ,(second e) ,(third e) ,(fourth e) ,(fifth e))) (third ast))
+      ,(mapcar (lambda (g) `(typed-global ,(second g) ,(third g) ,(fourth g) ,(fifth g) ,(sixth g))) (fourth ast))
+      ,(mapcar (lambda (f) `(typed-fn ,(second f) ,(third f) ,(fourth f)
+                                      ,(rewrite-surface-stmts (fifth f))
+                                      ,(sixth f)))
+               (fifth ast)))))
+
+;;; ===========================================================================
+;;; 8. End-to-End Driver
+;;; ===========================================================================
+
+(defun compile-mini-ast (ast &key (trace nil))
+  "Compile a Layer 6 MiniSurface AST through the 6-layer Nanopass tower.
+Returns (values payload errors)."
+  (multiple-value-bind (final-ast errors)
+      (canto.stage4::compile-tower 'MiniSurface ast :arch :x86-64 :trace trace)
+    (if errors
+        (values nil errors)
+        (values (second final-ast) nil))))
+
+(defun compile-mini-source (src &key (trace nil))
+  "Compile Canto-Mini source string through the 6-layer Nanopass tower.
+Returns (values payload errors)."
+  (compile-mini-ast (parse-mini-program src) :trace trace))
+
+;;; ===========================================================================
+;;; 9. Benchmark Suites: C-Callable Kernels + Full Standalone Linked ELF
+;;; ===========================================================================
+
+(defparameter *bench-programs-source*
+  "// 1. Euclidean GCD with branch + while loop + modulo
+fn gcd(a, b) {
+    if (a < 0) {
+        a = 0 - a;
+    }
+    if (b < 0) {
+        b = 0 - b;
+    }
+    while (b != 0) {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+// 2. Indexed 32-bit array sum
+fn array_sum(arr, n) {
+    let i = 0;
+    let total = 0;
+    while (i < n) {
+        total = total + arr[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+// 3. RFC 8439 ChaCha20 Quarter Round (32-bit add, xor, left-rotate <<<)
+fn chacha20_qr(state, a, b, c, d) {
+    let va = state[a];
+    let vb = state[b];
+    let vc = state[c];
+    let vd = state[d];
+
+    va = va + vb;
+    vd = (vd ^ va) <<< 16;
+    vc = vc + vd;
+    vb = (vb ^ vc) <<< 12;
+
+    va = va + vb;
+    vd = (vd ^ va) <<< 8;
+    vc = vc + vd;
+    vb = (vb ^ vc) <<< 7;
+
+    state[a] = va;
+    state[b] = vb;
+    state[c] = vc;
+    state[d] = vd;
+    return va;
+}
+")
+
+(defparameter *standalone-sys-source*
+  "// Standalone Canto-Mini v2 ELF Executable:
+// Exercises structs (C-ABI layout + sizeof), .data/.bss globals, .rodata strings,
+// break/continue/else-if/&&/||/!, internal calls, extern variadic printf, and
+// full RFC 8439 Section 2.3.2 20-round ChaCha20 Block Function!
+
+struct FrameHeader {
+    tag: u8;
+    len: u16;
+    flags: i32;
+    label: *u8;
+}
+
+extern fn printf(fmt: *u8, ...) -> i32;
+
+global g_magic: i32 = 42;
+global g_init: u32[16];
+global g_work: u32[16];
+global g_out:  u32[16];
+
+fn chacha20_qr(st: *u32, a: i32, b: i32, c: i32, d: i32) -> u32 {
+    let va: u32 = st[a];
+    let vb: u32 = st[b];
+    let vc: u32 = st[c];
+    let vd: u32 = st[d];
+
+    va = va + vb; vd = (vd ^ va) <<< 16;
+    vc = vc + vd; vb = (vb ^ vc) <<< 12;
+    va = va + vb; vd = (vd ^ va) <<< 8;
+    vc = vc + vd; vb = (vb ^ vc) <<< 7;
+
+    st[a] = va;
+    st[b] = vb;
+    st[c] = vc;
+    st[d] = vd;
+    return va;
+}
+
+fn chacha20_block(init: *u32, work: *u32, out: *u32) -> void {
+    let i: i32 = 0;
+    while (i < 16) {
+        work[i] = init[i];
+        i = i + 1;
+    }
+    let round: i32 = 0;
+    while (round < 10) {
+        chacha20_qr(work, 0, 4, 8, 12);
+        chacha20_qr(work, 1, 5, 9, 13);
+        chacha20_qr(work, 2, 6, 10, 14);
+        chacha20_qr(work, 3, 7, 11, 15);
+        chacha20_qr(work, 0, 5, 10, 15);
+        chacha20_qr(work, 1, 6, 11, 12);
+        chacha20_qr(work, 2, 7, 8, 13);
+        chacha20_qr(work, 3, 4, 9, 14);
+        round = round + 1;
+    }
+    let j: i32 = 0;
+    while (j < 16) {
+        out[j] = work[j] + init[j];
+        j = j + 1;
+    }
+    return;
+}
+
+fn test_control_and_struct(hdr: *FrameHeader) -> i32 {
+    hdr->tag = 7;
+    hdr->len = 512;
+    hdr->flags = g_magic;
+    hdr->label = \"CANTO-v2\";
+
+    let acc: i32 = 0;
+    let k: i32 = 0;
+    while (k < 20) {
+        k = k + 1;
+        if (k == 3 || k == 5) {
+            continue;
+        } else if (k > 6 && acc >= 10) {
+            break;
+        } else {
+            acc = acc + k;
+        }
+    }
+    // k=1(acc=1), k=2(acc=3), k=3(skip), k=4(acc=7), k=5(skip), k=6(acc=13), k=7(break)
+    if (!acc || hdr->tag != 7 || hdr->len != 512 || hdr->flags != 42) {
+        return 0;
+    }
+    return acc;
+}
+
+fn main() -> i32 {
+    let hdr: FrameHeader;
+    let sz: i64 = sizeof(FrameHeader);
+    if (sz != 16) {
+        printf(\"FAIL: sizeof(FrameHeader) = %ld (expected 16)\\n\", sz);
+        return 1;
+    }
+    let acc: i32 = test_control_and_struct(&hdr);
+    if (acc != 13) {
+        printf(\"FAIL: control/struct acc = %d (expected 13)\\n\", acc);
+        return 2;
+    }
+
+    // RFC 8439 Section 2.3.2 ChaCha20 Block Test Vector
+    g_init[0]  = 0x61707865; g_init[1]  = 0x3320646e;
+    g_init[2]  = 0x79622d32; g_init[3]  = 0x6b206574;
+    g_init[4]  = 0x03020100; g_init[5]  = 0x07060504;
+    g_init[6]  = 0x0b0a0908; g_init[7]  = 0x0f0e0d0c;
+    g_init[8]  = 0x13121110; g_init[9]  = 0x17161514;
+    g_init[10] = 0x1b1a1918; g_init[11] = 0x1f1e1d1c;
+    g_init[12] = 0x00000001; g_init[13] = 0x09000000;
+    g_init[14] = 0x4a000000; g_init[15] = 0x00000000;
+
+    chacha20_block(g_init, g_work, g_out);
+
+    if (g_out[0] != 0xe4e7f110 || g_out[1] != 0x15593bd1 ||
+        g_out[14] != 0xe883d0cb || g_out[15] != 0x4e3c50a2) {
+        printf(\"FAIL: ChaCha20 block mismatch: %08x %08x\\n\", g_out[0], g_out[15]);
+        return 3;
+    }
+
+    printf(\"PASS: Standalone Canto-Mini ELF (%s, sizeof=%ld, acc=%d, ChaCha20=0x%08x..0x%08x)\\n\",
+           hdr.label, sz, acc, g_out[0], g_out[15]);
+    return 0;
+}
+")
+
+(defparameter *leakage-source*
+  "fn bad_fn(x) {
+    raw_goto escape;
+    return x;
+}
+")
+
+(defun run-tests ()
+  (let ((passed 0)
+        (total 0))
+    (flet ((check (label ok &optional detail)
+             (incf total)
+             (if ok
+                 (progn (incf passed)
+                        (format t "PASS: ~A~@[ (~A)~]~%" label detail))
+                 (format t "FAIL: ~A~@[ (~A)~]~%" label detail))))
+      ;; Test 1: Compile C-callable kernel benchmark
+      (multiple-value-bind (payload errs)
+          (compile-mini-source *bench-programs-source*)
+        (check "Canto-Mini 6-layer tower compiled gcd, array_sum, chacha20_qr"
+               (and (null errs) (mini-payload-p payload))
+               (if errs (first errs)
+                   (format nil "~D verified stanzas, ~D real ops, ~D DAG-reordered, ~D pad ops"
+                           (mini-payload-stanza-count payload)
+                           (mini-payload-real-ops payload)
+                           (mini-payload-dag-reordered payload)
+                           (mini-payload-pad-ops payload))))
+        (when payload
+          (multiple-value-bind (ok-p diags)
+              (canto.stage1:verify-pir (mini-payload-pir-text payload) :isa :fixed32)
+            (declare (ignore ok-p))
+            (let ((stzs (canto.stage1::parse-pir (mini-payload-pir-text payload)))
+                  (s1-errs (remove-if-not (lambda (d) (eq (canto.stage1::diagnostic-severity d) :error))
+                                          diags)))
+              (check "Stage 1 verified all emitted Canto-Mini kernel stanzas (meter, rhyme, 64B L1i)"
+                     (and (null s1-errs) (> (length stzs) 0))
+                     (format nil "~D stanzas, 0 errors" (length stzs)))))
+          (check "Stage 5 computed D12 Tonnetz seals for all stanzas"
+                 (= (length (mini-payload-d12-seals payload))
+                    (mini-payload-stanza-count payload))
+                 (format nil "first seal: ~A -> ~A"
+                         (caar (mini-payload-d12-seals payload))
+                         (cdar (mini-payload-d12-seals payload))))))
+      ;; Test 2: Compile standalone systems program (structs, globals, strings, calls, extern printf, ChaCha20 block)
+      (multiple-value-bind (payload errs)
+          (compile-mini-source *standalone-sys-source*)
+        (check "Canto-Mini v2 compiled standalone ELF program (structs, globals, strings, extern printf, ChaCha20 block)"
+               (and (null errs) (mini-payload-p payload))
+               (if errs (first errs)
+                   (format nil "~D verified stanzas, ~D real ops, ~D DAG-reordered"
+                           (mini-payload-stanza-count payload)
+                           (mini-payload-real-ops payload)
+                           (mini-payload-dag-reordered payload))))
+        (when payload
+          (let ((asm (mini-payload-asm-text payload)))
+            (check "Standalone x86-64 assembly has .rodata, .data, .bss, call printf@PLT, .globl main"
+                   (and (search ".section .rodata" asm)
+                        (search ".data" asm)
+                        (search ".bss" asm)
+                        (search "call printf@PLT" asm)
+                        (search ".globl main" asm))))))
+      ;; Test 3: E0501 TowerLeakage blocks abolished raw_goto in Layer 6
+      (multiple-value-bind (payload errs)
+          (compile-mini-source *leakage-source*)
+        (declare (ignore payload))
+        (check "E0501 TowerLeakage blocked abolished raw_goto in MiniSurface"
+               (and errs (some (lambda (e) (search "E0501" e)) errs))
+               (first errs)))
+      ;; Test 4: Undeclared variable caught at Layer 6
+      (multiple-value-bind (payload errs)
+          (compile-mini-source "fn broken(x) { return y; }")
+        (declare (ignore payload))
+        (check "MiniSurface rejected undeclared variable 'y'"
+               (and errs (some (lambda (e) (search "undeclared" e)) errs))
+               (first errs))))
+    (format t "~%~D/~D Canto-Mini tests passed.~%" passed total)
+    (= passed total)))
+
+(defun read-file-all (path)
+  (with-open-file (in path :direction :input :external-format :utf-8)
+    (with-output-to-string (out)
+      (loop for line = (read-line in nil nil)
+            while line
+            do (write-line line out)))))
+
+(defun write-file-all (path text)
+  (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+    (write-string text out)))
+
+(defun cli-args ()
+  #+sbcl (cdr sb-ext:*posix-argv*)
+  #+clisp ext:*args*
+  #+ecl (cdr (ext:command-args))
+  #-(or sbcl clisp ecl) nil)
+
+(defun exit-code (code)
+  #+sbcl (sb-ext:exit :code code)
+  #+clisp (ext:exit code)
+  #+ecl (ext:quit code)
+  #-(or sbcl clisp ecl) code)
+
+(defun emit-source-to-files (src asm-out pir-out midi-out label &key trace)
+  (multiple-value-bind (payload errs)
+      (compile-mini-source src :trace trace)
+    (when errs
+      (dolist (e errs) (format *error-output* "~A~%" e))
+      (exit-code 1))
+    (write-file-all asm-out (mini-payload-asm-text payload))
+    (when pir-out
+      (write-file-all pir-out (mini-payload-pir-text payload)))
+    (when midi-out
+      (canto.stage5:compile-pir-to-midi (mini-payload-pir-text payload) midi-out :isa :fixed32))
+    (format t "Compiled ~A (~D verified stanzas) -> ~A~%"
+            label (mini-payload-stanza-count payload) asm-out)
+    (exit-code 0)))
+
+(defun main ()
+  (let* ((args (cli-args))
+         (pir-out nil)
+         (midi-out nil)
+         (trace nil)
+         (pos '()))
+    (loop while args
+          for a = (pop args)
+          do (cond
+               ((string= a "--test") (push :test pos))
+               ((string= a "--emit-bench") (push :emit-bench pos))
+               ((string= a "--emit-standalone") (push :emit-standalone pos))
+               ((string= a "--trace") (setf trace t))
+               ((string= a "--pir") (setf pir-out (pop args)))
+               ((string= a "--midi") (setf midi-out (pop args)))
+               (t (push a pos))))
+    (setf pos (nreverse pos))
+    (cond
+      ((or (null pos) (eq (first pos) :test))
+       (exit-code (if (run-tests) 0 1)))
+      ((eq (first pos) :emit-bench)
+       (unless (second pos)
+         (format *error-output* "Usage: canto-mini.lisp --emit-bench <out.s> [--pir <out.pir>] [--midi <out.mid>]~%")
+         (exit-code 2))
+       (emit-source-to-files *bench-programs-source* (second pos) pir-out midi-out
+                             "Canto-Mini benchmark" :trace trace))
+      ((eq (first pos) :emit-standalone)
+       (unless (second pos)
+         (format *error-output* "Usage: canto-mini.lisp --emit-standalone <out.s> [--pir <out.pir>] [--midi <out.mid>]~%")
+         (exit-code 2))
+       (emit-source-to-files *standalone-sys-source* (second pos) pir-out midi-out
+                             "Canto-Mini standalone ELF" :trace trace))
+      (t
+       (unless (and (first pos) (second pos))
+         (format *error-output* "Usage: canto-mini.lisp <input.canto> <out.s> [--pir <out.pir>] [--midi <out.mid>]~%")
+         (exit-code 2))
+       (emit-source-to-files (read-file-all (first pos)) (second pos) pir-out midi-out
+                             (first pos) :trace trace)))))
+
+(unless *canto-mini-as-library*
+  (main))

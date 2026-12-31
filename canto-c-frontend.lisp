@@ -1,0 +1,717 @@
+;;;; canto-c-frontend.lisp — Pure Common Lisp C89/C99 Frontend for CANTO
+;;;; Lowers Vacietis-parsed C89/C99 translation units directly into CANTO's
+;;;; 6-layer Nanopass tower (canto-mini.lisp MiniSurface -> Stage 1 -> Stage 5 -> x86-64).
+;;;;
+;;;; Usage:
+;;;;   sbcl --script canto-c-frontend.lisp <in.i|in.c> -o <out.s> [--pir <out.pir>] [--midi <out.mid>] [--allow-c-goto]
+;;;;   sbcl --script canto-c-frontend.lisp --test
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (let ((base (or *load-truename* *default-pathname-defaults*)))
+    (unless (find-package '#:canto.mini)
+      (defpackage #:canto.mini (:use #:cl))
+      (setf (symbol-value (intern "*CANTO-MINI-AS-LIBRARY*" '#:canto.mini)) t)
+      (load (merge-pathnames "canto-mini.lisp" base)))
+    (unless (find-package '#:vacietis)
+      (load (merge-pathnames "vendor/vacietis/state.lisp" base))
+      (load (merge-pathnames "vendor/vacietis/type.lisp" base))
+      (load (merge-pathnames "vendor/vacietis/reader.lisp" base)))))
+
+(defpackage #:canto.cfrontend
+  (:use #:cl)
+  (:export #:lower-c-unit-to-mini
+           #:compile-c-string
+           #:compile-c-file
+           #:run-torture-tests
+           #:main))
+
+(in-package #:canto.cfrontend)
+
+;;; ===========================================================================
+;;; 1. Global Initializer Constant Lowering
+;;; ===========================================================================
+
+(defun lower-global-init (init ty cstate)
+  "Lower a Vacietis C initializer into CANTO MiniSurface global initializer data:
+integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...)) | nil."
+  (let ((vacietis:*compiler-state* cstate))
+    (cond
+      ((null init) nil)
+      ((integerp init) init)
+      ((not (consp init)) nil)
+      (t
+       (case (car init)
+         (:lit (second init))
+         (:str `(:str ,(second init)))
+         (:var
+          (let* ((name (second init))
+                 (ev   (gethash name (vacietis:compiler-state-enums cstate))))
+            (if ev ev `(:sym ,name))))
+         (:addr
+          (let ((inner (second init)))
+            (cond
+              ((and (consp inner) (eq (car inner) :var))
+               `(:sym ,(second inner)))
+              ((and (consp inner) (eq (car inner) :index)
+                    (consp (second inner)) (eq (car (second inner)) :var))
+               (let* ((gname (second (second inner)))
+                      (gty   (gethash gname (vacietis:compiler-state-var-types cstate)))
+                      (ety   (cond
+                               ((vacietis:array-type-p gty) (vacietis:array-type-element-type gty))
+                               ((vacietis:pointer-to-p gty) (vacietis:pointer-to-type gty))
+                               (t nil)))
+                      (stride (if ety (vacietis:type-size ety) 1))
+                      (idx    (vacietis::eval-const-expr nil (third inner))))
+                 `(:sym-off ,gname ,(* idx stride))))
+              (t (lower-global-init inner ty cstate)))))
+         (:cast
+          (lower-global-init (third init) (second init) cstate))
+         (:compound-lit
+          (lower-global-init (third init) (second init) cstate))
+         (:init-list
+          (let ((raw-items (second init))
+                (resolved-ty (vacietis::resolve-named-aggregate ty)))
+            (cond
+              ;; Designated or positional struct initializer
+              ((vacietis:struct-type-p resolved-ty)
+               (let* ((slots (vacietis:struct-type-slots resolved-ty))
+                      (n     (length slots))
+                      (vec   (make-array n :initial-element :zero))
+                      (pos   0))
+                 (dolist (it raw-items)
+                   (cond
+                     ((and (consp it) (eq (car it) :desig-field))
+                      (let ((idx (position (second it) slots :key #'car :test #'string=)))
+                        (when idx
+                          (setf (aref vec idx)
+                                (lower-global-init (third it) (cdr (nth idx slots)) cstate))
+                          (setf pos (1+ idx)))))
+                     ((< pos n)
+                      (setf (aref vec pos)
+                            (lower-global-init it (cdr (nth pos slots)) cstate))
+                      (incf pos))))
+                 `(:init-list ,(coerce vec 'list))))
+              ;; Designated or positional array initializer
+              ((vacietis:array-type-p resolved-ty)
+               (let* ((ety (vacietis:array-type-element-type resolved-ty))
+                      (cap (or (first (vacietis:array-type-dimensions resolved-ty))
+                               (length raw-items)))
+                      (vec (make-array (max cap (length raw-items)) :initial-element :zero))
+                      (pos 0))
+                 (dolist (it raw-items)
+                   (cond
+                     ((and (consp it) (eq (car it) :desig-idx))
+                      (let ((idx (second it)))
+                        (when (and (>= idx 0) (< idx (length vec)))
+                          (setf (aref vec idx) (lower-global-init (third it) ety cstate))
+                          (setf pos (1+ idx)))))
+                     ((< pos (length vec))
+                      (setf (aref vec pos) (lower-global-init it ety cstate))
+                      (incf pos))))
+                 `(:init-list ,(coerce vec 'list))))
+              (t
+               `(:init-list ,(mapcar (lambda (el) (or (lower-global-init el nil cstate) :zero))
+                                     raw-items))))))
+         ((:unary :binop :ternary :land :lor :sizeof-type)
+          (vacietis::eval-const-expr nil init))
+         (otherwise nil))))))
+
+;;; ===========================================================================
+;;; 2. Expression & Statement Lowering (Vacietis C AST -> CANTO MiniSurface)
+;;; ===========================================================================
+
+(defparameter *compound-op-map*
+  '(("+=" . :add) ("-=" . :sub) ("*=" . :mul) ("/=" . :div) ("%=" . :mod)
+    ("<<=" . :shl) (">>=" . :shr) ("&=" . :and) ("^=" . :xor) ("|=" . :or)))
+
+(defun lookup-rename (name env-stack)
+  (dolist (frame env-stack name)
+    (let ((hit (gethash name frame)))
+      (when hit (return hit)))))
+
+(defun lower-c-expr (expr env-stack cstate)
+  "Lower a Vacietis C expression into a CANTO MiniSurface expression."
+  (cond
+    ((null expr) '(canto.mini::mini-lit 0))
+    ((integerp expr) `(canto.mini::mini-lit ,expr))
+    ((not (consp expr)) '(canto.mini::mini-lit 0))
+    (t
+     (ecase (car expr)
+       (:lit `(canto.mini::mini-lit ,(second expr)))
+       (:str `(canto.mini::mini-str ,(second expr)))
+       (:var
+        (let ((rname (lookup-rename (second expr) env-stack)))
+          `(canto.mini::mini-var ,rname)))
+       (:cast
+        `(canto.mini::mini-cast ,(vacietis:c-type-to-mini-type (second expr))
+                                ,(lower-c-expr (third expr) env-stack cstate)))
+       (:va-arg
+        `(canto.mini::mini-va-arg ,(vacietis:c-type-to-mini-type (second expr))
+                                  ,(lower-c-expr (third expr) env-stack cstate)))
+       (:sizeof-type
+        `(canto.mini::mini-sizeof ,(vacietis:c-type-to-mini-type (second expr))))
+       (:sizeof-expr
+        `(canto.mini::mini-sizeof-expr ,(lower-c-expr (second expr) env-stack cstate)))
+       (:addr
+        `(canto.mini::mini-addr ,(lower-c-expr (second expr) env-stack cstate)))
+       (:deref
+        `(canto.mini::mini-deref ,(lower-c-expr (second expr) env-stack cstate)))
+       (:index
+        `(canto.mini::mini-index ,(lower-c-expr (second expr) env-stack cstate)
+                                 ,(lower-c-expr (third expr) env-stack cstate)))
+       (:field-ptr
+        `(canto.mini::mini-field-ptr ,(lower-c-expr (second expr) env-stack cstate)
+                                     ,(third expr)))
+       (:field-val
+        `(canto.mini::mini-field-val ,(lower-c-expr (second expr) env-stack cstate)
+                                     ,(third expr)))
+       (:call
+        (let ((callee (second expr))
+              (args   (mapcar (lambda (a) (lower-c-expr a env-stack cstate)) (third expr))))
+          (if (and (consp callee) (eq (car callee) :var))
+              (let ((raw-fn (second callee)))
+                (cond
+                  ((string= raw-fn "__builtin_bswap16")
+                   (let ((x (first args)))
+                     `(canto.mini::mini-binop :or
+                       (canto.mini::mini-binop :shl (canto.mini::mini-binop :and ,x (canto.mini::mini-lit 255)) (canto.mini::mini-lit 8))
+                       (canto.mini::mini-binop :and (canto.mini::mini-binop :shr ,x (canto.mini::mini-lit 8)) (canto.mini::mini-lit 255)))))
+                  ((string= raw-fn "__builtin_bswap32")
+                   (let ((x (first args)))
+                     `(canto.mini::mini-binop :or
+                       (canto.mini::mini-binop :or
+                        (canto.mini::mini-binop :shl (canto.mini::mini-binop :and ,x (canto.mini::mini-lit 255)) (canto.mini::mini-lit 24))
+                        (canto.mini::mini-binop :shl (canto.mini::mini-binop :and ,x (canto.mini::mini-lit 65280)) (canto.mini::mini-lit 8)))
+                       (canto.mini::mini-binop :or
+                        (canto.mini::mini-binop :and (canto.mini::mini-binop :shr ,x (canto.mini::mini-lit 8)) (canto.mini::mini-lit 65280))
+                        (canto.mini::mini-binop :and (canto.mini::mini-binop :shr ,x (canto.mini::mini-lit 24)) (canto.mini::mini-lit 255))))))
+                  ((string= raw-fn "__builtin_bswap64")
+                   (first args))
+                  ((string= raw-fn "__builtin_va_start")
+                   `(canto.mini::mini-va-start ,(first args)))
+                  ((member raw-fn '("__builtin_va_end" "__builtin_va_copy") :test #'string=)
+                   '(canto.mini::mini-lit 0))
+                  ((and (> (length raw-fn) 10) (string= (subseq raw-fn 0 10) "__builtin_"))
+                   `(canto.mini::mini-call ,(subseq raw-fn 10) ,args))
+                  (t
+                   (let ((rname (lookup-rename raw-fn env-stack)))
+                     `(canto.mini::mini-call ,rname ,args)))))
+              `(canto.mini::mini-call-indirect ,(lower-c-expr callee env-stack cstate) ,args))))
+       (:land
+        `(canto.mini::mini-land ,(lower-c-expr (second expr) env-stack cstate)
+                                ,(lower-c-expr (third expr) env-stack cstate)))
+       (:lor
+        `(canto.mini::mini-lor ,(lower-c-expr (second expr) env-stack cstate)
+                               ,(lower-c-expr (third expr) env-stack cstate)))
+       (:ternary
+        `(canto.mini::mini-ternary ,(lower-c-expr (second expr) env-stack cstate)
+                                   ,(lower-c-expr (third expr) env-stack cstate)
+                                   ,(lower-c-expr (fourth expr) env-stack cstate)))
+       (:comma
+        `(canto.mini::mini-comma ,(lower-c-expr (second expr) env-stack cstate)
+                                 ,(lower-c-expr (third expr) env-stack cstate)))
+       (:unary
+        `(canto.mini::mini-unary ,(second expr)
+                                 ,(lower-c-expr (third expr) env-stack cstate)))
+       (:pre-inc
+        `(canto.mini::mini-pre-inc ,(second expr)
+                                   ,(lower-c-expr (third expr) env-stack cstate)))
+       (:post-inc
+        `(canto.mini::mini-post-inc ,(second expr)
+                                    ,(lower-c-expr (third expr) env-stack cstate)))
+       (:assign
+        `(canto.mini::mini-assign ,(lower-c-expr (second expr) env-stack cstate)
+                                  ,(lower-c-expr (third expr) env-stack cstate)))
+       (:compound-assign
+        (let ((bop (or (cdr (assoc (second expr) *compound-op-map* :test #'string=)) :add)))
+          `(canto.mini::mini-compound-assign ,bop
+                                             ,(lower-c-expr (third expr) env-stack cstate)
+                                             ,(lower-c-expr (fourth expr) env-stack cstate))))
+       (:binop
+        `(canto.mini::mini-binop ,(second expr)
+                                 ,(lower-c-expr (third expr) env-stack cstate)
+                                 ,(lower-c-expr (fourth expr) env-stack cstate)))
+       (:init-list
+        `(canto.mini::mini-init-list
+          ,(mapcar (lambda (el)
+                     (cond
+                       ((and (consp el) (member (car el) '(:desig-field :desig-idx)))
+                        (lower-c-expr (third el) env-stack cstate))
+                       (t (lower-c-expr el env-stack cstate))))
+                   (second expr))))
+       (:compound-lit
+        (lower-c-expr (third expr) env-stack cstate))))))
+
+(defun lower-c-stmts (stmts env-stack used-names cstate)
+  "Lower a list of Vacietis C statements into CANTO MiniSurface statements,
+alpha-renaming shadowed block-local variables so flat function slots never collide."
+  (let ((cur-frame (make-hash-table :test #'equal))
+        (out '()))
+    (push cur-frame env-stack)
+    (dolist (st stmts)
+      (when (consp st)
+        (ecase (car st)
+          (:static-alias
+           ;; Map local static variable name to its file-scope mangled global name
+           (setf (gethash (second st) cur-frame) (third st)))
+          (:let
+           (let* ((raw-name (second st))
+                  (cty      (third st))
+                  (init     (fourth st))
+                  (mty      (vacietis:c-type-to-mini-type cty))
+                  ;; Lower initializer BEFORE binding the new variable in cur-frame
+                  ;; (handles `int x = x + 1;` shadowing cleanly!)
+                  (minit    (when init (lower-c-expr init env-stack cstate)))
+                  (final-name
+                    (if (gethash raw-name used-names)
+                        (loop for k from 1
+                              for cand = (format nil "~A__~D" raw-name k)
+                              unless (gethash cand used-names)
+                                do (setf (gethash cand used-names) t)
+                                   (return cand))
+                        (progn
+                          (setf (gethash raw-name used-names) t)
+                          raw-name))))
+             (setf (gethash raw-name cur-frame) final-name)
+             (push `(canto.mini::mini-let ,final-name ,mty ,minit) out)))
+          (:block
+           (push `(canto.mini::mini-block
+                   ,(lower-c-stmts (second st) env-stack used-names cstate))
+                 out))
+          (:expr-stmt
+           (push `(canto.mini::mini-expr-stmt ,(lower-c-expr (second st) env-stack cstate)) out))
+          (:if
+           (push `(canto.mini::mini-if
+                   ,(lower-c-expr (second st) env-stack cstate)
+                   ,(lower-c-stmts (third st) env-stack used-names cstate)
+                   ,(when (fourth st)
+                      (lower-c-stmts (fourth st) env-stack used-names cstate)))
+                 out))
+          (:while
+           (push `(canto.mini::mini-while
+                   ,(lower-c-expr (second st) env-stack cstate)
+                   ,(lower-c-stmts (third st) env-stack used-names cstate))
+                 out))
+          (:do-while
+           (push `(canto.mini::mini-do-while
+                   ,(lower-c-stmts (second st) env-stack used-names cstate)
+                   ,(lower-c-expr (third st) env-stack cstate))
+                 out))
+          (:for
+           ;; Keep for-init declarations in scope across cond, step, and body
+           (let ((for-frame (make-hash-table :test #'equal)))
+             (push for-frame env-stack)
+             (let ((init-out '()))
+               (dolist (ist (second st))
+                 (if (and (consp ist) (eq (car ist) :let))
+                     (let* ((raw-name (second ist))
+                            (mty (vacietis:c-type-to-mini-type (third ist)))
+                            (minit (when (fourth ist) (lower-c-expr (fourth ist) env-stack cstate)))
+                            (final-name
+                              (if (gethash raw-name used-names)
+                                  (loop for k from 1
+                                        for cand = (format nil "~A__~D" raw-name k)
+                                        unless (gethash cand used-names)
+                                          do (setf (gethash cand used-names) t)
+                                             (return cand))
+                                  (progn (setf (gethash raw-name used-names) t) raw-name))))
+                       (setf (gethash raw-name for-frame) final-name)
+                       (push `(canto.mini::mini-let ,final-name ,mty ,minit) init-out))
+                     (dolist (s (lower-c-stmts (list ist) env-stack used-names cstate))
+                       (push s init-out))))
+               (let ((mcond (when (third st) (lower-c-expr (third st) env-stack cstate)))
+                     (mstep (lower-c-stmts (fourth st) env-stack used-names cstate))
+                     (mbody (lower-c-stmts (fifth st) env-stack used-names cstate)))
+                 (pop env-stack)
+                 (push `(canto.mini::mini-for ,(nreverse init-out) ,mcond ,mstep ,mbody) out)))))
+          (:switch
+           (push `(canto.mini::mini-switch
+                   ,(lower-c-expr (second st) env-stack cstate)
+                   ,(mapcar (lambda (c)
+                              (cons (car c) (lower-c-stmts (cdr c) env-stack used-names cstate)))
+                            (third st)))
+                 out))
+          (:break    (push '(canto.mini::mini-break) out))
+          (:continue (push '(canto.mini::mini-continue) out))
+          (:label    (push `(canto.mini::mini-label ,(second st)) out))
+          (:goto     (push `(canto.mini::mini-c-goto ,(second st)) out))
+          (:return
+           (push `(canto.mini::mini-return
+                   ,(when (second st) (lower-c-expr (second st) env-stack cstate)))
+                 out)))))
+    (nreverse out)))
+
+;;; ===========================================================================
+;;; 3. Translation Unit Lowering (Vacietis Unit -> CANTO MiniSurface Module)
+;;; ===========================================================================
+
+(defun lower-c-unit-to-mini (unit)
+  "Lower a parsed Vacietis C translation unit plist into a CANTO Layer-6 mini-module AST."
+  (let* ((cstate  (getf unit :state))
+         (structs '())
+         (externs '())
+         (globals '())
+         (fns     '())
+         (defined-fns (make-hash-table :test #'equal))
+         (seen-externs (make-hash-table :test #'equal))
+         (global-map (make-hash-table :test #'equal))
+         (global-order '()))
+    ;; 1. Structs & Unions
+    (dolist (sd (getf unit :structs))
+      (let* ((kind     (first sd))
+             (name     (second sd))
+             (slots    (third sd))
+             (packed-p (fourth sd))
+             (mfields  (mapcar (lambda (sl)
+                                 (list (car sl) (vacietis:c-type-to-mini-type (cdr sl))))
+                               slots)))
+        (push (if (eq kind :union)
+                  `(canto.mini::mini-union ,name ,mfields ,packed-p)
+                  `(canto.mini::mini-struct ,name ,mfields ,packed-p))
+              structs)))
+    ;; 2. Collect defined function names first
+    (dolist (fn (getf unit :fns))
+      (setf (gethash (second fn) defined-fns) t))
+    ;; 3. Extern prototypes (deduplicated; omit ones defined in this TU)
+    (dolist (ex (getf unit :externs))
+      (let ((ename (second ex)))
+        (unless (or (gethash ename defined-fns) (gethash ename seen-externs))
+          (setf (gethash ename seen-externs) t)
+          (let ((mparams (mapcar (lambda (p) (list (car p) (vacietis:c-type-to-mini-type (cdr p))))
+                                 (third ex)))
+                (mret    (vacietis:c-type-to-mini-type (fourth ex)))
+                (var-p   (fifth ex)))
+            (push `(canto.mini::mini-extern ,ename ,mparams ,mret ,var-p) externs)))))
+    ;; 4. Globals (merge tentative definitions / extern declarations cleanly)
+    (dolist (g (getf unit :globals))
+      (let* ((kind     (first g))
+             (gname    (second g))
+             (gty      (third g))
+             (is-ext   (eq kind :extern-var))
+             (raw-init (unless is-ext (fourth g)))
+             (static-p (unless is-ext (fifth g)))
+             (minit    (when raw-init (lower-global-init raw-init gty cstate)))
+             (mty      (vacietis:c-type-to-mini-type gty))
+             (prev     (gethash gname global-map)))
+        (cond
+          ((null prev)
+           (push gname global-order)
+           (setf (gethash gname global-map) (list gname mty minit static-p is-ext)))
+          ;; Real definition overrides earlier `extern` declaration
+          ((and (fifth prev) (not is-ext))
+           (setf (gethash gname global-map) (list gname mty minit static-p nil)))
+          ;; Initialized definition overrides earlier tentative definition
+          ((and (not is-ext) minit)
+           (setf (gethash gname global-map) (list gname mty minit (or static-p (fourth prev)) nil))))))
+    (dolist (gname (nreverse global-order))
+      (destructuring-bind (nm mty minit static-p is-ext) (gethash gname global-map)
+        (push `(canto.mini::mini-global ,nm ,mty ,minit ,static-p ,is-ext) globals)))
+    ;; 5. Function definitions
+    (dolist (fn (getf unit :fns))
+      (let* ((fname    (second fn))
+             (params   (third fn))
+             (ret-ty   (vacietis:c-type-to-mini-type (fourth fn)))
+             (body     (fifth fn))
+             (static-p (sixth fn))
+             (mparams  (mapcar (lambda (p) (list (car p) (vacietis:c-type-to-mini-type (cdr p))))
+                               params))
+             (used     (make-hash-table :test #'equal)))
+        (dolist (p mparams)
+          (setf (gethash (first p) used) t))
+        (push `(canto.mini::mini-fn ,fname ,mparams ,ret-ty
+                                    ,(lower-c-stmts body nil used cstate)
+                                    ,static-p)
+              fns)))
+    `(canto.mini::mini-module
+      ,(nreverse structs)
+      ,(nreverse externs)
+      ,(nreverse globals)
+      ,(nreverse fns))))
+
+;;; ===========================================================================
+;;; 4. End-to-End C -> CANTO 6-Layer Tower Compilation Drivers
+;;; ===========================================================================
+
+(defun compile-c-string (source &key filename (allow-c-goto nil) (trace nil))
+  "Parse C89/C99 SOURCE via remodeled Vacietis frontend and compile through CANTO's 6-layer tower."
+  (let* ((canto.mini:*allow-c-goto* allow-c-goto)
+         (unit (vacietis:read-c-unit-from-string source filename))
+         (ast  (lower-c-unit-to-mini unit)))
+    (canto.mini:compile-mini-ast ast :trace trace)))
+
+(defun compile-c-file (path &key (allow-c-goto nil) (trace nil))
+  (let* ((canto.mini:*allow-c-goto* allow-c-goto)
+         (unit (vacietis:read-c-unit-from-file path))
+         (ast  (lower-c-unit-to-mini unit)))
+    (canto.mini:compile-mini-ast ast :trace trace)))
+
+;;; ===========================================================================
+;;; 5. Gate 1: C89/C99 Torture Suite (Built-in Self-Test)
+;;; ===========================================================================
+
+(defparameter *c89-torture-source*
+  "
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long int64_t;
+typedef unsigned long uint64_t;
+typedef int32_t fixed_t;
+
+extern int printf(const char *fmt, ...);
+
+enum {
+    ST_IDLE = 0,
+    ST_RUN  = 1 + 2,
+    ST_DONE = (1 << 3)
+};
+
+typedef struct {
+    uint8_t  tag;
+    uint16_t len;
+    int32_t  val;
+} hdr_t;
+
+typedef union {
+    uint32_t u32;
+    uint8_t  bytes[4];
+} word_u;
+
+typedef int (*binop_fn_t)(int, int);
+
+static int g_static_counter = 100;
+static const char *sprnames[] = { \"TROO\", \"SHTG\", \"PUNG\" };
+static hdr_t g_hdrs[2] = {
+    { 1, 256, -42 },
+    { 2, 512, 99 }
+};
+
+static int add_fn(int a, int b) { return a + b; }
+static int mul_fn(int a, int b) { return a * b; }
+
+/* >6 SysV AMD64 arguments (regs + stack) */
+int sum8(int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8) {
+    return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8;
+}
+
+/* Doom-style fixed-point multiply using 64-bit signed arithmetic right shift */
+fixed_t fixed_mul(fixed_t a, fixed_t b) {
+    return (fixed_t)(((int64_t)a * (int64_t)b) >> 16);
+}
+
+int test_unsigned_vs_signed(void) {
+    int32_t neg = -16;
+    uint32_t uneg = (uint32_t)neg;
+    int32_t sar_res = neg >> 2;         /* -4 (arithmetic sarl) */
+    uint32_t shr_res = uneg >> 2;       /* 0x3FFFFFFC (logical shrl) */
+    uint32_t udiv_res = uneg / 2u;      /* 0x7FFFFFF8 (unsigned divl) */
+    int cmp_signed = (neg < 0) ? 1 : 0; /* 1 */
+    int cmp_unsigned = (uneg > 100u) ? 1 : 0; /* 1 */
+    if (sar_res != -4) return 1;
+    if (shr_res != 0x3FFFFFFCu) return 2;
+    if (udiv_res != 0x7FFFFFF8u) return 3;
+    if (!cmp_signed || !cmp_unsigned) return 4;
+    return 0;
+}
+
+int test_ptr_scaling_and_union(void) {
+    int arr[4] = { 10, 20, 30, 40 };
+    int *p = arr;
+    int *q = p + 3;
+    int64_t diff = q - p;
+    if (*q != 40 || diff != 3) return 1;
+
+    word_u u;
+    u.u32 = 0x11223344u;
+    if (sizeof(word_u) != 4) return 2;
+    if (sizeof(u) != 4) return 3;
+    if (u.bytes[0] != 0x44 || u.bytes[3] != 0x11) return 4;
+    return 0;
+}
+
+int test_control_flow(void) {
+    int acc = 0;
+    for (int i = 0; i < 6; i++) {
+        switch (i) {
+            case 0:
+            case 1:
+                acc += 1;
+                break;
+            case 2:
+                acc += 10;
+                /* intentional fallthrough */
+            case 3:
+                acc += 5;
+                break;
+            default:
+                acc += i;
+                break;
+        }
+    }
+    /* i=0:+1, i=1:+1, i=2:+15, i=3:+5, i=4:+4, i=5:+5 => 31 */
+    int d = 0;
+    do {
+        d++;
+    } while (d < 4);
+    int c = (d += 2, d * 3); /* d=6, c=18 */
+    return (acc == 31 && c == 18) ? 0 : 1;
+}
+
+int main(void) {
+    if (test_unsigned_vs_signed() != 0) return 10;
+    if (test_ptr_scaling_and_union() != 0) return 20;
+    if (test_control_flow() != 0) return 30;
+
+    /* Function pointers */
+    binop_fn_t ops[2];
+    ops[0] = add_fn;
+    ops[1] = mul_fn;
+    int r1 = ops[0](7, 5);
+    int r2 = ops[1](7, 5);
+    if (r1 != 12 || r2 != 35) return 40;
+
+    /* >6 args */
+    if (sum8(1, 2, 3, 4, 5, 6, 7, 8) != 36) return 50;
+
+    /* Fixed-point signed math (-2.5 * 3.0 = -7.5) */
+    fixed_t fm = fixed_mul(-163840, 196608);
+    if (fm != -491520) return 60;
+
+    /* Global struct & string tables + static local */
+    if (g_hdrs[0].val != -42 || g_hdrs[1].len != 512) return 70;
+    if (sprnames[1][0] != 'S' || sprnames[2][3] != 'G') return 71;
+    if (ST_RUN != 3 || ST_DONE != 8) return 72;
+
+    printf(\"PASS: CANTO C89 Torture Suite (r1=%d, r2=%d, sum8=%d, fm=%d, spr=%s, g=%d)\\n\",
+           r1, r2, sum8(1,2,3,4,5,6,7,8), fm, sprnames[0], g_static_counter);
+    return 0;
+}
+")
+
+(defun run-torture-tests ()
+  (let ((passed 0)
+        (total 0))
+    (flet ((check (label ok &optional detail)
+             (incf total)
+             (if ok
+                 (progn (incf passed)
+                        (format t "PASS: ~A~@[ (~A)~]~%" label detail))
+                 (format t "FAIL: ~A~@[ (~A)~]~%" label detail))))
+      ;; 1. Compile full C89 torture suite through CANTO 6-layer tower
+      (multiple-value-bind (payload errs)
+          (compile-c-string *c89-torture-source* :filename "torture.c")
+        (check "Vacietis -> CANTO compiled C89 torture suite"
+               (and (null errs) (canto.mini:mini-payload-p payload))
+               (if errs (first errs)
+                   (format nil "~D verified stanzas, ~D real ops, ~D DAG-reordered"
+                           (canto.mini:mini-payload-stanza-count payload)
+                           (canto.mini:mini-payload-real-ops payload)
+                           (canto.mini:mini-payload-dag-reordered payload))))
+        (when payload
+          (check "Stage 5 computed D12 Tonnetz seals for all C89 stanzas"
+                 (= (length (canto.mini:mini-payload-d12-seals payload))
+                    (canto.mini:mini-payload-stanza-count payload)))
+          (let ((asm (canto.mini:mini-payload-asm-text payload)))
+            (check "Emitted x86-64 has sarl/shrl/divl/call *%r10/static linkage"
+                   (and (search "sarl" asm)
+                        (search "shrl" asm)
+                        (search "divl" asm)
+                        (search "call *%r10" asm)
+                        (not (search ".globl add_fn" asm))
+                        (search ".globl sum8" asm))))))
+      ;; 2. Verify C goto is blocked by default (E0501) and allowed with --allow-c-goto
+      (let ((goto-src "int f(int x) { if (x > 0) goto done; x = 42; done: return x; }"))
+        (multiple-value-bind (p1 e1) (compile-c-string goto-src :allow-c-goto nil)
+          (declare (ignore p1))
+          (check "Legacy C goto blocked by default (E0501 TowerLeakage)"
+                 (and e1 (some (lambda (e) (search "E0501" e)) e1))
+                 (first e1)))
+        (multiple-value-bind (p2 e2) (compile-c-string goto-src :allow-c-goto t)
+          (check "Legacy C goto lowered cleanly with --allow-c-goto"
+                 (and (null e2) (canto.mini:mini-payload-p p2))
+                 (if e2 (first e2)
+                     (format nil "~D verified stanzas" (canto.mini:mini-payload-stanza-count p2)))))))
+    (format t "~%~D/~D C89 Frontend tests passed.~%" passed total)
+    (= passed total)))
+
+;;; ===========================================================================
+;;; 6. CLI Entrypoint
+;;; ===========================================================================
+
+(defun write-text-file (path text)
+  (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+    (write-string text out)))
+
+(defun cli-args ()
+  #+sbcl (cdr sb-ext:*posix-argv*)
+  #+clisp ext:*args*
+  #+ecl (cdr (ext:command-args))
+  #-(or sbcl clisp ecl) nil)
+
+(defun exit-with (code)
+  #+sbcl (sb-ext:exit :code code)
+  #+clisp (ext:exit code)
+  #+ecl (ext:quit code)
+  #-(or sbcl clisp ecl) code)
+
+(defun main ()
+  (let ((args (cli-args))
+        (in-file nil)
+        (out-s nil)
+        (pir-out nil)
+        (midi-out nil)
+        (allow-goto nil)
+        (trace nil)
+        (mode :compile))
+    (loop while args
+          for a = (pop args)
+          do (cond
+               ((string= a "--test") (setf mode :test))
+               ((string= a "--emit-torture") (setf mode :emit-torture))
+               ((string= a "--allow-c-goto") (setf allow-goto t))
+               ((string= a "--trace") (setf trace t))
+               ((string= a "-o") (setf out-s (pop args)))
+               ((string= a "--pir") (setf pir-out (pop args)))
+               ((string= a "--midi") (setf midi-out (pop args)))
+               ((null in-file) (setf in-file a))
+               ((null out-s) (setf out-s a))))
+    (ecase mode
+      (:test
+       (exit-with (if (run-torture-tests) 0 1)))
+      (:emit-torture
+       (unless out-s
+         (setf out-s in-file))
+       (unless out-s
+         (format *error-output* "Usage: canto-c-frontend.lisp --emit-torture -o <out.s>~%")
+         (exit-with 2))
+       (multiple-value-bind (payload errs)
+           (compile-c-string *c89-torture-source* :filename "torture.c" :trace trace)
+         (when errs
+           (dolist (e errs) (format *error-output* "~A~%" e))
+           (exit-with 1))
+         (write-text-file out-s (canto.mini:mini-payload-asm-text payload))
+         (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
+         (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
+         (format t "Compiled C89 Torture Suite (~D verified stanzas) -> ~A~%"
+                 (canto.mini:mini-payload-stanza-count payload) out-s)
+         (exit-with 0)))
+      (:compile
+       (unless (and in-file out-s)
+         (format *error-output* "Usage: canto-c-frontend.lisp <input.i|input.c> -o <out.s> [--pir <out.pir>] [--midi <out.mid>] [--allow-c-goto]~%")
+         (exit-with 2))
+       (multiple-value-bind (payload errs)
+           (compile-c-file in-file :allow-c-goto allow-goto :trace trace)
+         (when errs
+           (dolist (e errs) (format *error-output* "~A~%" e))
+           (exit-with 1))
+         (write-text-file out-s (canto.mini:mini-payload-asm-text payload))
+         (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
+         (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
+         (format t "Compiled ~A (~D verified stanzas) -> ~A~%"
+                 in-file (canto.mini:mini-payload-stanza-count payload) out-s)
+         (exit-with 0))))))
+
+(main)
