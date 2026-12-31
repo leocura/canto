@@ -482,10 +482,10 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
           (:switch
            (push `(canto.mini::mini-switch
                    ,(lower-c-expr (second st) env-stack cstate)
-                   ,(mapcar (lambda (c)
-                              (cons (car c) (lower-c-stmts (cdr c) env-stack used-names cstate)))
-                            (third st)))
+                   ,(lower-c-stmts (third st) env-stack used-names cstate))
                  out))
+          (:case     (push `(canto.mini::mini-case ,(second st)) out))
+          (:default  (push '(canto.mini::mini-default) out))
           (:break    (push '(canto.mini::mini-break) out))
           (:continue (push '(canto.mini::mini-continue) out))
           (:label    (push `(canto.mini::mini-label ,(second st)) out))
@@ -1174,6 +1174,8 @@ int main(void) {
                ((string= a "--emit-fpu-torture") (setf mode :emit-fpu-torture))
                ((string= a "--emit-c99-torture") (setf mode :emit-c99-torture))
                ((string= a "--allow-c-goto") (setf allow-goto t))
+               ((or (string= a "--fpic") (string= a "-fPIC") (string= a "-fpic"))
+                (setf canto.mini:*pic-mode* t))
                ((string= a "--trace") (setf trace t))
                ((string= a "--meter=strict") (setf canto.mini:*meter-mode* :strict))
                ((string= a "--meter=soft") (setf canto.mini:*meter-mode* :soft))

@@ -485,8 +485,35 @@
   (globals-emitted '())  ; reversed list of (:global name type init static-p)
   (fns-emitted     '())  ; reversed list of (:fn name params ret-ty body static-p)
   (local-types-stack '()) ; list of hash-tables for nested block scopes
+  (scope-depth     0)
+  (scope-undo-stack '()) ; list of undo lists ((table key found-p old-val) ...)
   (cur-fn-name     nil)
   (static-local-idx 0))
+
+(defun cp-push-scope (cp)
+  (incf (cparser-scope-depth cp))
+  (push nil (cparser-scope-undo-stack cp)))
+
+(defun cp-pop-scope (cp)
+  (when (> (cparser-scope-depth cp) 0)
+    (decf (cparser-scope-depth cp))
+    (dolist (entry (pop (cparser-scope-undo-stack cp)))
+      (destructuring-bind (tbl key found-p old-val) entry
+        (if found-p
+            (setf (gethash key tbl) old-val)
+            (remhash key tbl))))))
+
+(defun cp-record-binding (cp tbl key new-val)
+  (when (and (> (cparser-scope-depth cp) 0)
+             (cparser-scope-undo-stack cp))
+    (multiple-value-bind (old-val found-p) (gethash key tbl)
+      (push (list tbl key found-p old-val) (first (cparser-scope-undo-stack cp)))))
+  (setf (gethash key tbl) new-val))
+
+(defun cp-bound-in-cur-scope-p (cp tbl key)
+  (and (> (cparser-scope-depth cp) 0)
+       (some (lambda (entry) (and (eq (first entry) tbl) (equal (second entry) key)))
+             (first (cparser-scope-undo-stack cp)))))
 
 (defun cp-peek (cp &optional (offset 0))
   (let ((i (+ (cparser-pos cp) offset))
@@ -601,16 +628,25 @@
     (when (cp-skip-gnu-attrs cp) (setf packed-p t))
     (let ((tbl (if is-union
                    (compiler-state-unions *compiler-state*)
-                   (compiler-state-structs *compiler-state*))))
+                   (compiler-state-structs *compiler-state*)))
+          (in-block (> (cparser-scope-depth cp) 0)))
       (if (cp-eat-op cp "{")
-          (let* ((name (or tag (fresh-anon-name (if is-union "union" "struct"))))
-                 (agg (or (gethash name tbl)
+          (let* ((reuse-local (and in-block tag (cp-bound-in-cur-scope-p cp tbl tag) (gethash tag tbl)))
+                 (name (cond
+                         (reuse-local (if is-union (union-type-name reuse-local) (struct-type-name reuse-local)))
+                         ((and in-block tag) (fresh-anon-name tag))
+                         (tag tag)
+                         (t (fresh-anon-name (if is-union "union" "struct")))))
+                 (agg (or reuse-local
+                          (unless in-block (gethash name tbl))
                           (if is-union
                               (make-union-type :name name :slots nil :packed-p packed-p)
                               (make-struct-type :name name :slots nil :packed-p packed-p))))
                  (slots '()))
             ;; Register early for self-referential pointer fields (e.g. struct mobj_s *next;)
             (setf (gethash name tbl) agg)
+            (when (and in-block tag (not reuse-local))
+              (cp-record-binding cp tbl tag agg))
             (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
                   do (cp-skip-gnu-attrs cp)
                      (cond
@@ -655,12 +691,18 @@
                   (cparser-structs-emitted cp))
             agg)
           ;; Forward reference: struct Foo
-          (let ((name (or tag (fresh-anon-name (if is-union "union" "struct")))))
-            (or (gethash name tbl)
-                (let ((agg (if is-union
-                               (make-union-type :name name :slots nil)
-                               (make-struct-type :name name :slots nil))))
+          (let ((existing (when tag (gethash tag tbl))))
+            (or existing
+                (let* ((name (cond
+                               ((and in-block tag) (fresh-anon-name tag))
+                               (tag tag)
+                               (t (fresh-anon-name (if is-union "union" "struct")))))
+                       (agg (if is-union
+                                (make-union-type :name name :slots nil)
+                                (make-struct-type :name name :slots nil))))
                   (setf (gethash name tbl) agg)
+                  (when (and in-block tag)
+                    (cp-record-binding cp tbl tag agg))
                   agg)))))))
 
 (defun parse-enum-spec (cp)
@@ -675,18 +717,19 @@
               do (let ((ename (ctok-val (cp-next cp))))
                    (when (cp-eat-op cp "=")
                      (setf cur-val (eval-const-expr cp (parse-assign-expr cp))))
-                   (setf (gethash ename (compiler-state-enums *compiler-state*)) cur-val)
+                   (cp-record-binding cp (compiler-state-enums *compiler-state*) ename cur-val)
                    (incf cur-val)
                    (cp-eat-op cp ",")))))
     (make-enum-type :name tag)))
 
 (defun parse-decl-specifiers (cp)
   "Parse C declaration specifiers (storage class, qualifiers, base type).
-Returns (values c-type static-p extern-p typedef-p packed-p)."
+Returns (values c-type static-p extern-p typedef-p packed-p inline-p)."
   (let ((static-p nil)
         (extern-p nil)
         (typedef-p nil)
         (packed-p nil)
+        (inline-p nil)
         (signed-flag nil)
         (unsigned-flag nil)
         (short-flag nil)
@@ -702,7 +745,9 @@ Returns (values c-type static-p extern-p typedef-p packed-p)."
             ((string= s "static")   (cp-next cp) (setf static-p t))
             ((string= s "extern")   (cp-next cp) (setf extern-p t))
             ((string= s "typedef")  (cp-next cp) (setf typedef-p t))
-            ((member s '("const" "volatile" "auto" "register" "inline" "__inline" "__inline__"
+            ((member s '("inline" "__inline" "__inline__") :test #'string=)
+             (cp-next cp) (setf inline-p t))
+            ((member s '("const" "volatile" "auto" "register"
                          "restrict" "__restrict" "__restrict__" "__extension__" "_Noreturn"
                          "__const" "__volatile__")
                      :test #'string=)
@@ -752,7 +797,7 @@ Returns (values c-type static-p extern-p typedef-p packed-p)."
               (unsigned-flag
                (make-c-prim :u32))
               (t (make-c-prim :i32)))))
-      (values final-ty static-p extern-p typedef-p packed-p))))
+      (values final-ty static-p extern-p typedef-p packed-p inline-p))))
 
 (defun parse-param-list-decl (cp)
   "Parse `(param1, param2, ...)` after opening `(` has been consumed.
@@ -1149,6 +1194,9 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                         (gethash name (compiler-state-enums *compiler-state*)))))
          (cond
            (enum-v `(:lit ,enum-v))
+           ((and (not shadowed)
+                 (member name '("__func__" "__FUNCTION__" "__PRETTY_FUNCTION__") :test #'string=))
+            `(:str ,(or (cparser-cur-fn-name cp) "")))
            ((string= name "NULL") '(:lit 0))
             ((and (not shadowed) (string= name "nullptr")) '(:lit 0))
             ((and (not shadowed) (string= name "true")) '(:lit 1))
@@ -1345,6 +1393,7 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
 (defun parse-block-stmts (cp)
   "Parse `{ stmt* }` after `{` has been consumed. Returns list of statement forms."
   (push (make-hash-table :test #'equal) (cparser-local-types-stack cp))
+  (cp-push-scope cp)
   (let ((stmts '()))
     (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
           do (let ((s (parse-statement cp)))
@@ -1353,6 +1402,7 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                  ((and (consp s) (eq (car s) :stmt-list))
                   (dolist (sub (cdr s)) (when sub (push sub stmts))))
                  (t (push s stmts)))))
+    (cp-pop-scope cp)
     (pop (cparser-local-types-stack cp))
     (nreverse stmts)))
 
@@ -1413,7 +1463,7 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
             (cond
               (typedef-p
                (when vname
-                 (setf (gethash vname (compiler-state-typedefs *compiler-state*)) vtype)))
+                 (cp-record-binding cp (compiler-state-typedefs *compiler-state*) vname vtype)))
               (is-fn
                (when vname
                  (push (list :extern vname fp vtype vp)
@@ -1442,40 +1492,6 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
           (cp-expect-op cp ";")
           (return)))
       `(:stmt-list ,@(nreverse stmts)))))
-
-(defun parse-switch-body (cp)
-  "Parse switch `{ case V: ... default: ... }` into list of (val-or-:default . stmts)."
-  (cp-expect-op cp "{")
-  (let ((cases '())
-        (cur-key nil)
-        (cur-stmts '()))
-    (flet ((flush-case ()
-             (when cur-key
-               (push (cons cur-key (nreverse cur-stmts)) cases)
-               (setf cur-key nil cur-stmts '()))))
-      (loop until (or (cp-eof-p cp) (cp-eat-op cp "}"))
-            do (cond
-                 ((cp-is-ident cp "case")
-                  (flush-case)
-                  (cp-next cp)
-                  (let ((v (parse-const-expr cp)))
-                    (cp-expect-op cp ":")
-                    (setf cur-key v cur-stmts '())))
-                 ((cp-is-ident cp "default")
-                  (flush-case)
-                  (cp-next cp)
-                  (cp-expect-op cp ":")
-                  (setf cur-key :default cur-stmts '()))
-                 (t
-                  (let ((s (parse-statement cp)))
-                    (when cur-key
-                      (cond
-                        ((null s) nil)
-                        ((and (consp s) (eq (car s) :stmt-list))
-                         (dolist (sub (cdr s)) (push sub cur-stmts)))
-                        (t (push s cur-stmts))))))))
-      (flush-case))
-    (nreverse cases)))
 
 (defun wrap-stmt-list (s)
   (cond
@@ -1540,7 +1556,26 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
      (cp-expect-op cp "(")
      (let ((expr (parse-expr cp)))
        (cp-expect-op cp ")")
-       `(:switch ,expr ,(parse-switch-body cp))))
+       `(:switch ,expr ,(wrap-stmt-list (parse-statement cp)))))
+    ((cp-is-ident cp "case")
+     (cp-next cp)
+     (let ((v (parse-const-expr cp)))
+       (cp-expect-op cp ":")
+       (let ((after (unless (or (cp-eof-p cp) (cp-is-op cp "}"))
+                      (parse-statement cp))))
+         `(:stmt-list (:case ,v)
+                      ,@(if (and (consp after) (eq (car after) :stmt-list))
+                            (cdr after)
+                            (when after (list after)))))))
+    ((and (cp-is-ident cp "default") (cp-is-op cp ":" 1))
+     (cp-next cp)
+     (cp-next cp) ; eat ':'
+     (let ((after (unless (or (cp-eof-p cp) (cp-is-op cp "}"))
+                    (parse-statement cp))))
+       `(:stmt-list (:default)
+                    ,@(if (and (consp after) (eq (car after) :stmt-list))
+                          (cdr after)
+                          (when after (list after))))))
     ((cp-is-ident cp "break")
      (cp-next cp) (cp-expect-op cp ";") '(:break))
     ((cp-is-ident cp "continue")
@@ -1590,7 +1625,7 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
     ((or (cp-is-ident cp "_Static_assert") (cp-is-ident cp "static_assert"))
      (parse-static-assert cp))
     (t
-     (multiple-value-bind (base-ty static-p extern-p typedef-p _pk)
+     (multiple-value-bind (base-ty static-p extern-p typedef-p _pk inline-p)
          (parse-decl-specifiers cp)
        (declare (ignore _pk))
        (when (cp-eat-op cp ";")
@@ -1611,12 +1646,13 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                 (dolist (pm fn-params)
                   (setf (gethash (car pm) pframe) (cdr pm)))
                 (push pframe (cparser-local-types-stack cp)))
-              (let ((body (parse-block-stmts cp)))
+              (let ((body (parse-block-stmts cp))
+                    (eff-static-p (or static-p (and inline-p (not extern-p)))))
                 (pop (cparser-local-types-stack cp))
                 (setf (cparser-cur-fn-name cp) nil)
                 (setf (gethash name (compiler-state-fn-sigs *compiler-state*))
                       (list fn-params ty variadic-p))
-                (push (list :fn name fn-params ty body static-p variadic-p)
+                (push (list :fn name fn-params ty body eff-static-p variadic-p)
                       (cparser-fns-emitted cp)))
               (return))
              ;; Function prototype / extern declaration

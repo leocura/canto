@@ -41,6 +41,7 @@
            #:compile-mini-ast
            #:*allow-c-goto*
            #:*meter-mode*
+           #:*pic-mode*
            #:*canto-mini-as-library*
            #:mini-payload-p
            #:mini-payload-asm-text
@@ -62,6 +63,9 @@
 
 (defvar *meter-mode* :strict
   "Prosodic emission mode: :STRICT emits full %r11d metrical padding; :SOFT keeps DAG scheduling, Stage 1 verification, and Stage 5 D12 attestation while eliding %r11d pad ops in x86-64 emission.")
+
+(defvar *pic-mode* nil
+  "When T, emits position-independent code (-fPIC): GOT loads (G@GOTPCREL(%rip)) for non-static globals and @PLT for non-static/extern calls.")
 
 (defvar *canto-mini-as-library* nil
   "When T, suppresses auto-running (main) when canto-mini.lisp is loaded as a library.")
@@ -963,7 +967,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
     ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt :neg :fneg :bitnot :bswap64
       :add :sub :fadd :fsub :and :or :xor :shl :shr :rol :cmp :fcmp :pad-alu) 0)
     ((:load-idx :store-idx :load-off :store-off :load-global :store-global :memcpy :memzero
-      :mul :div :mod :fmul :fdiv :call :call-indirect :va-start :va-arg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
+      :mul :div :mod :fmul :fdiv :call :call-indirect :va-start :va-arg :va-arg-agg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
 
 (defun op-pir-mnemonic (kind)
   (ecase kind
@@ -972,7 +976,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
     ((:add :fadd) "add") ((:sub :fsub) "sub") ((:mul :fmul) "mul") ((:div :fdiv) "div") (:mod "mod")
     (:and "and") (:or  "or")  (:xor "xor") (:shl "shl") (:shr "shr") (:rol "rol")
     ((:cmp :fcmp) "cmp")
-    ((:load-idx :load-off :load-global :va-arg) "load")
+    ((:load-idx :load-off :load-global :va-arg :va-arg-agg) "load")
     ((:store-idx :store-off :store-global :memcpy :memzero :va-start) "store")
     ((:call :call-indirect) "call")
     (:pad-alu "xor") (:pad-mem-mid "mul") (:pad-mem-rhyme "mul")
@@ -998,7 +1002,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
          (regs (collect-regs-in-list args))
          (base (case kind
                  ((:load-idx :load-off :load-global :call :call-indirect :va-start :va-arg) (cons :mem regs))
-                 ((:store-idx :store-off :store-global :memcpy :memzero)
+                 ((:store-idx :store-off :store-global :memcpy :memzero :va-arg-agg)
                   (cons :mem (if (reg-operand-p dst) (cons dst regs) regs)))
                  (otherwise regs))))
     (if (and (not (member :mem base :test #'eq))
@@ -1012,7 +1016,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
         (dst  (third op)))
     (case kind
       ((:store-idx :store-off :store-global :memcpy :memzero) (list :mem))
-      ((:call :call-indirect :va-start :va-arg) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
+      ((:call :call-indirect :va-start :va-arg :va-arg-agg) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
       (otherwise (cond
                    ((local-var-reg-p dst) (list :mem dst))
                    ((reg-operand-p dst)   (list dst))
@@ -1136,6 +1140,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
   (blocks '())
   (loop-stack '())  ; list of (continue-label . break-label)
   (break-stack '()) ; list of break-label (for both loops and switch)
+  (switch-stack '()) ; list of (case-ht . def-label) for enclosing switches
   cur-label
   cur-ops)
 
@@ -1264,7 +1269,11 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
       (t-ternary
        (let ((tt (infer-expr-type cb (third expr)))
              (et (infer-expr-type cb (fourth expr))))
-         (if (type-ptr-p tt) tt (promote-binop-type tt et))))
+         (cond
+           ((or (equal tt '(:void)) (equal et '(:void))) '(:void))
+           ((type-ptr-p tt) tt)
+           ((type-ptr-p et) et)
+           (t (promote-binop-type tt et)))))
       (t-comma
        (infer-expr-type cb (third expr)))
       (t-unary
@@ -1955,11 +1964,20 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
          res))
       (t-va-arg
        (let* ((vty    (second expr))
-              (ap-reg (lower-expr-to-cfg cb (third expr)))
-              (fp-p   (if (type-float-p vty) 1 0))
-              (dst    (cb-fresh-temp cb)))
-         (cb-emit cb `(cfg-op :va-arg ,dst ,ap-reg ,fp-p))
-         dst))
+              (ap-reg (lower-expr-to-cfg cb (third expr))))
+         (if (type-aggregate-p vty)
+             (let* ((sz      (max 1 (type-size vty st)))
+                    (alloc   (* 8 (ceiling sz 8)))
+                    (classes (classify-sysv-aggregate vty st))
+                    (dst     (cb-fresh-temp cb)))
+               (push (cons dst alloc) (cfg-builder-regions cb))
+               (cb-emit cb `(cfg-op :lea-local ,dst ,dst))
+               (cb-emit cb `(cfg-op :va-arg-agg ,dst ,ap-reg ,sz ,classes))
+               dst)
+             (let ((fp-p (if (type-float-p vty) 1 0))
+                   (dst  (cb-fresh-temp cb)))
+               (cb-emit cb `(cfg-op :va-arg ,dst ,ap-reg ,fp-p))
+               dst))))
       (t-call-indirect
        (let* ((fptr-reg (lower-expr-to-cfg cb (second expr)))
               (fty      (infer-expr-type cb (second expr)))
@@ -2037,23 +2055,38 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
        (let* ((res      (cb-fresh-temp cb))
               (tt       (infer-expr-type cb (third expr)))
               (et       (infer-expr-type cb (fourth expr)))
-              (res-ty   (if (type-ptr-p tt) tt (promote-binop-type tt et)))
+              (void-p   (or (equal tt '(:void)) (equal et '(:void))))
+              (res-ty   (cond
+                          (void-p '(:void))
+                          ((type-ptr-p tt) tt)
+                          ((type-ptr-p et) et)
+                          (t (promote-binop-type tt et))))
               (then-lbl (cb-fresh-label cb "tern_t"))
               (else-lbl (cb-fresh-label cb "tern_e"))
               (end-lbl  (cb-fresh-label cb "tern_end"))
               (cond-reg (lower-cond-to-cfg cb (second expr))))
          (cb-finish-block cb `(cfg-br ,cond-reg ,then-lbl ,else-lbl))
          (cb-start-block cb then-lbl)
-         (let* ((treg (lower-expr-to-cfg cb (third expr)))
-                (tc   (emit-coerce-val cb treg tt res-ty)))
-           (cb-emit cb `(cfg-op :mov ,res ,tc))
-           (cb-finish-block cb `(cfg-jmp ,end-lbl)))
+         (if void-p
+             (progn
+               (lower-expr-to-cfg cb (third expr))
+               (cb-finish-block cb `(cfg-jmp ,end-lbl)))
+             (let* ((treg (lower-expr-to-cfg cb (third expr)))
+                    (tc   (emit-coerce-val cb treg tt res-ty)))
+               (cb-emit cb `(cfg-op :mov ,res ,tc))
+               (cb-finish-block cb `(cfg-jmp ,end-lbl))))
          (cb-start-block cb else-lbl)
-         (let* ((ereg (lower-expr-to-cfg cb (fourth expr)))
-                (ec   (emit-coerce-val cb ereg et res-ty)))
-           (cb-emit cb `(cfg-op :mov ,res ,ec))
-           (cb-finish-block cb `(cfg-jmp ,end-lbl)))
+         (if void-p
+             (progn
+               (lower-expr-to-cfg cb (fourth expr))
+               (cb-finish-block cb `(cfg-jmp ,end-lbl)))
+             (let* ((ereg (lower-expr-to-cfg cb (fourth expr)))
+                    (ec   (emit-coerce-val cb ereg et res-ty)))
+               (cb-emit cb `(cfg-op :mov ,res ,ec))
+               (cb-finish-block cb `(cfg-jmp ,end-lbl))))
          (cb-start-block cb end-lbl)
+         (when void-p
+           (cb-emit cb `(cfg-op :mov ,res 0)))
          res))
       (t-comma
        (lower-expr-to-cfg cb (second expr))
@@ -2289,20 +2322,138 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                           (+ base-off (third f)) (fifth f) (sixth f))
                   (incf pos)))))))))))
 
+(defun stmt-has-entry-label-p (stmt)
+  "Return T if STMT is or contains a t-label, t-case, or t-default (not crossing nested t-switch for case/default)."
+  (case (car stmt)
+    ((t-label t-case t-default) t)
+    (t-block (some #'stmt-has-entry-label-p (second stmt)))
+    (t-if    (or (some #'stmt-has-entry-label-p (third stmt))
+                 (some #'stmt-has-entry-label-p (fourth stmt))))
+    (t-while (some #'stmt-has-entry-label-p (third stmt)))
+    (t-for   (some #'stmt-has-entry-label-p (fifth stmt)))
+    (t-do-while (some #'stmt-has-entry-label-p (second stmt)))
+    (t-switch (some (lambda (s)
+                      (and (not (member (car s) '(t-case t-default) :test #'eq))
+                           (stmt-has-entry-label-p s)))
+                    (third stmt)))
+    (otherwise nil)))
+
+(defun collect-switch-cases (cb stmts)
+  "Walk STMTS (stopping at nested t-switch) to collect all t-case/t-default targets.
+Returns (values case-list case-ht def-lbl)."
+  (let ((case-list '())
+        (case-ht   (make-hash-table :test #'eql))
+        (def-lbl   nil))
+    (labels ((walk (ss)
+               (dolist (st ss)
+                 (case (car st)
+                   (t-case
+                    (let ((v (second st)))
+                      (unless (gethash v case-ht)
+                        (let ((lbl (cb-fresh-label cb "sw_case")))
+                          (setf (gethash v case-ht) lbl)
+                          (push (cons v lbl) case-list)))))
+                   (t-default
+                    (unless def-lbl
+                      (setf def-lbl (cb-fresh-label cb "sw_def"))))
+                   (t-block    (walk (second st)))
+                   (t-if       (walk (third st)) (walk (fourth st)))
+                   (t-while    (walk (third st)))
+                   (t-for      (walk (fifth st)))
+                   (t-do-while (walk (second st)))
+                   (t-switch   nil)))))
+      (walk stmts))
+    (values (nreverse case-list) case-ht def-lbl)))
+
+(defun emit-switch-dispatch (cb val-reg sw-w sw-sgn case-list def-lbl)
+  "Emit O(N) linear dispatch for <=6 cases or O(log N) binary-search dispatch for >6 cases."
+  (cond
+    ((null case-list)
+     (cb-finish-block cb `(cfg-jmp ,def-lbl)))
+    ((<= (length case-list) 6)
+     (loop for (cval . clbl) in case-list
+           for rest on case-list
+           for next-lbl = (if (cdr rest) (cb-fresh-label cb "sw_chk") def-lbl)
+           do (let ((cmp-reg (cb-fresh-temp cb)))
+                (cb-emit cb `(cfg-op :cmp ,cmp-reg :eq ,val-reg ,cval ,sw-w ,sw-sgn))
+                (cb-finish-block cb `(cfg-br ,cmp-reg ,clbl ,next-lbl)))
+              (when (cdr rest)
+                (cb-start-block cb next-lbl))))
+    (t
+     (let* ((mask (if (= sw-w 8) #xFFFFFFFFFFFFFFFF #xFFFFFFFF))
+            (key-fn (if (= sw-sgn 1)
+                        #'car
+                        (lambda (p) (logand (car p) mask))))
+            (sorted (coerce (sort (copy-list case-list) #'< :key key-fn) 'vector)))
+       (labels ((emit-bs (lo hi)
+                  (cond
+                    ((> lo hi)
+                     (cb-finish-block cb `(cfg-jmp ,def-lbl)))
+                    ((= lo hi)
+                     (let* ((entry (aref sorted lo))
+                            (cmp-reg (cb-fresh-temp cb)))
+                       (cb-emit cb `(cfg-op :cmp ,cmp-reg :eq ,val-reg ,(car entry) ,sw-w ,sw-sgn))
+                       (cb-finish-block cb `(cfg-br ,cmp-reg ,(cdr entry) ,def-lbl))))
+                    (t
+                     (let* ((mid (floor (+ lo hi) 2))
+                            (entry (aref sorted mid))
+                            (mval (car entry))
+                            (mlbl (cdr entry))
+                            (neq-lbl (cb-fresh-label cb "sw_ne"))
+                            (cmp-eq (cb-fresh-temp cb)))
+                       (cb-emit cb `(cfg-op :cmp ,cmp-eq :eq ,val-reg ,mval ,sw-w ,sw-sgn))
+                       (cb-finish-block cb `(cfg-br ,cmp-eq ,mlbl ,neq-lbl))
+                       (cb-start-block cb neq-lbl)
+                       (cond
+                         ((= lo mid)
+                          (emit-bs (1+ mid) hi))
+                         ((= mid hi)
+                          (emit-bs lo (1- mid)))
+                         (t
+                          (let ((lt-lbl (cb-fresh-label cb "sw_lt"))
+                                (gt-lbl (cb-fresh-label cb "sw_gt"))
+                                (cmp-lt (cb-fresh-temp cb)))
+                            (cb-emit cb `(cfg-op :cmp ,cmp-lt :lt ,val-reg ,mval ,sw-w ,sw-sgn))
+                            (cb-finish-block cb `(cfg-br ,cmp-lt ,lt-lbl ,gt-lbl))
+                            (cb-start-block cb lt-lbl)
+                            (emit-bs lo (1- mid))
+                            (cb-start-block cb gt-lbl)
+                            (emit-bs (1+ mid) hi)))))))))
+         (emit-bs 0 (1- (length sorted))))))))
+
 (defun lower-stmts-to-cfg (cb stmts)
   (let* ((me (cfg-builder-env cb))
          (st (mod-env-structs me)))
     (dolist (stmt stmts)
-      ;; Allow labels to start a new reachable block even after a return/break/goto!
-      (when (eq (car stmt) 't-label)
-        (let ((lbl (format nil "clbl_~A" (second stmt))))
-          (when (cfg-builder-cur-label cb)
-            (cb-finish-block cb `(cfg-jmp ,lbl)))
-          (cb-start-block cb lbl)))
-      (unless (or (cfg-builder-cur-label cb) (eq (car stmt) 't-label))
-        (return))
-      (ecase (car stmt)
-        (t-label nil)
+      ;; Allow labels/cases/defaults to start a new reachable block even after a return/break/goto!
+      (cond
+        ((eq (car stmt) 't-label)
+         (let ((lbl (format nil "clbl_~A" (second stmt))))
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,lbl)))
+           (cb-start-block cb lbl)))
+        ((eq (car stmt) 't-case)
+         (let* ((top (first (cfg-builder-switch-stack cb)))
+                (lbl (and top (gethash (second stmt) (car top)))))
+           (unless lbl (error "MiniCFG: 'case' outside of switch in ~A" (cfg-builder-fn-name cb)))
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,lbl)))
+           (cb-start-block cb lbl)))
+        ((eq (car stmt) 't-default)
+         (let* ((top (first (cfg-builder-switch-stack cb)))
+                (lbl (and top (cdr top))))
+           (unless lbl (error "MiniCFG: 'default' outside of switch in ~A" (cfg-builder-fn-name cb)))
+           (when (cfg-builder-cur-label cb)
+             (cb-finish-block cb `(cfg-jmp ,lbl)))
+           (cb-start-block cb lbl)))
+        ((and (null (cfg-builder-cur-label cb))
+              (or (eq (car stmt) 't-let)
+                  (stmt-has-entry-label-p stmt)))
+         ;; Unreachable declaration or compound stmt containing case/default/label: open dead block so lowering proceeds
+         (cb-start-block cb (cb-fresh-label cb "dead"))))
+      (when (cfg-builder-cur-label cb)
+        (ecase (car stmt)
+          ((t-label t-case t-default) nil)
         (t-c-goto
          (let ((lbl (format nil "clbl_~A" (second stmt))))
            (cb-finish-block cb `(cfg-jmp ,lbl))))
@@ -2452,46 +2603,31 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
              (cb-finish-block cb `(cfg-br ,cond-reg ,body-lbl ,exit-lbl)))
            (cb-start-block cb exit-lbl)))
         (t-switch
-         ;; cases: list of (case-val-or-:default . stmts)
-         (let* ((val-reg  (lower-expr-to-cfg cb (second stmt)))
-                (cases    (third stmt))
-                (exit-lbl (cb-fresh-label cb "sw_done"))
-                (case-lbls (loop for c in cases
-                                 collect (cb-fresh-label cb (if (eq (car c) :default) "sw_def" "sw_case"))))
-                (def-lbl  (or (loop for c in cases for l in case-lbls
-                                    when (eq (car c) :default) return l)
-                              exit-lbl)))
-           ;; Emit dispatch chain
-           (let ((non-def (loop for c in cases for l in case-lbls
-                                unless (eq (car c) :default) collect (cons (car c) l))))
-             (if (null non-def)
-                 (cb-finish-block cb `(cfg-jmp ,def-lbl))
-                 (loop for (cval . clbl) in non-def
-                       for rest on non-def
-                       for next-lbl = (if (cdr rest) (cb-fresh-label cb "sw_chk") def-lbl)
-                       do (let* ((sw-ty   (infer-expr-type cb (second stmt)))
-                                 (sw-w    (if (or (type-64-p sw-ty)
-                                                  (and (integerp cval)
-                                                       (or (> cval #x7FFFFFFF) (< cval (- #x80000000)))))
-                                              8 4))
-                                 (sw-sgn  (if (type-signed-p sw-ty) 1 0))
-                                 (cmp-reg (cb-fresh-temp cb)))
-                            (cb-emit cb `(cfg-op :cmp ,cmp-reg :eq ,val-reg ,cval ,sw-w ,sw-sgn))
-                            (cb-finish-block cb `(cfg-br ,cmp-reg ,clbl ,next-lbl)))
-                          (when (cdr rest)
-                            (cb-start-block cb next-lbl)))))
-           ;; Emit case bodies with fallthrough to next case block
-           (push exit-lbl (cfg-builder-break-stack cb))
-           (loop for c in cases
-                 for l in case-lbls
-                 for rest-lbls on case-lbls
-                 for fall-lbl = (or (second rest-lbls) exit-lbl)
-                 do (cb-start-block cb l)
-                    (lower-stmts-to-cfg cb (cdr c))
-                    (when (cfg-builder-cur-label cb)
-                      (cb-finish-block cb `(cfg-jmp ,fall-lbl))))
-           (pop (cfg-builder-break-stack cb))
-           (cb-start-block cb exit-lbl)))))))
+         (let* ((sw-expr  (second stmt))
+                (sw-ty    (infer-expr-type cb sw-expr))
+                (val-reg  (lower-expr-to-cfg cb sw-expr))
+                (body     (third stmt))
+                (exit-lbl (cb-fresh-label cb "sw_done")))
+           (multiple-value-bind (case-list case-ht raw-def-lbl)
+               (collect-switch-cases cb body)
+             (let* ((def-lbl (or raw-def-lbl exit-lbl))
+                    (sw-w    (if (or (type-64-p sw-ty)
+                                     (some (lambda (p)
+                                             (and (integerp (car p))
+                                                  (or (> (car p) #x7FFFFFFF)
+                                                      (< (car p) (- #x80000000)))))
+                                           case-list))
+                                 8 4))
+                    (sw-sgn  (if (type-signed-p sw-ty) 1 0)))
+               (emit-switch-dispatch cb val-reg sw-w sw-sgn case-list def-lbl)
+               (push (cons case-ht raw-def-lbl) (cfg-builder-switch-stack cb))
+               (push exit-lbl (cfg-builder-break-stack cb))
+               (lower-stmts-to-cfg cb body)
+               (pop (cfg-builder-break-stack cb))
+               (pop (cfg-builder-switch-stack cb))
+               (when (cfg-builder-cur-label cb)
+                 (cb-finish-block cb `(cfg-jmp ,exit-lbl)))
+               (cb-start-block cb exit-lbl))))))))))
 
 (defun lower-fn-to-cfg (tfn me)
   (let* ((name     (second tfn))
@@ -2592,6 +2728,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
          (:call-indirect (format nil "call ~A, ~A" dst (first args)))
          (:va-start      (format nil "store ~A, [~A]" dst (first args)))
          (:va-arg        (format nil "load ~A, [~A]" dst (first args)))
+         (:va-arg-agg    (format nil "load ~A, [~A]" dst (first args)))
          (otherwise      (format nil "~A ~A, ~A, ~A"
                                  (op-pir-mnemonic kind) dst (first args) (second args))))))
     (sched-term
@@ -2853,8 +2990,9 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                         (static-p (fifth g)))
                    (unless static-p
                      (format dout ".globl ~A~%" gname))
-                   (format dout ".p2align 3~%~A:~%" gname)
-                   (emit-global-data-item dout gty ginit me)))
+                   (format dout ".type ~A, @object~%.p2align 3~%~A:~%" gname gname)
+                   (emit-global-data-item dout gty ginit me)
+                   (format dout ".size ~A, .-~A~%" gname gname)))
                (terpri dout)))))
     (with-output-to-string (out)
       (format out "# CANTO Verified Rhyming x86-64 Assembly (PIE-Safe SysV AMD64 ABI)~%")
@@ -2893,7 +3031,8 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                  (static-p (fifth g)))
             (unless static-p
               (format out ".globl ~A~%" gname))
-            (format out ".p2align 4~%~A:~%    .zero ~D~%" gname gsz)))
+            (format out ".type ~A, @object~%.p2align 4~%~A:~%    .zero ~D~%.size ~A, ~D~%"
+                    gname gname gsz gname gsz)))
         (terpri out))
       ;; 3. .text functions
       (format out ".text~%~%")
@@ -2942,7 +3081,16 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                 (incf next-off 8)
                                 (- next-off)))
                  (frame-bytes (align-up (max 16 next-off) 16)))
-            (labels ((slot-ref (reg)
+            (labels ((pic-got-sym-p (gname)
+                       (let ((ginfo (gethash gname (mod-env-globals me))))
+                         (or (null ginfo)
+                             (fifth ginfo)
+                             (and *pic-mode* (not (fourth ginfo))))))
+                     (pic-got-fn-p (fname)
+                       (and *pic-mode*
+                            (let ((finfo (gethash fname (mod-env-fns me))))
+                              (or (null finfo) (third finfo) (not (fifth finfo))))))
+                     (slot-ref (reg)
                        (let ((off (gethash reg slots)))
                          (unless off (error "Unallocated register slot: ~A" reg))
                          (format nil "~D(%rbp)" off)))
@@ -3230,10 +3378,14 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                   (format out "    leaq ~D(%rbp), %rax~%" reg-off)
                                   (format out "    movq %rax, ~A~%" (slot-ref dst))))
                                (:lea-global
-                                (format out "    leaq ~A(%rip), %rax~%" (first args))
+                                (if (pic-got-sym-p (first args))
+                                    (format out "    movq ~A@GOTPCREL(%rip), %rax~%" (first args))
+                                    (format out "    leaq ~A(%rip), %rax~%" (first args)))
                                 (format out "    movq %rax, ~A~%" (slot-ref dst)))
                                (:lea-fn
-                                (format out "    leaq ~A(%rip), %rax~%" (first args))
+                                (if (pic-got-fn-p (first args))
+                                    (format out "    movq ~A@GOTPCREL(%rip), %rax~%" (first args))
+                                    (format out "    leaq ~A(%rip), %rax~%" (first args)))
                                 (format out "    movq %rax, ~A~%" (slot-ref dst)))
                                (:lea-str
                                 (format out "    leaq ~A(%rip), %rax~%" (first args))
@@ -3575,10 +3727,18 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                   (emit-mem-store dst (format nil "~D(%rax)" off) w)))
                                (:load-global
                                 (let ((gname (first args)) (w (second args)) (sgn (third args)))
-                                  (emit-mem-load (format nil "~A(%rip)" gname) w sgn dst)))
+                                  (if (pic-got-sym-p gname)
+                                      (progn
+                                        (format out "    movq ~A@GOTPCREL(%rip), %r10~%" gname)
+                                        (emit-mem-load "0(%r10)" w sgn dst))
+                                      (emit-mem-load (format nil "~A(%rip)" gname) w sgn dst))))
                                (:store-global
                                 (let ((gname (first args)) (w (second args)))
-                                  (emit-mem-store dst (format nil "~A(%rip)" gname) w)))
+                                  (if (pic-got-sym-p gname)
+                                      (progn
+                                        (format out "    movq ~A@GOTPCREL(%rip), %r10~%" gname)
+                                        (emit-mem-store dst "0(%r10)" w))
+                                      (emit-mem-store dst (format nil "~A(%rip)" gname) w))))
                                (:memcpy
                                 (let ((src-reg (first args)) (nbytes (second args)))
                                   (format out "    movq ~A, %rdi~%    movq ~A, %rsi~%    movq $~D, %rcx~%    rep movsb~%"
@@ -3600,7 +3760,8 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                        (if (zerop n-xmm)
                                            (format out "    xorl %eax, %eax~%")
                                            (format out "    movl $~D, %eax~%" n-xmm)))
-                                     (format out "    call ~A~A~%" callee (if (= ext-p 1) "@PLT" ""))))
+                                     (format out "    call ~A~A~%" callee
+                                             (if (or (= ext-p 1) (pic-got-fn-p callee)) "@PLT" ""))))
                                   (cond
                                     ((eq ret-cls :sret)
                                      (format out "    movq %rax, ~A~%" (slot-ref dst)))
@@ -3689,6 +3850,59 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                         (format out "    movq %rax, 8(%rcx)~%")
                                         (format out ".L_va_done_~A_~D:~%" fn-name id)
                                         (format out "    movq %rdx, ~A~%" (slot-ref dst))))))
+                               (:va-arg-agg
+                                (let* ((ap-reg   (first args))
+                                       (sz       (second args))
+                                       (classes  (third args))
+                                       (aligned  (* 8 (ceiling sz 8)))
+                                       (need-gp  (count :integer classes))
+                                       (need-fp  (count :sse classes))
+                                       (id       (incf va-lbl-idx)))
+                                  (format out "    movq ~A, %rcx~%" (slot-ref ap-reg))
+                                  (if (or (equal classes '(:memory)) (> sz 16))
+                                      (progn
+                                        (format out "    movq 8(%rcx), %rsi~%")
+                                        (format out "    leaq ~D(%rsi), %rax~%" aligned)
+                                        (format out "    movq %rax, 8(%rcx)~%")
+                                        (format out "    movq ~A, %rdi~%" (slot-ref dst))
+                                        (format out "    movq $~D, %rcx~%" sz)
+                                        (format out "    rep movsb~%"))
+                                      (progn
+                                        (when (> need-gp 0)
+                                          (format out "    cmpl $~D, 0(%rcx)~%" (- 48 (* 8 need-gp)))
+                                          (format out "    ja .L_va_ovf_~A_~D~%" fn-name id))
+                                        (when (> need-fp 0)
+                                          (format out "    cmpl $~D, 4(%rcx)~%" (- 176 (* 16 need-fp)))
+                                          (format out "    ja .L_va_ovf_~A_~D~%" fn-name id))
+                                        (format out "    movq ~A, %r10~%" (slot-ref dst))
+                                        (format out "    movq 16(%rcx), %r8~%")
+                                        (loop for cls in classes
+                                              for wi from 0
+                                              for boff = (* 8 wi)
+                                              do (if (eq cls :sse)
+                                                     (progn
+                                                       (format out "    movl 4(%rcx), %eax~%")
+                                                       (format out "    ~A (%r8,%rax,1), %xmm0~%"
+                                                               (if (<= (- sz boff) 4) "movss" "movsd"))
+                                                       (format out "    ~A %xmm0, ~D(%r10)~%"
+                                                               (if (<= (- sz boff) 4) "movss" "movsd") boff)
+                                                       (format out "    addl $16, %eax~%")
+                                                       (format out "    movl %eax, 4(%rcx)~%"))
+                                                     (progn
+                                                       (format out "    movl 0(%rcx), %eax~%")
+                                                       (format out "    movq (%r8,%rax,1), %rdx~%")
+                                                       (format out "    movq %rdx, ~D(%r10)~%" boff)
+                                                       (format out "    addl $8, %eax~%")
+                                                       (format out "    movl %eax, 0(%rcx)~%"))))
+                                        (format out "    jmp .L_va_done_~A_~D~%" fn-name id)
+                                        (format out ".L_va_ovf_~A_~D:~%" fn-name id)
+                                        (format out "    movq 8(%rcx), %rsi~%")
+                                        (format out "    leaq ~D(%rsi), %rax~%" aligned)
+                                        (format out "    movq %rax, 8(%rcx)~%")
+                                        (format out "    movq ~A, %rdi~%" (slot-ref dst))
+                                        (format out "    movq $~D, %rcx~%" sz)
+                                        (format out "    rep movsb~%")
+                                        (format out ".L_va_done_~A_~D:~%" fn-name id)))))
                                (:call-indirect
                                 (let ((fptr-reg  (first args))
                                       (arg-specs (second args))
@@ -3853,9 +4067,9 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
               (mini-do-while  `(t-do-while ,(rewrite-surface-stmts (second st))
                                            ,(rewrite-surface-expr (third st))))
               (mini-switch    `(t-switch ,(rewrite-surface-expr (second st))
-                                         ,(mapcar (lambda (c)
-                                                    (cons (car c) (rewrite-surface-stmts (cdr c))))
-                                                  (third st))))
+                                         ,(rewrite-surface-stmts (third st))))
+              (mini-case      `(t-case ,(second st)))
+              (mini-default   '(t-default))
               (mini-label     `(t-label ,(second st)))
               (mini-c-goto    `(t-c-goto ,(second st)))
               (mini-break     '(t-break))
@@ -3948,8 +4162,8 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
          (setf errors (check-scope-expr (third st) cur-scope globals fns fn-name errors)))
         (mini-switch
          (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors))
-         (dolist (c (third st))
-           (setf errors (check-scope-stmts (cdr c) cur-scope globals fns fn-name errors))))
+         (setf errors (check-scope-stmts (third st) cur-scope globals fns fn-name errors)))
+        ((mini-case mini-default) nil)
         (mini-c-goto
          (unless *allow-c-goto*
            (push (format nil "[ERROR] E0501 (TowerLeakage): Legacy C goto '~A' in ~A requires --allow-c-goto."
@@ -4109,7 +4323,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
   (:extends MiniCFG)
   (:prosody :syllabic-count)
   (:syntax (+ typed-mini-module typed-struct typed-union typed-extern typed-global typed-fn
-              t-let t-set t-expr-stmt t-block t-if t-while t-for t-do-while t-switch
+              t-let t-set t-expr-stmt t-block t-if t-while t-for t-do-while t-switch t-case t-default
               t-label t-c-goto t-break t-continue t-return
               t-binop t-land t-lor t-ternary t-comma t-unary t-pre-inc t-post-inc
               t-assign t-compound-assign t-cast t-init-list
@@ -4153,7 +4367,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
   (:prosody :free-verse)
   (:syntax (+ mini-module mini-struct mini-union mini-extern mini-global mini-fn
               mini-let mini-set mini-expr-stmt mini-block mini-if mini-while mini-for
-              mini-do-while mini-switch mini-label mini-c-goto mini-break mini-continue
+              mini-do-while mini-switch mini-case mini-default mini-label mini-c-goto mini-break mini-continue
               mini-return mini-binop mini-land mini-lor mini-ternary mini-comma mini-unary
               mini-pre-inc mini-post-inc mini-assign mini-compound-assign mini-cast mini-init-list
               mini-desig-field mini-desig-idx mini-desig-path mini-compound-lit

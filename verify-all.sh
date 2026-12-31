@@ -305,6 +305,243 @@ EOF
         echo "FAIL: unsupported __builtin_clz was not rejected" >&2; exit 1
     fi
     echo "PASS: Loud diagnostics rejected _Static_assert(0), inline __asm__, and unsupported __builtin_clz"
+
+    # Phase 2 verification: __func__, void ternary, block-scoped typedef/enum/struct,
+    # inline multi-TU linkage, general switch (Duff's device + nested if + 20-case binary search),
+    # struct va_arg (GP, SSE, 4B float, mixed GP+SSE, 24B memory, register-overflow)
+    cat > "$TMP_DIR/p2_inline.h" << 'EOF'
+#ifndef P2_INLINE_H
+#define P2_INLINE_H
+inline int p2_double_add(int a, int b) { return (a + b) * 2; }
+static inline int p2_square(int x) { return x * x; }
+#endif
+EOF
+    cat > "$TMP_DIR/p2_tu2.c" << 'EOF'
+#include "p2_inline.h"
+int p2_tu2_call(int x) { return p2_double_add(x, 3) + p2_square(x); }
+EOF
+    cat > "$TMP_DIR/p2_main.c" << 'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include "p2_inline.h"
+
+extern int p2_tu2_call(int x);
+
+static int g_a = 0, g_b = 0;
+static void inc_a(void) { g_a += 10; }
+static void inc_b(void) { g_b += 20; }
+
+static const char *check_func_name(void) {
+    return __func__;
+}
+
+/* Duff's device + nested if-case */
+static void duff_copy(char *to, const char *from, int count) {
+    int n = (count + 3) / 4;
+    switch (count % 4) {
+    case 0: do { *to++ = *from++;
+    case 3:      *to++ = *from++;
+    case 2:      *to++ = *from++;
+    case 1:      *to++ = *from++;
+            } while (--n > 0);
+    }
+}
+
+static int nested_if_switch(int x) {
+    int r = 0;
+    switch (x) {
+    case 1:
+        r = 10;
+        if (0) {
+        case 2:
+            r = 20;
+        }
+        break;
+    default:
+        r = -1;
+        break;
+    }
+    return r;
+}
+
+/* 20-case switch exercising O(log N) binary-search dispatch */
+static int big_switch(int x) {
+    switch (x) {
+    case -100: return 1;
+    case -50:  return 2;
+    case -10:  return 3;
+    case -1:   return 4;
+    case 0:    return 5;
+    case 1:    return 6;
+    case 2:    return 7;
+    case 3:    return 8;
+    case 4:    return 9;
+    case 5:    return 10;
+    case 10:   return 11;
+    case 20:   return 12;
+    case 30:   return 13;
+    case 40:   return 14;
+    case 50:   return 15;
+    case 60:   return 16;
+    case 70:   return 17;
+    case 80:   return 18;
+    case 90:   return 19;
+    case 100:  return 20;
+    default:   return -99;
+    }
+}
+
+/* Struct va_arg types */
+struct VGP  { int a; int b; };
+struct VSSE { float x; float y; };
+struct VF1  { float f; };
+struct VMIX { long k; double d; };
+struct VMEM { long a; long b; long c; };
+
+static int va_struct_check(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    struct VGP  s1 = va_arg(ap, struct VGP);
+    struct VSSE s2 = va_arg(ap, struct VSSE);
+    struct VF1  s3 = va_arg(ap, struct VF1);
+    struct VMIX s4 = va_arg(ap, struct VMIX);
+    struct VMEM s5 = va_arg(ap, struct VMEM);
+    va_end(ap);
+    if (s1.a != 11 || s1.b != 22) return 1;
+    if (s2.x != 1.5f || s2.y != 2.5f) return 2;
+    if (s3.f != 3.25f) return 3;
+    if (s4.k != 777L || s4.d != 4.5) return 4;
+    if (s5.a != 100L || s5.b != 200L || s5.c != 300L) return 5;
+    return 0;
+}
+
+static int va_struct_overflow(int a, int b, int c, int d, int e, int f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    struct VGP ov = va_arg(ap, struct VGP);
+    va_end(ap);
+    return (a + b + c + d + e + f == 21 && ov.a == 91 && ov.b == 92) ? 0 : 1;
+}
+
+/* Block-scoped typedef, enum, struct shadowing */
+typedef int ScopedT;
+enum { E_VAL = 10 };
+struct Box { int x; };
+
+int main(void) {
+    /* 1. __func__ / __FUNCTION__ / __PRETTY_FUNCTION__ */
+    if (strcmp(check_func_name(), "check_func_name") != 0) return 1;
+    if (strcmp(__FUNCTION__, "main") != 0) return 2;
+    if (strcmp(__PRETTY_FUNCTION__, "main") != 0) return 3;
+
+    /* 2. void ternary */
+    1 ? inc_a() : inc_b();
+    0 ? inc_a() : inc_b();
+    1 ? (void)0 : inc_a();
+    if (g_a != 10 || g_b != 20) return 4;
+
+    /* 3. Block-scoped typedef, enum, struct shadowing */
+    int sz_outer = (int)sizeof(ScopedT);
+    int ev_outer = E_VAL;
+    int bs_outer = (int)sizeof(struct Box);
+    int sz_in1 = 0, ev_in1 = 0, bs_in1 = 0, bs_in2 = 0;
+    {
+        typedef double ScopedT;
+        enum { E_VAL = 99 };
+        struct Box { long a; long b; long c; };
+        struct Box b1 = { 1, 2, 3 };
+        sz_in1 = (int)sizeof(ScopedT);
+        ev_in1 = E_VAL;
+        bs_in1 = (int)sizeof(b1);
+    }
+    {
+        struct Box { char tag; };
+        bs_in2 = (int)sizeof(struct Box);
+    }
+    if (sz_outer != 4 || sz_in1 != 8 || (int)sizeof(ScopedT) != 4) return 5;
+    if (ev_outer != 10 || ev_in1 != 99 || E_VAL != 10) return 6;
+    if (bs_outer != 4 || bs_in1 != 24 || bs_in2 != 1 || (int)sizeof(struct Box) != 4) return 7;
+
+    /* 4. inline linkage across 2 TUs */
+    if (p2_double_add(4, 5) != 18 || p2_tu2_call(4) != 30) return 8;
+
+    /* 5. General switch: Duff's device + nested if-case + 20-case binary search */
+    char dst[16];
+    memset(dst, 0, sizeof(dst));
+    duff_copy(dst, "Hello, CANTO!", 14);
+    if (strcmp(dst, "Hello, CANTO!") != 0) return 9;
+    if (nested_if_switch(1) != 10 || nested_if_switch(2) != 20 || nested_if_switch(9) != -1) return 10;
+    if (big_switch(-100) != 1 || big_switch(0) != 5 || big_switch(50) != 15 ||
+        big_switch(100) != 20 || big_switch(42) != -99) return 11;
+
+    /* 6. Struct va_arg (GP, SSE, 4B float, mixed GP+SSE, 24B memory, overflow) */
+    struct VGP  v1 = { 11, 22 };
+    struct VSSE v2 = { 1.5f, 2.5f };
+    struct VF1  v3 = { 3.25f };
+    struct VMIX v4 = { 777L, 4.5 };
+    struct VMEM v5 = { 100L, 200L, 300L };
+    if (va_struct_check(5, v1, v2, v3, v4, v5) != 0) return 12;
+    struct VGP v6 = { 91, 92 };
+    if (va_struct_overflow(1, 2, 3, 4, 5, 6, v6) != 0) return 13;
+
+    printf("PASS: Phase 2 C99 semantics (13/13: __func__, void ?:, scoped decls, inline, Duff/binsearch switch, struct va_arg)\n");
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" -I"$TMP_DIR" -S "$TMP_DIR/p2_main.c" -o "$TMP_DIR/p2_main.s" >/dev/null 2>&1
+    if ! grep -q "sw_lt" "$TMP_DIR/p2_main.s"; then
+        echo "FAIL: -S output missing O(log N) binary-search switch dispatch (sw_lt)" >&2
+        exit 1
+    fi
+    bash "$CANTO_DIR/canto-cc-native.sh" -I"$TMP_DIR" -MMD -MF "$TMP_DIR/p2_main.d" -c "$TMP_DIR/p2_main.c" -o "$TMP_DIR/p2_main.o" >/dev/null 2>&1
+    if ! grep -q "p2_inline.h" "$TMP_DIR/p2_main.d"; then
+        echo "FAIL: -MMD -MF did not record p2_inline.h dependency" >&2
+        exit 1
+    fi
+    bash "$CANTO_DIR/canto-cc-native.sh" -I"$TMP_DIR" -c "$TMP_DIR/p2_tu2.c" -o "$TMP_DIR/p2_tu2.o" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/p2_main.o" "$TMP_DIR/p2_tu2.o" -o "$TMP_DIR/p2_bin" >/dev/null 2>&1
+    "$TMP_DIR/p2_bin"
+
+    # -E driver check
+    printf '#define P2_MAGIC 1337\nint x = P2_MAGIC;\n' > "$TMP_DIR/p2_pp.c"
+    if ! bash "$CANTO_DIR/canto-cc-native.sh" -E "$TMP_DIR/p2_pp.c" | grep -q "1337"; then
+        echo "FAIL: canto-cc-native.sh -E did not preprocess macro" >&2
+        exit 1
+    fi
+    echo "PASS: Driver flags -E, -S (binary-search switch verified), and -MMD -MF"
+
+    # -fPIC -shared library build + dynamic link + execution
+    cat > "$TMP_DIR/p2_pic_lib.c" << 'EOF'
+int pic_global = 40;
+static int pic_secret = 2;
+int pic_add(int x) {
+    pic_global += x;
+    return pic_global + pic_secret;
+}
+int pic_call_self(int x) {
+    return pic_add(x);
+}
+EOF
+    cat > "$TMP_DIR/p2_pic_drv.c" << 'EOF'
+#include <stdio.h>
+extern int pic_global;
+extern int pic_call_self(int x);
+int main(void) {
+    int r = pic_call_self(5);
+    if (r != 47 || pic_global != 45) return 1;
+    printf("PASS: -fPIC -shared library built with CANTO & dynamically linked (r=%d, g=%d)\n", r, pic_global);
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" -fPIC -S "$TMP_DIR/p2_pic_lib.c" -o "$TMP_DIR/p2_pic_lib.s" >/dev/null 2>&1
+    if ! grep -q "@GOTPCREL" "$TMP_DIR/p2_pic_lib.s" || ! grep -q "pic_add@PLT" "$TMP_DIR/p2_pic_lib.s"; then
+        echo "FAIL: -fPIC assembly missing @GOTPCREL or @PLT relocations" >&2
+        exit 1
+    fi
+    bash "$CANTO_DIR/canto-cc-native.sh" -fPIC -shared "$TMP_DIR/p2_pic_lib.c" -o "$TMP_DIR/libtestpic.so" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/p2_pic_drv.c" -L"$TMP_DIR" -Wl,-rpath,"$TMP_DIR" -ltestpic -o "$TMP_DIR/p2_pic_drv" >/dev/null 2>&1
+    "$TMP_DIR/p2_pic_drv"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

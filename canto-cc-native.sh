@@ -20,19 +20,59 @@ EMBED_MIDI="${CANTO_EMBED_MIDI:-0}"
 METER_MODE="${CANTO_METER:-strict}"
 
 IS_COMPILE=0
+IS_ASM_ONLY=0
+IS_PREPROC_ONLY=0
+PIC_MODE=0
 HAS_STD=0
+HAS_DEP=0
+HAS_MF=0
+HAS_MT=0
 OUT_FILE=""
 C_FILES=()
 OBJ_FILES=()
 CPP_FLAGS=()
+DEP_FLAGS=()
 ALL_ARGS=("$@")
 
 i=0
 while [ $i -lt $# ]; do
     arg="${ALL_ARGS[$i]}"
     case "$arg" in
+        -E|-M|-MM)
+            IS_PREPROC_ONLY=1
+            ;;
+        -S)
+            IS_ASM_ONLY=1
+            ;;
         -c)
             IS_COMPILE=1
+            ;;
+        -fPIC|-fpic|-fPIE|-fpie)
+            PIC_MODE=1
+            CPP_FLAGS+=("$arg")
+            ;;
+        -MD|-MMD)
+            HAS_DEP=1
+            DEP_FLAGS+=("$arg")
+            ;;
+        -MP)
+            DEP_FLAGS+=("$arg")
+            ;;
+        -MF)
+            HAS_MF=1
+            DEP_FLAGS+=("$arg")
+            if [ $((i + 1)) -lt $# ]; then
+                i=$((i + 1))
+                DEP_FLAGS+=("${ALL_ARGS[$i]}")
+            fi
+            ;;
+        -MT|-MQ)
+            HAS_MT=1
+            DEP_FLAGS+=("$arg")
+            if [ $((i + 1)) -lt $# ]; then
+                i=$((i + 1))
+                DEP_FLAGS+=("${ALL_ARGS[$i]}")
+            fi
             ;;
         -o)
             if [ $((i + 1)) -lt $# ]; then
@@ -67,6 +107,11 @@ while [ $i -lt $# ]; do
     i=$((i + 1))
 done
 
+# Preprocessor-only (-E) or pure dependency-generation (-M/-MM)
+if [ "$IS_PREPROC_ONLY" -eq 1 ]; then
+    exec gcc "$@"
+fi
+
 run_lisp() {
     local script="$1"
     shift
@@ -100,6 +145,62 @@ embed_harmony_section() {
     fi
 }
 
+compile_c_to_asm() {
+    local src="$1"
+    local asm_out="$2"
+    local dep_target="$3"
+    local idx="$4"
+    local base
+    base="$(basename "$src" .c)"
+    local asm_dir
+    asm_dir="$(dirname "$asm_out")"
+    mkdir -p "$asm_dir"
+
+    local tmp_i tmp_pir tmp_mid
+    if [ "$KEEP_TEMPS" = "1" ]; then
+        tmp_i="${asm_out%.s}.i"
+        tmp_pir="${dep_target}.pir"
+        tmp_mid="${dep_target}.mid"
+    else
+        tmp_i="${TMP_DIR}/${idx}_${base}.i"
+        tmp_pir="${dep_target}.pir"
+        tmp_mid="${TMP_DIR}/${idx}_${base}.mid"
+    fi
+
+    local extra_dep=()
+    if [ "$HAS_DEP" -eq 1 ]; then
+        extra_dep+=("${DEP_FLAGS[@]}")
+        if [ "$HAS_MF" -eq 0 ]; then
+            extra_dep+=("-MF" "${dep_target%.*}.d")
+        fi
+        if [ "$HAS_MT" -eq 0 ]; then
+            extra_dep+=("-MT" "$dep_target")
+        fi
+    fi
+
+    if [ "$HAS_STD" -eq 0 ]; then
+        gcc -E -std=gnu11 "${CPP_FLAGS[@]}" "${extra_dep[@]}" "$src" -o "$tmp_i"
+    else
+        gcc -E "${CPP_FLAGS[@]}" "${extra_dep[@]}" "$src" -o "$tmp_i"
+    fi
+
+    local fe_args=("$tmp_i" "-o" "$asm_out" "--meter=${METER_MODE}")
+    if [ "$ALLOW_GOTO" = "1" ]; then
+        fe_args+=("--allow-c-goto")
+    fi
+    if [ "$PIC_MODE" -eq 1 ]; then
+        fe_args+=("--fpic")
+    fi
+    if [ "$KEEP_TEMPS" = "1" ] || [ "$EMBED_MIDI" = "1" ]; then
+        fe_args+=("--pir" "$tmp_pir")
+    fi
+    if [ "$EMBED_MIDI" = "1" ]; then
+        fe_args+=("--midi" "$tmp_mid")
+    fi
+
+    run_lisp "$FRONTEND" "${fe_args[@]}"
+}
+
 compile_c_to_obj() {
     local src="$1"
     local obj="$2"
@@ -110,37 +211,16 @@ compile_c_to_obj() {
     obj_dir="$(dirname "$obj")"
     mkdir -p "$obj_dir"
 
-    local tmp_i tmp_s tmp_pir tmp_mid
+    local tmp_s tmp_mid
     if [ "$KEEP_TEMPS" = "1" ]; then
-        tmp_i="${obj%.o}.i"
         tmp_s="${obj%.o}.s"
-        tmp_pir="${obj}.pir"
         tmp_mid="${obj}.mid"
     else
-        tmp_i="${TMP_DIR}/${idx}_${base}.i"
         tmp_s="${TMP_DIR}/${idx}_${base}.s"
-        tmp_pir="${obj}.pir"
         tmp_mid="${TMP_DIR}/${idx}_${base}.mid"
     fi
 
-    if [ "$HAS_STD" -eq 0 ]; then
-        gcc -E -std=gnu11 "${CPP_FLAGS[@]}" "$src" -o "$tmp_i"
-    else
-        gcc -E "${CPP_FLAGS[@]}" "$src" -o "$tmp_i"
-    fi
-
-    local fe_args=("$tmp_i" "-o" "$tmp_s" "--meter=${METER_MODE}")
-    if [ "$ALLOW_GOTO" = "1" ]; then
-        fe_args+=("--allow-c-goto")
-    fi
-    if [ "$KEEP_TEMPS" = "1" ] || [ "$EMBED_MIDI" = "1" ]; then
-        fe_args+=("--pir" "$tmp_pir")
-    fi
-    if [ "$EMBED_MIDI" = "1" ]; then
-        fe_args+=("--midi" "$tmp_mid")
-    fi
-
-    run_lisp "$FRONTEND" "${fe_args[@]}"
+    compile_c_to_asm "$src" "$tmp_s" "$obj" "$idx"
     as "$tmp_s" -o "$obj"
 
     if [ "$EMBED_MIDI" = "1" ] && [ -f "$tmp_mid" ]; then
@@ -180,13 +260,36 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# Assembly-only (-S): compile each C source to .s without assembling
+if [ "$IS_ASM_ONLY" -eq 1 ]; then
+    idx=0
+    for src in "${C_FILES[@]}"; do
+        base="$(basename "$src" .c)"
+        if [ "${#C_FILES[@]}" -eq 1 ] && [ -n "$OUT_FILE" ]; then
+            asm_out="$OUT_FILE"
+        else
+            asm_out="${base}.s"
+        fi
+        compile_c_to_asm "$src" "$asm_out" "$asm_out" "$idx"
+        idx=$((idx + 1))
+    done
+    exit 0
+fi
+
 # Single-step compile + link (e.g., canto-cc-native.sh foo.c -lm -o foo)
 if [ "$IS_COMPILE" -eq 0 ]; then
     LINK_ARGS=()
     LINK_OBJS=("${OBJ_FILES[@]}")
     idx=0
-    for arg in "${ALL_ARGS[@]}"; do
+    ai=0
+    while [ $ai -lt "${#ALL_ARGS[@]}" ]; do
+        arg="${ALL_ARGS[$ai]}"
         case "$arg" in
+            -MD|-MMD|-MP)
+                ;;
+            -MF|-MT|-MQ)
+                ai=$((ai + 1))
+                ;;
             *.c)
                 base="$(basename "$arg" .c)"
                 tmp_obj="${TMP_DIR}/${idx}_${base}.o"
@@ -199,6 +302,7 @@ if [ "$IS_COMPILE" -eq 0 ]; then
                 LINK_ARGS+=("$arg")
                 ;;
         esac
+        ai=$((ai + 1))
     done
     gcc "${LINK_ARGS[@]}"
     if [ "$EMBED_MIDI" = "1" ]; then
