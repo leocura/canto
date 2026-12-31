@@ -53,6 +53,7 @@
 (defun make-c-prim (kind)
   (ecase kind
     (:void (make-prim-type :kind :void :size 0 :signed-p nil))
+    (:bool (make-prim-type :kind :bool :size 1 :signed-p nil))
     (:i8   (make-prim-type :kind :i8   :size 1 :signed-p t))
     (:u8   (make-prim-type :kind :u8   :size 1 :signed-p nil))
     (:i16  (make-prim-type :kind :i16  :size 2 :signed-p t))
@@ -246,6 +247,7 @@ Returns (values byte-offset field-c-type) or (values nil nil) if not found."
     ((prim-type-p type)
      (case (prim-type-kind type)
        (:void '(:void))
+       (:bool '(:bool))
        (:i8   '(:i8))
        (:u8   '(:u8))
        (:i16  '(:i16))

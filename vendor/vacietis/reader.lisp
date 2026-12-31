@@ -42,7 +42,8 @@
 (defstruct ctok
   kind  ; :ident :int :float :str :char :op :eof
   val   ; string or integer
-  line)
+  line
+  (ty nil)) ; optional integer literal type keyword (:i32 :u32 :i64 :u64)
 
 (defparameter *multi-char-ops*
   '("..." "<<=" ">>="
@@ -208,6 +209,24 @@
          (v (or (ignore-errors (read-from-string norm)) 0.0d0)))
     (if is-f32 (coerce v 'single-float) (coerce v 'double-float))))
 
+(defun infer-c-int-lit-type (val u-flag l-count hex-or-oct-p)
+  "Compute LP64 C99 §6.4.4.1 integer literal type keyword (:i32 :u32 :i64 :u64)."
+  (cond
+    ((and u-flag (>= l-count 1)) :u64)
+    (u-flag (if (> val #xFFFFFFFF) :u64 :u32))
+    ((>= l-count 1) (if (> val #x7FFFFFFFFFFFFFFF) :u64 :i64))
+    (hex-or-oct-p
+     (cond
+       ((<= val #x7FFFFFFF) :i32)
+       ((<= val #xFFFFFFFF) :u32)
+       ((<= val #x7FFFFFFFFFFFFFFF) :i64)
+       (t :u64)))
+    (t
+     (cond
+       ((<= val #x7FFFFFFF) :i32)
+       ((<= val #x7FFFFFFFFFFFFFFF) :i64)
+       (t :u64)))))
+
 (defun read-c-number-tok (first-ch line)
   (let ((buf (make-char-buf))
         (is-float (char= first-ch #\.))
@@ -251,27 +270,40 @@
                                                   (coerce exp-buf 'string)
                                                   is-f32)
                           :line line))
-             (progn
-               ;; Skip integer suffixes u/U/l/L
+             (let ((u-flag nil)
+                   (l-count 0))
+               ;; Parse integer suffixes u/U/l/L
                (loop while (member (c-peek-char) '(#\u #\U #\l #\L))
-                     do (c-read-char))
-               (make-ctok :kind :int
-                          :val (if (> (length buf) 2)
-                                   (parse-integer (subseq buf 2) :radix 16)
-                                   0)
-                          :line line)))))
+                     for s = (c-read-char)
+                     do (if (member s '(#\u #\U))
+                            (setf u-flag t)
+                            (incf l-count)))
+               (let ((val (if (> (length buf) 2)
+                              (parse-integer (subseq buf 2) :radix 16)
+                              0)))
+                 (make-ctok :kind :int
+                            :val val
+                            :ty (infer-c-int-lit-type val u-flag l-count t)
+                            :line line))))))
       ((and (char= first-ch #\0)
             (member (c-peek-char) '(#\b #\B)))
        (c-read-char)
-       (let ((bstr (make-char-buf)))
+       (let ((bstr (make-char-buf))
+             (u-flag nil)
+             (l-count 0))
          (loop for ch = (c-peek-char)
                while (and ch (member ch '(#\0 #\1)))
                do (vector-push-extend (c-read-char) bstr))
          (loop while (member (c-peek-char) '(#\u #\U #\l #\L))
-               do (c-read-char))
-         (make-ctok :kind :int
-                    :val (if (> (length bstr) 0) (parse-integer bstr :radix 2) 0)
-                    :line line)))
+               for s = (c-read-char)
+               do (if (member s '(#\u #\U))
+                      (setf u-flag t)
+                      (incf l-count)))
+         (let ((val (if (> (length bstr) 0) (parse-integer bstr :radix 2) 0)))
+           (make-ctok :kind :int
+                      :val val
+                      :ty (infer-c-int-lit-type val u-flag l-count t)
+                      :line line))))
       (t
        (loop for ch = (c-peek-char)
              while (and ch (or (digit-char-p ch)
@@ -287,21 +319,28 @@
                    (when (member (c-peek-char) '(#\+ #\-))
                      (vector-push-extend (c-read-char) buf)))
                   (t (vector-push-extend (c-read-char) buf))))
-       ;; Skip float/int suffixes
-       (loop while (member (c-peek-char) '(#\u #\U #\l #\L #\f #\F))
-             do (when (member (c-peek-char) '(#\f #\F))
-                  (setf is-float t is-f32 t))
-                (c-read-char))
-       (if is-float
-           (make-ctok :kind :float
-                      :val (parse-c-dec-float (coerce buf 'string) is-f32)
-                      :line line)
-           (let ((s (coerce buf 'string)))
-             (make-ctok :kind :int
-                        :val (if (and (> (length s) 1) (char= (char s 0) #\0))
-                                 (parse-integer s :radix 8 :junk-allowed t)
-                                 (parse-integer s :radix 10))
-                        :line line)))))))
+       ;; Parse float/int suffixes
+       (let ((u-flag nil)
+             (l-count 0))
+         (loop while (member (c-peek-char) '(#\u #\U #\l #\L #\f #\F))
+               for s = (c-read-char)
+               do (cond
+                    ((member s '(#\f #\F)) (setf is-float t is-f32 t))
+                    ((member s '(#\u #\U)) (setf u-flag t))
+                    ((member s '(#\l #\L)) (incf l-count))))
+         (if is-float
+             (make-ctok :kind :float
+                        :val (parse-c-dec-float (coerce buf 'string) is-f32)
+                        :line line)
+             (let* ((s (coerce buf 'string))
+                    (oct-p (and (> (length s) 1) (char= (char s 0) #\0)))
+                    (val (if oct-p
+                             (parse-integer s :radix 8 :junk-allowed t)
+                             (parse-integer s :radix 10))))
+               (make-ctok :kind :int
+                          :val val
+                          :ty (infer-c-int-lit-type val u-flag l-count oct-p)
+                          :line line))))))))
 
 (defun read-c-ident-str (first-ch)
   (let ((buf (make-char-buf)))
@@ -335,10 +374,18 @@
              (remhash mname (compiler-state-pp *compiler-state*))))
           ((string= dir "line")
            (let ((n (parse-integer rest :junk-allowed t)))
-             (when n (setf *line-number* n))))
+             (when n (setf *line-number* n)))
+           (let* ((q1 (position #\" rest))
+                  (q2 (when q1 (position #\" rest :start (1+ q1)))))
+             (when (and q1 q2)
+               (setf *c-file* (subseq rest (1+ q1) q2)))))
           ((digit-char-p (char dir 0))
            (let ((n (parse-integer dir :junk-allowed t)))
-             (when n (setf *line-number* n)))))))))
+             (when n (setf *line-number* n)))
+           (let* ((q1 (position #\" rest))
+                  (q2 (when q1 (position #\" rest :start (1+ q1)))))
+             (when (and q1 q2)
+               (setf *c-file* (subseq rest (1+ q1) q2))))))))))
 
 (defun tokenize-c-stream (stream &optional filename)
   "Tokenize a C89/C99/GNU stream into a vector of CTOK structs (with adjacent string concat)."
@@ -573,14 +620,10 @@
                             (parse-decl-specifiers cp)
                           (declare (ignore _st _ex _td _pk))
                           (if (cp-eat-op cp ";")
-                              ;; Anonymous nested struct/union: flatten its fields directly!
-                              (cond
-                                ((struct-type-p base-ty)
-                                 (dolist (sl (struct-type-slots (resolve-named-aggregate base-ty)))
-                                   (push sl slots)))
-                                ((union-type-p base-ty)
-                                 (dolist (sl (union-type-slots (resolve-named-aggregate base-ty)))
-                                   (push sl slots))))
+                              ;; Anonymous nested struct/union: preserve as unnamed aggregate slot
+                              ;; so unions overlap at offset 0 instead of flattening sequentially!
+                              (when (or (struct-type-p base-ty) (union-type-p base-ty))
+                                (push (cons nil base-ty) slots))
                               (loop
                                 (if (cp-eat-op cp ":")
                                     ;; Unnamed bitfield: e.g. `unsigned : 3;` or `int : 0;`
@@ -697,7 +740,7 @@ Returns (values c-type static-p extern-p typedef-p packed-p)."
               ((member base-kind '("float" "_Float32") :test #'equal) (make-c-prim :f32))
               ((member base-kind '("double" "_Float64" "_Float128" "_Float32x" "_Float64x") :test #'equal)
                (make-c-prim :f64))
-              ((or (equal base-kind "_Bool") (equal base-kind "bool")) (make-c-prim :u8))
+              ((or (equal base-kind "_Bool") (equal base-kind "bool")) (make-c-prim :bool))
               ((equal base-kind "__builtin_va_list") (make-array-type :element-type (make-c-prim :u64) :dimensions '(3)))
               ((equal base-kind "__int128") (make-c-prim (if unsigned-flag :u64 :i64)))
               ((equal base-kind "char")
@@ -1088,7 +1131,9 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
     (cond
       ((eq (ctok-kind tok) :int)
        (cp-next cp)
-       `(:lit ,(ctok-val tok)))
+       (if (ctok-ty tok)
+           `(:lit ,(ctok-val tok) ,(ctok-ty tok))
+           `(:lit ,(ctok-val tok))))
       ((eq (ctok-kind tok) :float)
        (cp-next cp)
        `(:lit ,(or (ctok-val tok) 0.0d0)))
@@ -1161,7 +1206,9 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
     ((not (consp expr)) (make-c-prim :i32))
     (t
      (case (car expr)
-       (:lit (eval-expr-c-type (second expr)))
+       (:lit (if (third expr)
+                 (make-c-prim (third expr))
+                 (eval-expr-c-type (second expr))))
        (:str (make-array-type :element-type (make-c-prim :i8)
                               :dimensions (list (1+ (length (second expr))))))
        (:var (or (and *compiler-state*
@@ -1309,6 +1356,40 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
     (pop (cparser-local-types-stack cp))
     (nreverse stmts)))
 
+(defun compute-init-array-len (init)
+  "Compute the array length implied by an initializer (handling C99 designated indices)."
+  (cond
+    ((and (consp init) (eq (car init) :str))
+     (1+ (length (second init))))
+    ((and (consp init) (eq (car init) :init-list))
+     (let ((pos 0)
+           (max-len 0))
+       (dolist (el (second init) (max 1 max-len))
+         (cond
+           ((and (consp el) (eq (car el) :desig-idx))
+            (setf pos (1+ (second el))))
+           ((and (consp el) (eq (car el) :desig-path)
+                 (consp (first (second el))) (eq (first (first (second el))) :idx))
+            (setf pos (1+ (second (first (second el))))))
+           (t (incf pos)))
+         (when (> pos max-len) (setf max-len pos)))))
+    (t 1)))
+
+(defun parse-static-assert (cp)
+  "Parse and evaluate C11 _Static_assert(const-expr [, string-lit]);."
+  (cp-next cp) ; consume _Static_assert / static_assert
+  (cp-expect-op cp "(")
+  (let ((cond-val (parse-const-expr cp))
+        (msg ""))
+    (when (cp-eat-op cp ",")
+      (when (eq (ctok-kind (cp-peek cp)) :str)
+        (setf msg (ctok-val (cp-next cp)))))
+    (cp-expect-op cp ")")
+    (cp-eat-op cp ";")
+    (when (zerop cond-val)
+      (read-error "_Static_assert failed~@[: ~A~]" (when (> (length msg) 0) msg)))
+    nil))
+
 (defun parse-local-decl (cp)
   "Parse local variable declaration(s) inside a block. Returns (:stmt-list ...)."
   (multiple-value-bind (base-ty static-p extern-p typedef-p _pk)
@@ -1323,16 +1404,12 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
           (cp-skip-gnu-attrs cp)
           (let ((init (when (cp-eat-op cp "=")
                         (parse-initializer cp))))
-            ;; Auto-size unsized array from initializer: int a[] = {1,2,3};
+            ;; Auto-size unsized array from initializer: int a[] = {1,2,3}; or int a[] = {[10]=1};
             (when (and (array-type-p vtype)
                        (null (first (array-type-dimensions vtype)))
                        init)
-              (let ((n (cond
-                         ((and (consp init) (eq (car init) :init-list)) (length (second init)))
-                         ((and (consp init) (eq (car init) :str)) (1+ (length (second init))))
-                         (t 1))))
-                (setf (array-type-dimensions vtype)
-                      (cons n (cdr (array-type-dimensions vtype))))))
+              (setf (array-type-dimensions vtype)
+                    (cons (compute-init-array-len init) (cdr (array-type-dimensions vtype)))))
             (cond
               (typedef-p
                (when vname
@@ -1480,6 +1557,11 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
      (let ((lbl (ctok-val (cp-next cp))))
        (cp-expect-op cp ";")
        `(:goto ,lbl)))
+    ((or (cp-is-ident cp "_Static_assert") (cp-is-ident cp "static_assert"))
+     (parse-static-assert cp))
+    ((or (cp-is-ident cp "asm") (cp-is-ident cp "__asm") (cp-is-ident cp "__asm__"))
+     (read-error "Inline assembly (~A) is not supported in CANTO at line ~D"
+                 (ctok-val (cp-peek cp)) (ctok-line (cp-peek cp))))
     ;; Labeled statement: `ident : stmt`
     ((and (eq (ctok-kind (cp-peek cp)) :ident)
           (cp-is-op cp ":" 1)
@@ -1505,8 +1587,8 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
   (cp-skip-gnu-attrs cp)
   (cond
     ((cp-eat-op cp ";") nil)
-    ((cp-is-ident cp "_Static_assert")
-     (cp-next cp) (cp-skip-balanced cp "(" ")") (cp-eat-op cp ";"))
+    ((or (cp-is-ident cp "_Static_assert") (cp-is-ident cp "static_assert"))
+     (parse-static-assert cp))
     (t
      (multiple-value-bind (base-ty static-p extern-p typedef-p _pk)
          (parse-decl-specifiers cp)
@@ -1552,12 +1634,8 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
                 (when (and (array-type-p ty)
                            (null (first (array-type-dimensions ty)))
                            init)
-                  (let ((n (cond
-                             ((and (consp init) (eq (car init) :init-list)) (length (second init)))
-                             ((and (consp init) (eq (car init) :str)) (1+ (length (second init))))
-                             (t 1))))
-                    (setf (array-type-dimensions ty)
-                          (cons n (cdr (array-type-dimensions ty))))))
+                  (setf (array-type-dimensions ty)
+                        (cons (compute-init-array-len init) (cdr (array-type-dimensions ty)))))
                 (when name
                   (setf (gethash name (compiler-state-var-types *compiler-state*)) ty)
                   (unless (and extern-p (null init))

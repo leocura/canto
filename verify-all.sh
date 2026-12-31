@@ -155,6 +155,156 @@ assert data[:4] == b"MThd" and data.count(b"MThd") == 1, f"Invalid merged SMF: l
 print(f"PASS: Merged .canto.harmony SMF extracted from multi-TU ELF ({len(data)} bytes, 1 MThd header)")
 PYEOF
     fi
+
+    # Phase 1 C89/C99 semantics & single-step driver verification
+    cat << 'EOF' > "$TMP_DIR/p1_semantics.c"
+#include <stdio.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+struct F1 { float x; };
+struct F3 { float x, y, z; };
+_Static_assert(sizeof(struct F1) == 4, "F1 size");
+_Static_assert(sizeof(struct F3) == 12, "F3 size");
+
+struct AnonBox {
+    int tag;
+    union {
+        int i;
+        float f;
+    };
+    int tail;
+};
+_Static_assert(sizeof(struct AnonBox) == 12, "AnonBox size");
+
+union NumU {
+    int a;
+    double d;
+};
+static union NumU g_u = { .d = 2.5 };
+
+struct MixBF {
+    unsigned a : 3;
+    unsigned b : 5;
+    const char *label;
+    int tail;
+};
+static struct MixBF g_mix = { 5, 19, "CANTO", 42 };
+static int *g_tail_ptr = &g_mix.tail;
+static struct MixBF g_mix_arr[3] = {
+    { 1, 2, "zero", 10 },
+    { 3, 4, "one", 20 },
+    { 6, 7, "two", 30 }
+};
+static int *g_arr_tail_ptr = &g_mix_arr[2].tail;
+
+static int g_desig[] = { [10] = 77 };
+_Static_assert(sizeof(g_desig) == 11 * sizeof(int), "desig array len");
+
+static _Bool g_b1 = 256;
+static _Bool g_b0 = 0;
+
+static struct F1 add_f1(struct F1 a, struct F1 b) {
+    struct F1 r;
+    r.x = a.x + b.x;
+    return r;
+}
+
+static struct F3 add_f3(struct F3 a, struct F3 b) {
+    struct F3 r;
+    r.x = a.x + b.x;
+    r.y = a.y + b.y;
+    r.z = a.z + b.z;
+    return r;
+}
+
+int main(void) {
+    _Static_assert(sizeof(1u) == 4, "uint lit");
+    _Static_assert(sizeof(1UL) == 8, "ulong lit");
+
+    /* 1. Unsigned / 64-bit integer literal typing */
+    if ((-1 < 1u) != 0) return 1;
+    if ((1UL << 32) != 4294967296UL) return 2;
+
+    /* 2. _Bool normalization */
+    bool b_hi = 256;
+    bool b_flt = 0.5;
+    bool b_zero = 0;
+    if (b_hi != 1 || b_flt != 1 || b_zero != 0 || g_b1 != 1 || g_b0 != 0) return 3;
+    if (((_Bool)512) != 1) return 4;
+
+    /* 3. Anonymous union inside struct */
+    struct AnonBox ab = { .tag = 7, .i = 0x3f800000, .tail = 99 };
+    if (ab.tag != 7 || ab.tail != 99 || ab.f != 1.0f) return 5;
+    ab.f = 2.0f;
+    if (ab.i != 0x40000000) return 6;
+
+    /* 4. 64-bit / unsigned array indexing and i[a] */
+    int arr[5] = { 10, 20, 30, 40, 50 };
+    long idx64 = 3;
+    unsigned int uidx = 4u;
+    if (arr[idx64] != 40 || arr[uidx] != 50 || 2[arr] != 30) return 7;
+    2[arr] = 33;
+    if (arr[2] != 33) return 8;
+
+    /* 5. 4-byte & 12-byte SSE struct ABI (direct + indirect) */
+    struct F1 f1a = { 1.5f }, f1b = { 2.25f };
+    struct F1 (*fp1)(struct F1, struct F1) = add_f1;
+    struct F1 f1r = add_f1(f1a, f1b);
+    struct F1 f1r2 = fp1(f1a, f1b);
+    if (f1r.x != 3.75f || f1r2.x != 3.75f) return 9;
+
+    struct F3 f3a = { 1.0f, 2.0f, 3.0f }, f3b = { 4.0f, 5.0f, 6.0f };
+    struct F3 f3r = add_f3(f3a, f3b);
+    if (f3r.x != 5.0f || f3r.y != 7.0f || f3r.z != 9.0f) return 10;
+
+    /* 6. Global designated union, mixed bitfield+pointer, &s.field, unsized desig array */
+    if (g_u.d != 2.5) return 11;
+    if (g_mix.a != 5 || g_mix.b != 19 || strcmp(g_mix.label, "CANTO") != 0 || g_mix.tail != 42) return 12;
+    if (*g_tail_ptr != 42 || *g_arr_tail_ptr != 30) return 13;
+    if (g_desig[10] != 77 || g_desig[0] != 0) return 14;
+
+    /* 7. Narrow signed/unsigned -> 64-bit loads & casts */
+    signed char sc = -5;
+    short sh = -1234;
+    unsigned char uc = 250;
+    long l1 = sc, l2 = (long)sh, l3 = (long)uc;
+    if (l1 != -5L || l2 != -1234L || l3 != 250L) return 15;
+
+    /* 8. Rvalue struct field access via assignment */
+    struct F1 f1c;
+    if ((f1c = f1r).x != 3.75f) return 16;
+
+    printf("PASS: Phase 1 C89/C99 semantics & single-step driver (16/16 checks)\n");
+    return 0;
+}
+EOF
+    CANTO_EMBED_MIDI=1 bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/p1_semantics.c" -o "$TMP_DIR/p1_semantics" >/dev/null 2>&1
+    "$TMP_DIR/p1_semantics"
+    if command -v objcopy >/dev/null 2>&1; then
+        objcopy --dump-section .canto.harmony="$TMP_DIR/p1_semantics.mid" "$TMP_DIR/p1_semantics"
+        if [ ! -s "$TMP_DIR/p1_semantics.mid" ]; then
+            echo "FAIL: single-step canto-cc-native.sh did not compile through CANTO" >&2
+            exit 1
+        fi
+        echo "PASS: Single-step canto-cc-native.sh compiled via CANTO (not gcc fallback)"
+    fi
+
+    # Negative diagnostic checks (must fail loudly, never silently miscompile)
+    printf '_Static_assert(0, "fail"); int main(void) { return 0; }\n' > "$TMP_DIR/neg_sa.c"
+    if bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/neg_sa.c" -o "$TMP_DIR/neg_sa.o" >/dev/null 2>&1; then
+        echo "FAIL: _Static_assert(0) was not rejected" >&2; exit 1
+    fi
+    printf 'void f(void) { __asm__("nop"); }\n' > "$TMP_DIR/neg_asm.c"
+    if bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/neg_asm.c" -o "$TMP_DIR/neg_asm.o" >/dev/null 2>&1; then
+        echo "FAIL: inline __asm__ statement was not rejected" >&2; exit 1
+    fi
+    printf 'int f(unsigned x) { return __builtin_clz(x); }\n' > "$TMP_DIR/neg_bi.c"
+    if bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/neg_bi.c" -o "$TMP_DIR/neg_bi.o" >/dev/null 2>&1; then
+        echo "FAIL: unsupported __builtin_clz was not rejected" >&2; exit 1
+    fi
+    echo "PASS: Loud diagnostics rejected _Static_assert(0), inline __asm__, and unsupported __builtin_clz"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

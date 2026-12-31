@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # canto-cc-native.sh — Drop-in C89/C99 CC wrapper for CANTO's pure Common Lisp frontend
-# Pipeline (-c): gcc -E -P -> sbcl --script canto-c-frontend.lisp -> GNU as -> .o
+# Pipeline (-c or direct compile+link): gcc -E -> Lisp canto-c-frontend.lisp -> GNU as -> .o [-> gcc link]
 # Link invocations (*.o -lX11 -lm -o bin) link via gcc (and merge .canto.harmony if CANTO_EMBED_MIDI=1).
 #
 # Environment toggles:
+#   CANTO_LISP            (override Lisp runner: sbcl | ecl | clisp)
 #   CANTO_ALLOW_C_GOTO=1  (default: 1 for legacy C89 TUs like Doom; set 0 for strict E0501)
 #   CANTO_KEEP_TEMPS=1    (preserve .i, .s, .pir alongside .o)
 #   CANTO_EMBED_MIDI=1    (embed readonly/noload .canto.harmony SMF section, merged on link)
@@ -66,6 +67,27 @@ while [ $i -lt $# ]; do
     i=$((i + 1))
 done
 
+run_lisp() {
+    local script="$1"
+    shift
+    if [ -n "${CANTO_LISP:-}" ]; then
+        case "$CANTO_LISP" in
+            *sbcl*) "$CANTO_LISP" --script "$script" "$@" ;;
+            *ecl*)  "$CANTO_LISP" --shell "$script" -- "$@" ;;
+            *)      "$CANTO_LISP" "$script" "$@" ;;
+        esac
+    elif command -v sbcl >/dev/null 2>&1; then
+        sbcl --script "$script" "$@"
+    elif command -v ecl >/dev/null 2>&1; then
+        ecl --shell "$script" -- "$@"
+    elif command -v clisp >/dev/null 2>&1; then
+        clisp "$script" "$@"
+    else
+        echo "canto-cc-native.sh: no supported Common Lisp implementation found (tried sbcl, ecl, clisp)" >&2
+        exit 1
+    fi
+}
+
 embed_harmony_section() {
     local elf_target="$1"
     local mid_file="$2"
@@ -78,8 +100,56 @@ embed_harmony_section() {
     fi
 }
 
-# Link or probe invocations
-if [ "$IS_COMPILE" -eq 0 ] || [ "${#C_FILES[@]}" -eq 0 ]; then
+compile_c_to_obj() {
+    local src="$1"
+    local obj="$2"
+    local idx="$3"
+    local base
+    base="$(basename "$src" .c)"
+    local obj_dir
+    obj_dir="$(dirname "$obj")"
+    mkdir -p "$obj_dir"
+
+    local tmp_i tmp_s tmp_pir tmp_mid
+    if [ "$KEEP_TEMPS" = "1" ]; then
+        tmp_i="${obj%.o}.i"
+        tmp_s="${obj%.o}.s"
+        tmp_pir="${obj}.pir"
+        tmp_mid="${obj}.mid"
+    else
+        tmp_i="${TMP_DIR}/${idx}_${base}.i"
+        tmp_s="${TMP_DIR}/${idx}_${base}.s"
+        tmp_pir="${obj}.pir"
+        tmp_mid="${TMP_DIR}/${idx}_${base}.mid"
+    fi
+
+    if [ "$HAS_STD" -eq 0 ]; then
+        gcc -E -std=gnu11 "${CPP_FLAGS[@]}" "$src" -o "$tmp_i"
+    else
+        gcc -E "${CPP_FLAGS[@]}" "$src" -o "$tmp_i"
+    fi
+
+    local fe_args=("$tmp_i" "-o" "$tmp_s" "--meter=${METER_MODE}")
+    if [ "$ALLOW_GOTO" = "1" ]; then
+        fe_args+=("--allow-c-goto")
+    fi
+    if [ "$KEEP_TEMPS" = "1" ] || [ "$EMBED_MIDI" = "1" ]; then
+        fe_args+=("--pir" "$tmp_pir")
+    fi
+    if [ "$EMBED_MIDI" = "1" ]; then
+        fe_args+=("--midi" "$tmp_mid")
+    fi
+
+    run_lisp "$FRONTEND" "${fe_args[@]}"
+    as "$tmp_s" -o "$obj"
+
+    if [ "$EMBED_MIDI" = "1" ] && [ -f "$tmp_mid" ]; then
+        embed_harmony_section "$obj" "$tmp_mid"
+    fi
+}
+
+# Pure link or compiler-probe invocations (no .c sources)
+if [ "${#C_FILES[@]}" -eq 0 ]; then
     if [ "$EMBED_MIDI" = "1" ] && [ "$IS_COMPILE" -eq 0 ] && [ "${#OBJ_FILES[@]}" -gt 0 ]; then
         gcc "$@"
         TARGET="${OUT_FILE:-a.out}"
@@ -98,7 +168,7 @@ if [ "$IS_COMPILE" -eq 0 ] || [ "${#C_FILES[@]}" -eq 0 ]; then
                 cat "$p" >> "$COMBINED_PIR"
                 printf '\n' >> "$COMBINED_PIR"
             done
-            sbcl --script "$STAGE5" --pir "$COMBINED_PIR" -o "${TARGET}.mid" --bpm 112 >&2
+            run_lisp "$STAGE5" --pir "$COMBINED_PIR" -o "${TARGET}.mid" --bpm 112 >&2
             embed_harmony_section "$TARGET" "${TARGET}.mid"
         fi
         exit 0
@@ -106,14 +176,54 @@ if [ "$IS_COMPILE" -eq 0 ] || [ "${#C_FILES[@]}" -eq 0 ]; then
     exec gcc "$@"
 fi
 
-# Single temp dir for the entire compile invocation (no per-iteration trap clobber)
-TMP_DIR=""
-if [ "$KEEP_TEMPS" != "1" ]; then
-    TMP_DIR="$(mktemp -d)"
-    trap 'rm -rf "$TMP_DIR"' EXIT
+# Single temp dir for the entire compile (or compile+link) invocation
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Single-step compile + link (e.g., canto-cc-native.sh foo.c -lm -o foo)
+if [ "$IS_COMPILE" -eq 0 ]; then
+    LINK_ARGS=()
+    LINK_OBJS=("${OBJ_FILES[@]}")
+    idx=0
+    for arg in "${ALL_ARGS[@]}"; do
+        case "$arg" in
+            *.c)
+                base="$(basename "$arg" .c)"
+                tmp_obj="${TMP_DIR}/${idx}_${base}.o"
+                compile_c_to_obj "$arg" "$tmp_obj" "$idx"
+                LINK_ARGS+=("$tmp_obj")
+                LINK_OBJS+=("$tmp_obj")
+                idx=$((idx + 1))
+                ;;
+            *)
+                LINK_ARGS+=("$arg")
+                ;;
+        esac
+    done
+    gcc "${LINK_ARGS[@]}"
+    if [ "$EMBED_MIDI" = "1" ]; then
+        TARGET="${OUT_FILE:-a.out}"
+        LINK_PIRS=()
+        for obj in "${LINK_OBJS[@]}"; do
+            if [ -s "${obj}.pir" ]; then
+                LINK_PIRS+=("${obj}.pir")
+            fi
+        done
+        if [ "${#LINK_PIRS[@]}" -gt 0 ] && [ -f "$TARGET" ]; then
+            COMBINED_PIR="${TMP_DIR}/combined.pir"
+            : > "$COMBINED_PIR"
+            for p in "${LINK_PIRS[@]}"; do
+                cat "$p" >> "$COMBINED_PIR"
+                printf '\n' >> "$COMBINED_PIR"
+            done
+            run_lisp "$STAGE5" --pir "$COMBINED_PIR" -o "${TARGET}.mid" --bpm 112 >&2
+            embed_harmony_section "$TARGET" "${TARGET}.mid"
+        fi
+    fi
+    exit 0
 fi
 
-# Compile each C source via gcc -E -P -> canto-c-frontend.lisp -> as
+# Compile-only (-c): compile each C source via gcc -E -> canto-c-frontend.lisp -> as
 idx=0
 for src in "${C_FILES[@]}"; do
     base="$(basename "$src" .c)"
@@ -122,43 +232,6 @@ for src in "${C_FILES[@]}"; do
     else
         obj="${base}.o"
     fi
-    obj_dir="$(dirname "$obj")"
-    mkdir -p "$obj_dir"
-
-    if [ "$KEEP_TEMPS" = "1" ]; then
-        tmp_i="${obj%.o}.i"
-        tmp_s="${obj%.o}.s"
-        tmp_pir="${obj}.pir"
-        tmp_mid="${obj}.mid"
-    else
-        tmp_i="${TMP_DIR}/${idx}_${base}.i"
-        tmp_s="${TMP_DIR}/${idx}_${base}.s"
-        tmp_pir="${obj}.pir"
-        tmp_mid="${TMP_DIR}/${idx}_${base}.mid"
-    fi
-
-    if [ "$HAS_STD" -eq 0 ]; then
-        gcc -E -P -std=gnu11 "${CPP_FLAGS[@]}" "$src" -o "$tmp_i"
-    else
-        gcc -E -P "${CPP_FLAGS[@]}" "$src" -o "$tmp_i"
-    fi
-
-    fe_args=("$tmp_i" "-o" "$tmp_s" "--meter=${METER_MODE}")
-    if [ "$ALLOW_GOTO" = "1" ]; then
-        fe_args+=("--allow-c-goto")
-    fi
-    if [ "$KEEP_TEMPS" = "1" ] || [ "$EMBED_MIDI" = "1" ]; then
-        fe_args+=("--pir" "$tmp_pir")
-    fi
-    if [ "$EMBED_MIDI" = "1" ]; then
-        fe_args+=("--midi" "$tmp_mid")
-    fi
-
-    sbcl --script "$FRONTEND" "${fe_args[@]}"
-    as "$tmp_s" -o "$obj"
-
-    if [ "$EMBED_MIDI" = "1" ] && [ -f "$tmp_mid" ]; then
-        embed_harmony_section "$obj" "$tmp_mid"
-    fi
+    compile_c_to_obj "$src" "$obj" "$idx"
     idx=$((idx + 1))
 done

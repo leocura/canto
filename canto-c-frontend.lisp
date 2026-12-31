@@ -31,9 +31,42 @@
 ;;; 1. Global Initializer Constant Lowering
 ;;; ===========================================================================
 
+(defun lower-global-addr-offset (inner cstate)
+  "Resolve constant address expressions (&var, &arr[i], &s.field, &arr[i].field) to
+(values sym-name byte-offset c-type) or (values nil 0 nil)."
+  (cond
+    ((not (consp inner)) (values nil 0 nil))
+    ((eq (car inner) :var)
+     (let* ((gname (second inner))
+            (gty   (gethash gname (vacietis:compiler-state-var-types cstate))))
+       (values gname 0 gty)))
+    ((eq (car inner) :index)
+     (multiple-value-bind (gname base-off bty)
+         (lower-global-addr-offset (second inner) cstate)
+       (if gname
+           (let* ((ety (cond
+                         ((vacietis:array-type-p bty) (vacietis:array-type-element-type bty))
+                         ((vacietis:pointer-to-p bty) (vacietis:pointer-to-type bty))
+                         (t nil)))
+                  (stride (if ety (vacietis:type-size ety) 1))
+                  (idx    (vacietis::eval-const-expr nil (third inner))))
+             (values gname (+ base-off (* idx stride)) ety))
+           (values nil 0 nil))))
+    ((eq (car inner) :field-val)
+     (multiple-value-bind (gname base-off bty)
+         (lower-global-addr-offset (second inner) cstate)
+       (if gname
+           (multiple-value-bind (foff fty)
+               (vacietis::struct-member-offset-and-type bty (third inner))
+             (if foff
+                 (values gname (+ base-off foff) fty)
+                 (values nil 0 nil)))
+           (values nil 0 nil))))
+    (t (values nil 0 nil))))
+
 (defun lower-global-init (init ty cstate)
   "Lower a Vacietis C initializer into CANTO MiniSurface global initializer data:
-integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...)) | nil."
+integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...)) | (:union-init fname val) | nil."
   (let ((vacietis:*compiler-state* cstate))
     (cond
       ((null init) nil)
@@ -49,21 +82,13 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
             (if ev ev `(:sym ,name))))
          (:addr
           (let ((inner (second init)))
-            (cond
-              ((and (consp inner) (eq (car inner) :var))
-               `(:sym ,(second inner)))
-              ((and (consp inner) (eq (car inner) :index)
-                    (consp (second inner)) (eq (car (second inner)) :var))
-               (let* ((gname (second (second inner)))
-                      (gty   (gethash gname (vacietis:compiler-state-var-types cstate)))
-                      (ety   (cond
-                               ((vacietis:array-type-p gty) (vacietis:array-type-element-type gty))
-                               ((vacietis:pointer-to-p gty) (vacietis:pointer-to-type gty))
-                               (t nil)))
-                      (stride (if ety (vacietis:type-size ety) 1))
-                      (idx    (vacietis::eval-const-expr nil (third inner))))
-                 `(:sym-off ,gname ,(* idx stride))))
-              (t (lower-global-init inner ty cstate)))))
+            (multiple-value-bind (gname off _gty)
+                (lower-global-addr-offset inner cstate)
+              (declare (ignore _gty))
+              (cond
+                ((and gname (zerop off)) `(:sym ,gname))
+                (gname `(:sym-off ,gname ,off))
+                (t (lower-global-init inner ty cstate))))))
          (:cast
           (lower-global-init (third init) (second init) cstate))
          (:compound-lit
@@ -131,14 +156,50 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                                                     (rest (second it)) (third it)))
                             (setf pos (1+ idx)))))
                        (t
-                        ;; Skip unnamed bitfields in positional initialization
-                        (loop while (and (< pos n) (null (vacietis::slot-name (nth pos slots))))
+                        ;; Skip unnamed bitfields in positional initialization (keep unnamed nested aggregates)
+                        (loop while (and (< pos n)
+                                         (null (vacietis::slot-name (nth pos slots)))
+                                         (vacietis::slot-bit-width (nth pos slots)))
                               do (incf pos))
                         (when (< pos n)
                           (setf (aref vec pos)
                                 (lower-global-init it (vacietis::slot-type (nth pos slots)) cstate))
                           (incf pos)))))
                    `(:init-list ,(coerce vec 'list))))
+                ;; Designated or positional union initializer
+                ((vacietis:union-type-p resolved-ty)
+                 (let* ((slots (remove-if (lambda (sl) (eql (vacietis::slot-bit-width sl) 0))
+                                          (vacietis:union-type-slots resolved-ty)))
+                        (chosen-name nil)
+                        (chosen-val  :zero))
+                   (dolist (it raw-items)
+                     (cond
+                       ((and (consp it) (eq (car it) :desig-field))
+                        (let* ((fn (second it))
+                               (sl (find fn slots :key #'vacietis::slot-name :test #'equal)))
+                          (setf chosen-name fn
+                                chosen-val (lower-global-init (third it)
+                                                              (when sl (vacietis::slot-type sl))
+                                                              cstate))))
+                       ((and (consp it) (eq (car it) :desig-path))
+                        (let* ((step0 (first (second it)))
+                               (fn (when (eq (first step0) :field) (second step0)))
+                               (sl (when fn (find fn slots :key #'vacietis::slot-name :test #'equal))))
+                          (when fn
+                            (setf chosen-name fn
+                                  chosen-val (apply-desig-path :zero
+                                                               (when sl (vacietis::slot-type sl))
+                                                               (rest (second it))
+                                                               (third it))))))
+                       (t
+                        (let ((sl0 (first slots)))
+                          (setf chosen-name (when sl0 (vacietis::slot-name sl0))
+                                chosen-val (lower-global-init it
+                                                              (when sl0 (vacietis::slot-type sl0))
+                                                              cstate))))))
+                   (if chosen-name
+                       `(:union-init ,chosen-name ,chosen-val)
+                       `(:init-list (,chosen-val)))))
                 ;; Designated or positional array initializer
                 ((vacietis:array-type-p resolved-ty)
                  (let* ((ety (vacietis:array-type-element-type resolved-ty))
@@ -192,7 +253,9 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
     ((not (consp expr)) '(canto.mini::mini-lit 0))
     (t
      (ecase (car expr)
-       (:lit `(canto.mini::mini-lit ,(second expr)))
+       (:lit (if (third expr)
+                 `(canto.mini::mini-lit ,(second expr) (,(third expr)))
+                 `(canto.mini::mini-lit ,(second expr))))
        (:str `(canto.mini::mini-str ,(second expr)))
        (:var
         (let ((rname (lookup-rename (second expr) env-stack)))
@@ -258,8 +321,28 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                    '(canto.mini::mini-binop :div (canto.mini::mini-lit 0.0f0) (canto.mini::mini-lit 0.0f0)))
                   ((string= raw-fn "__builtin_va_end")
                    '(canto.mini::mini-lit 0))
+                  ((string= raw-fn "__builtin_expect")
+                   (or (first args) '(canto.mini::mini-lit 0)))
+                  ((string= raw-fn "__builtin_unreachable")
+                   '(canto.mini::mini-call "abort" ()))
                   ((and (> (length raw-fn) 10) (string= (subseq raw-fn 0 10) "__builtin_"))
-                   `(canto.mini::mini-call ,(subseq raw-fn 10) ,args))
+                   (let ((libc-fn (subseq raw-fn 10)))
+                     (if (member libc-fn
+                                 '("memcpy" "memmove" "memset" "memcmp" "memchr"
+                                   "strlen" "strnlen" "strcpy" "strncpy" "strcat" "strncat"
+                                   "strcmp" "strncmp" "strchr" "strrchr" "strstr" "strspn" "strcspn"
+                                   "strdup" "strndup"
+                                   "printf" "fprintf" "sprintf" "snprintf" "vprintf" "vfprintf" "vsprintf" "vsnprintf"
+                                   "puts" "putchar" "fputs" "fputc" "fwrite" "abort" "exit" "alloca"
+                                   "abs" "labs" "llabs" "fabs" "fabsf" "sqrt" "sqrtf"
+                                   "sin" "sinf" "cos" "cosf" "tan" "tanf" "asin" "asinf" "acos" "acosf"
+                                   "atan" "atanf" "atan2" "atan2f" "exp" "expf" "log" "logf" "log10" "log10f"
+                                   "pow" "powf" "floor" "floorf" "ceil" "ceilf" "round" "roundf"
+                                   "trunc" "truncf" "fmod" "fmodf" "ldexp" "ldexpf" "frexp" "frexpf"
+                                   "copysign" "copysignf" "isnan" "isinf" "isfinite" "signbit")
+                                 :test #'string=)
+                         `(canto.mini::mini-call ,libc-fn ,args)
+                         (error "CANTO C frontend: unsupported compiler builtin '~A'" raw-fn))))
                   (t
                    (let ((rname (lookup-rename raw-fn env-stack)))
                      `(canto.mini::mini-call ,rname ,args)))))
@@ -440,7 +523,7 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
                                        (bw    (vacietis::slot-bit-width sl)))
                                    (if bw
                                        (list (or fname "") fty :bf bw)
-                                       (list fname fty))))
+                                       (list (or fname "") fty))))
                                slots)))
         (push (if (eq kind :union)
                   `(canto.mini::mini-union ,name ,mfields ,packed-p)
