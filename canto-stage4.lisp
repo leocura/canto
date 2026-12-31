@@ -98,7 +98,7 @@ Returns (values active-set abolished-map leakage-errors)."
   "Visit every S-expression head tag symbol in NODE."
   (when (consp node)
     (cond
-      ((and (symbolp (car node)) (not (keywordp (car node))))
+      ((and (symbolp (car node)) (not (null (car node))) (not (keywordp (car node))))
        (funcall fn (car node))
        (dolist (child (cdr node))
          (walk-ast-tags child fn)))

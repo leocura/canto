@@ -281,9 +281,24 @@
                         (frac   (logand (ash sig (- 53 bits)) #xFFFFFFFFFFFFF)))
                    (logior sign-bit (ash biased 52) frac))))))))))
 
+(defun float-to-x87-80-bits (val)
+  "Convert a CL real to its exact 80-bit x87 extended precision (values sig64 sign-exp16)."
+  (let* ((df (coerce val 'double-float))
+         (sign-bit (if (< (float-sign df) 0.0d0) #x8000 0)))
+    (if (zerop df)
+        (values 0 sign-bit)
+        (multiple-value-bind (sig exp sgn) (integer-decode-float df)
+          (declare (ignore sgn))
+          (let* ((bits   (integer-length sig))
+                 (e      (+ exp bits -1))
+                 (biased (+ e 16383))
+                 (sig80  (ash sig (- 64 bits))))
+            (values (logand sig80 #xFFFFFFFFFFFFFFFF)
+                    (logior sign-bit (logand biased #x7FFF))))))))
+
 (defun type-prim-p (ty)
   (and (consp ty)
-       (member (car ty) '(:bool :u8 :i8 :u16 :i16 :u32 :i32 :u64 :i64 :f32 :f64 :void))))
+       (member (car ty) '(:bool :u8 :i8 :u16 :i16 :u32 :i32 :u64 :i64 :f32 :f64 :f80 :void))))
 
 (defun type-bool-p (ty)
   (and (consp ty) (eq (car ty) :bool)))
@@ -297,8 +312,11 @@
 (defun type-f64-p (ty)
   (and (consp ty) (eq (car ty) :f64)))
 
+(defun type-f80-p (ty)
+  (and (consp ty) (eq (car ty) :f80)))
+
 (defun type-signed-p (ty)
-  (and (consp ty) (member (car ty) '(:i8 :i16 :i32 :i64 :f32 :f64))))
+  (and (consp ty) (member (car ty) '(:i8 :i16 :i32 :i64 :f32 :f64 :f80))))
 
 (defun type-64-p (ty)
   (and (consp ty) (member (car ty) '(:i64 :u64 :ptr :fn-ptr))))
@@ -352,6 +370,7 @@
        ((:u16 :i16) 2)
        ((:u32 :i32 :f32) 4)
        ((:u64 :i64 :f64) 8)
+       (:f80        16)
        (:void       0)
        ((:ptr :fn-ptr) 8)
        (:array      (* (third ty) (type-size (second ty) struct-table)))
@@ -368,6 +387,7 @@
        ((:u16 :i16) 2)
        ((:u32 :i32 :f32) 4)
        ((:u64 :i64 :f64) 8)
+       (:f80        16)
        (:void       1)
        ((:ptr :fn-ptr) 8)
        (:array      (type-align (second ty) struct-table))
@@ -385,7 +405,7 @@ Each field entry is (fname fty byte-off storage-size bit-off bit-width) where bi
             (union-p (member (car sd) '(mini-union typed-union))))
         (unless (gethash name table)
           (setf (gethash name table)
-                (make-struct-layout :name name :size 1 :align 1 :union-p union-p :fields '())))))
+                (make-struct-layout :name name :size 0 :align 1 :union-p union-p :fields '())))))
     ;; Iterate until nested struct/union sizes and alignments converge
     (loop repeat (max 2 (1+ (length struct-defs)))
           for changed = nil
@@ -466,7 +486,9 @@ Each field entry is (fname fty byte-off storage-size bit-off bit-width) where bi
                                                (boff      (mod bit-off ubits)))
                                           (push (list fname fty unit-byte (max 1 fsz) boff bw) fields)
                                           (incf bit-off bw)))))))))
-                         (let* ((total-sz (max 1 (align-up (ceiling bit-off 8) (if packed-p 1 max-al))))
+                         (let* ((total-sz (if (null fields)
+                                              0
+                                              (max 1 (align-up (ceiling bit-off 8) (if packed-p 1 max-al)))))
                                 (final-al (if packed-p 1 max-al)))
                            (when (or (not (eql total-sz prev-sz)) (not (eql final-al prev-al)))
                              (setf changed t))
@@ -504,6 +526,9 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
               (eb   (make-array n-eb :initial-element :no-class)))
          (labels ((mark-ty (fty base-off)
                     (cond
+                      ((type-f80-p fty)
+                       (dotimes (i n-eb)
+                         (setf (aref eb i) :memory)))
                       ((type-float-p fty)
                        (let ((idx (floor base-off 8)))
                          (when (< idx n-eb)
@@ -966,7 +991,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
   (ecase kind
     ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt :neg :fneg :bitnot :bswap64
       :add :sub :fadd :fsub :and :or :xor :shl :shr :rol :cmp :fcmp :pad-alu) 0)
-    ((:load-idx :store-idx :load-off :store-off :load-global :store-global :memcpy :memzero
+    ((:load-idx :store-idx :load-off :store-off :load-global :store-global :load-f80 :store-f80 :memcpy :memzero
       :mul :div :mod :fmul :fdiv :call :call-indirect :va-start :va-arg :va-arg-agg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
 
 (defun op-pir-mnemonic (kind)
@@ -976,8 +1001,8 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
     ((:add :fadd) "add") ((:sub :fsub) "sub") ((:mul :fmul) "mul") ((:div :fdiv) "div") (:mod "mod")
     (:and "and") (:or  "or")  (:xor "xor") (:shl "shl") (:shr "shr") (:rol "rol")
     ((:cmp :fcmp) "cmp")
-    ((:load-idx :load-off :load-global :va-arg :va-arg-agg) "load")
-    ((:store-idx :store-off :store-global :memcpy :memzero :va-start) "store")
+    ((:load-idx :load-off :load-global :load-f80 :va-arg :va-arg-agg) "load")
+    ((:store-idx :store-off :store-global :store-f80 :memcpy :memzero :va-start) "store")
     ((:call :call-indirect) "call")
     (:pad-alu "xor") (:pad-mem-mid "mul") (:pad-mem-rhyme "mul")
     (:br "br") (:jmp "jmp") (:ret "ret")))
@@ -1001,8 +1026,8 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
          (args (cdddr op))
          (regs (collect-regs-in-list args))
          (base (case kind
-                 ((:load-idx :load-off :load-global :call :call-indirect :va-start :va-arg) (cons :mem regs))
-                 ((:store-idx :store-off :store-global :memcpy :memzero :va-arg-agg)
+                 ((:load-idx :load-off :load-global :load-f80 :call :call-indirect :va-start :va-arg) (cons :mem regs))
+                 ((:store-idx :store-off :store-global :store-f80 :memcpy :memzero :va-arg-agg)
                   (cons :mem (if (reg-operand-p dst) (cons dst regs) regs)))
                  (otherwise regs))))
     (if (and (not (member :mem base :test #'eq))
@@ -1015,7 +1040,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
   (let ((kind (second op))
         (dst  (third op)))
     (case kind
-      ((:store-idx :store-off :store-global :memcpy :memzero) (list :mem))
+      ((:store-idx :store-off :store-global :store-f80 :memcpy :memzero) (list :mem))
       ((:call :call-indirect :va-start :va-arg :va-arg-agg) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
       (otherwise (cond
                    ((local-var-reg-p dst) (list :mem dst))
@@ -1276,6 +1301,24 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
            (t (promote-binop-type tt et)))))
       (t-comma
        (infer-expr-type cb (third expr)))
+      (t-stmt-expr
+       (labels ((reg-lets (sts)
+                  (dolist (s sts)
+                    (when (consp s)
+                      (case (car s)
+                        (t-let (when (third s)
+                                 (setf (gethash (second s) (cfg-builder-local-types cb)) (third s))))
+                        (t-block (reg-lets (second s)))
+                        (t-if (reg-lets (third s)) (reg-lets (fourth s)))
+                        ((t-while t-do-while) (reg-lets (third s)))
+                        (t-for (when (second s) (reg-lets (list (second s))))
+                               (reg-lets (fifth s))))))))
+         (let ((sts (second expr)))
+           (reg-lets sts)
+           (let ((last-st (car (last sts))))
+             (if (and (consp last-st) (eq (car last-st) 't-expr-stmt))
+                 (infer-expr-type cb (second last-st))
+                 '(:void))))))
       (t-unary
        (cond
          ((eq (second expr) :not) '(:i32))
@@ -1331,7 +1374,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
             (cb-emit cb `(cfg-op :lea-fn ,dst ,name)))
            (t
             (let ((vty (lookup-var-type cb name)))
-              (if (or (type-aggregate-p vty) (type-array-p vty))
+              (if (or (type-aggregate-p vty) (type-array-p vty) (type-f80-p vty))
                   (cb-emit cb `(cfg-op :mov ,dst ,(var-to-reg name)))
                   (cb-emit cb `(cfg-op :lea-local ,dst ,(var-to-reg name)))))))
          dst))
@@ -1460,7 +1503,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
            (emit-store-bitfield cb base-reg (third bf-info) (fourth bf-info)
                                 (fifth bf-info) (sixth bf-info) val
                                 (type-signed-p (second bf-info)))))
-        ((type-aggregate-p lty)
+        ((or (type-aggregate-p lty) (type-f80-p lty))
          (let ((dst-addr (lower-lvalue-addr cb lhs)))
            (cb-emit cb `(cfg-op :memcpy ,dst-addr ,val ,(type-size lty st)))))
         ((eq (car lhs) 't-var)
@@ -1496,6 +1539,19 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
     (cond
       ((or (null src-ty) (null dst-ty) (equal src-ty dst-ty) (equal dst-ty '(:void)))
        val)
+      ;; Any scalar -> :f80 (allocate 16B x87 extended temp)
+      ((type-f80-p dst-ty)
+       (let ((f64-val (emit-coerce-val cb val src-ty '(:f64)))
+             (tmp     (cb-fresh-temp cb)))
+         (push (cons tmp 16) (cfg-builder-regions cb))
+         (cb-emit cb `(cfg-op :lea-local ,tmp ,tmp))
+         (cb-emit cb `(cfg-op :store-f80 ,tmp ,f64-val))
+         tmp))
+      ;; :f80 -> scalar (load as :f64 then coerce)
+      ((type-f80-p src-ty)
+       (let ((f64-tmp (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :load-f80 ,f64-tmp ,val))
+         (emit-coerce-val cb f64-tmp '(:f64) dst-ty)))
       ;; Any scalar -> _Bool (C99 §6.3.1.2: 0 if zero, 1 if non-zero)
       ((type-bool-p dst-ty)
        (let ((dst (cb-fresh-temp cb)))
@@ -1741,7 +1797,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
             (let* ((ginfo (gethash name (mod-env-globals me)))
                    (gty   (first ginfo))
                    (dst   (cb-fresh-temp cb)))
-              (if (or (type-array-p gty) (type-aggregate-p gty))
+              (if (or (type-array-p gty) (type-aggregate-p gty) (type-f80-p gty))
                   (cb-emit cb `(cfg-op :lea-global ,dst ,name))
                   (cb-emit cb `(cfg-op :load-global ,dst ,name
                                        ,(type-size gty st)
@@ -1760,7 +1816,10 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
               (src-reg (lower-expr-to-cfg cb src-ex)))
          (cond
            ((equal dst-ty '(:void)) src-reg)
-           ((or (type-float-p src-ty) (type-float-p dst-ty) (type-bool-p dst-ty))
+           ((type-aggregate-p dst-ty) src-reg)
+           ((or (type-float-p src-ty) (type-float-p dst-ty)
+                (type-f80-p src-ty) (type-f80-p dst-ty)
+                (type-bool-p dst-ty))
             (emit-coerce-val cb src-reg src-ty dst-ty))
            (t
             (let ((dst (cb-fresh-temp cb))
@@ -1776,7 +1835,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
        (let* ((pty     (infer-expr-type cb (second expr)))
               (ptr-reg (lower-expr-to-cfg cb (second expr)))
               (ety     (infer-expr-type cb expr :decay-array nil)))
-         (if (or (type-fn-ptr-p pty) (type-aggregate-p ety) (type-array-p ety))
+         (if (or (type-fn-ptr-p pty) (type-aggregate-p ety) (type-array-p ety) (type-f80-p ety))
              ptr-reg
              (let ((w   (max 1 (type-size ety st)))
                    (sgn (if (type-signed-p ety) 1 0))
@@ -1787,7 +1846,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
        (let* ((ety (infer-expr-type cb expr :decay-array nil))
               (w   (max 1 (type-size ety st))))
          (cond
-           ((or (type-aggregate-p ety) (type-array-p ety))
+           ((or (type-aggregate-p ety) (type-array-p ety) (type-f80-p ety))
             (lower-lvalue-addr cb expr))
            ((member w '(1 2 4 8))
             (multiple-value-bind (base-ex idx-ex) (split-index-operands cb expr)
@@ -1849,7 +1908,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
          (cond
            (bw
             (emit-load-bitfield cb ptr-reg foff fsz boff bw (type-signed-p fty)))
-           ((or (type-aggregate-p fty) (type-array-p fty))
+           ((or (type-aggregate-p fty) (type-array-p fty) (type-f80-p fty))
             (if (zerop foff)
                 ptr-reg
                 (progn
@@ -1875,7 +1934,7 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
          (cond
            (bw
             (emit-load-bitfield cb base-reg foff fsz boff bw (type-signed-p fty)))
-           ((or (type-aggregate-p fty) (type-array-p fty))
+           ((or (type-aggregate-p fty) (type-array-p fty) (type-f80-p fty))
             (if (zerop foff)
                 base-reg
                 (progn
@@ -1924,14 +1983,20 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                      ;; C default argument promotion for variadic / unprototyped args: float -> double
                                      ((and (or (= var-p 1) (null fparams)) (type-f32-p aty)) '(:f64))
                                      (t aty))
-                      collect (if (type-aggregate-p eff-ty)
-                                  (list areg :agg (max 1 (type-size eff-ty st))
-                                        (classify-sysv-aggregate eff-ty st))
-                                  (let* ((coerced (emit-coerce-val cb areg aty eff-ty))
-                                         (acls (cond ((type-f32-p eff-ty) :f32)
-                                                     ((type-f64-p eff-ty) :f64)
-                                                     (t :gp))))
-                                    (list coerced acls)))))
+                      collect (cond
+                                ((type-aggregate-p eff-ty)
+                                 (list areg :agg (max 1 (type-size eff-ty st))
+                                       (classify-sysv-aggregate eff-ty st)
+                                       (type-align eff-ty st)))
+                                ((type-f80-p eff-ty)
+                                 (let ((coerced (emit-coerce-val cb areg aty eff-ty)))
+                                   (list coerced :agg 16 '(:memory) 16)))
+                                (t
+                                 (let* ((coerced (emit-coerce-val cb areg aty eff-ty))
+                                        (acls (cond ((type-f32-p eff-ty) :f32)
+                                                    ((type-f64-p eff-ty) :f64)
+                                                    (t :gp))))
+                                   (list coerced acls))))))
               (arg-specs (if sret-p
                              (cons (list ret-reg :gp) raw-arg-specs)
                              raw-arg-specs))
@@ -1965,14 +2030,15 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
       (t-va-arg
        (let* ((vty    (second expr))
               (ap-reg (lower-expr-to-cfg cb (third expr))))
-         (if (type-aggregate-p vty)
+         (if (or (type-aggregate-p vty) (type-f80-p vty))
              (let* ((sz      (max 1 (type-size vty st)))
                     (alloc   (* 8 (ceiling sz 8)))
-                    (classes (classify-sysv-aggregate vty st))
+                    (classes (if (type-f80-p vty) '(:memory) (classify-sysv-aggregate vty st)))
+                    (align   (type-align vty st))
                     (dst     (cb-fresh-temp cb)))
                (push (cons dst alloc) (cfg-builder-regions cb))
                (cb-emit cb `(cfg-op :lea-local ,dst ,dst))
-               (cb-emit cb `(cfg-op :va-arg-agg ,dst ,ap-reg ,sz ,classes))
+               (cb-emit cb `(cfg-op :va-arg-agg ,dst ,ap-reg ,sz ,classes ,align))
                dst)
              (let ((fp-p (if (type-float-p vty) 1 0))
                    (dst  (cb-fresh-temp cb)))
@@ -1999,14 +2065,20 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                       for areg = (lower-expr-to-cfg cb ae)
                       for decl-ty = (when (and fp-ptys (< idx (length fp-ptys))) (nth idx fp-ptys))
                       for eff-ty = (or decl-ty (if (type-f32-p aty) '(:f64) aty))
-                      collect (if (type-aggregate-p eff-ty)
-                                  (list areg :agg (max 1 (type-size eff-ty st))
-                                        (classify-sysv-aggregate eff-ty st))
-                                  (let* ((coerced (emit-coerce-val cb areg aty eff-ty))
-                                         (acls (cond ((type-f32-p eff-ty) :f32)
-                                                     ((type-f64-p eff-ty) :f64)
-                                                     (t :gp))))
-                                    (list coerced acls)))))
+                      collect (cond
+                                ((type-aggregate-p eff-ty)
+                                 (list areg :agg (max 1 (type-size eff-ty st))
+                                       (classify-sysv-aggregate eff-ty st)
+                                       (type-align eff-ty st)))
+                                ((type-f80-p eff-ty)
+                                 (let ((coerced (emit-coerce-val cb areg aty eff-ty)))
+                                   (list coerced :agg 16 '(:memory) 16)))
+                                (t
+                                 (let* ((coerced (emit-coerce-val cb areg aty eff-ty))
+                                        (acls (cond ((type-f32-p eff-ty) :f32)
+                                                    ((type-f64-p eff-ty) :f64)
+                                                    (t :gp))))
+                                   (list coerced acls))))))
               (arg-specs (if sret-p
                              (cons (list ret-reg :gp) raw-arg-specs)
                              raw-arg-specs))
@@ -2091,6 +2163,22 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
       (t-comma
        (lower-expr-to-cfg cb (second expr))
        (lower-expr-to-cfg cb (third expr)))
+      (t-stmt-expr
+       (let* ((sts (second expr))
+              (last-st (car (last sts))))
+         (if (null sts)
+             (let ((z (cb-fresh-temp cb)))
+               (cb-emit cb `(cfg-op :mov ,z 0))
+               z)
+             (progn
+               (lower-stmts-to-cfg cb (butlast sts))
+               (if (and (consp last-st) (eq (car last-st) 't-expr-stmt))
+                   (lower-expr-to-cfg cb (second last-st))
+                   (progn
+                     (lower-stmts-to-cfg cb (list last-st))
+                     (let ((z (cb-fresh-temp cb)))
+                       (cb-emit cb `(cfg-op :mov ,z 0))
+                       z)))))))
       (t-unary
        (let* ((op (second expr))
               (val (lower-expr-to-cfg cb (third expr)))
@@ -2220,7 +2308,11 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
          (emit-store-bitfield cb base-reg off (max 1 (type-size target-ty st))
                               boff bw vreg (type-signed-p target-ty))))
       ((and (consp val-expr) (eq (car val-expr) 't-init-list))
-       (lower-local-init-list cb base-reg target-ty (second val-expr) off))
+       (if (or (type-aggregate-p target-ty) (type-array-p target-ty))
+           (lower-local-init-list cb base-reg target-ty (second val-expr) off)
+           ;; Superfluous braces around scalar initializer: e.g. { (1) }
+           (when (second val-expr)
+             (lower-local-init-value cb base-reg target-ty (first (second val-expr)) off boff bw))))
       ((and (consp val-expr) (eq (car val-expr) 't-str) (type-array-p target-ty))
        (let* ((sreg (lower-expr-to-cfg cb val-expr))
               (dst-addr (if (zerop off)
@@ -2230,14 +2322,18 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                               t1)))
               (cpy-sz (min (max 1 (type-size target-ty st)) (1+ (length (second val-expr))))))
          (cb-emit cb `(cfg-op :memcpy ,dst-addr ,sreg ,cpy-sz))))
-      ((type-aggregate-p target-ty)
-       (let* ((sreg (lower-expr-to-cfg cb val-expr))
-              (dst-addr (if (zerop off)
-                            base-reg
-                            (let ((t1 (cb-fresh-temp cb)))
-                              (cb-emit cb `(cfg-op :add-off ,t1 ,base-reg ,off))
-                              t1))))
-         (cb-emit cb `(cfg-op :memcpy ,dst-addr ,sreg ,(max 1 (type-size target-ty st))))))
+      ((or (type-aggregate-p target-ty) (type-f80-p target-ty))
+       (let ((sz (type-size target-ty st)))
+         (when (> sz 0)
+           (let* ((ety-in (infer-expr-type cb val-expr))
+                  (raw  (lower-expr-to-cfg cb val-expr))
+                  (sreg (if (type-f80-p target-ty) (emit-coerce-val cb raw ety-in target-ty) raw))
+                  (dst-addr (if (zerop off)
+                                base-reg
+                                (let ((t1 (cb-fresh-temp cb)))
+                                  (cb-emit cb `(cfg-op :add-off ,t1 ,base-reg ,off))
+                                  t1))))
+             (cb-emit cb `(cfg-op :memcpy ,dst-addr ,sreg ,sz))))))
       (t
        (let* ((ety-in (infer-expr-type cb val-expr))
               (raw (lower-expr-to-cfg cb val-expr))
@@ -2266,10 +2362,76 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                     (eoff (+ cur-off (* (second step) esz))))
                (lower-local-desig-path cb base-reg ety rest val-expr eoff))))))))
 
-(defun lower-local-init-list (cb base-reg ty init-elems base-off)
-  "Store elements of a local aggregate/array initializer list into stack region at BASE-REG + BASE-OFF."
+(defun consume-local-init-items (cb base-reg ty items base-off &key (already-braced nil))
+  "C99 §6.7.9 brace-elision consumer for local aggregate/array initializers.
+Returns remaining ITEMS."
   (let ((st (mod-env-structs (cfg-builder-env cb))))
     (cond
+      ((null items) nil)
+      ((and (not already-braced)
+            (consp (car items))
+            (eq (caar items) 't-init-list))
+       (lower-local-init-value cb base-reg ty (car items) base-off)
+       (cdr items))
+      ((and (not already-braced)
+            (type-array-p ty)
+            (consp (car items))
+            (eq (caar items) 't-str))
+       (lower-local-init-value cb base-reg ty (car items) base-off)
+       (cdr items))
+      ((and (not already-braced)
+            (type-aggregate-p ty)
+            (type-aggregate-p (infer-expr-type cb (car items))))
+       (lower-local-init-value cb base-reg ty (car items) base-off)
+       (cdr items))
+      ((type-array-p ty)
+       (let* ((ety (second ty))
+              (cnt (or (third ty) 0))
+              (esz (max 1 (type-size ety st)))
+              (rem items))
+         (if (> cnt 0)
+             (dotimes (i cnt rem)
+               (when rem
+                 (setf rem (consume-local-init-items cb base-reg ety rem (+ base-off (* i esz))))))
+             (let ((i 0))
+               (loop while rem
+                     do (setf rem (consume-local-init-items cb base-reg ety rem (+ base-off (* i esz))))
+                        (incf i))
+               rem))))
+      ((type-union-p ty)
+       (let* ((lay (gethash (second ty) st))
+              (f0  (when lay (first (struct-layout-fields lay)))))
+         (if f0
+             (consume-local-init-items cb base-reg (second f0) items (+ base-off (third f0)))
+             (cdr items))))
+      ((type-struct-p ty)
+       (let* ((lay (gethash (second ty) st))
+              (fields (when lay (struct-layout-fields lay)))
+              (rem items))
+         (dolist (f fields rem)
+           (unless (and (string= (first f) "") (sixth f))
+             (when rem
+               (if (sixth f)
+                   (progn
+                     (lower-local-init-value cb base-reg (second f) (car rem)
+                                             (+ base-off (third f)) (fifth f) (sixth f))
+                     (setf rem (cdr rem)))
+                   (setf rem (consume-local-init-items cb base-reg (second f) rem
+                                                       (+ base-off (third f))))))))))
+      (t
+       (lower-local-init-value cb base-reg ty (car items) base-off)
+       (cdr items)))))
+
+(defun lower-local-init-list (cb base-reg ty init-elems base-off)
+  "Store elements of a local aggregate/array initializer list into stack region at BASE-REG + BASE-OFF."
+  (let* ((st (mod-env-structs (cfg-builder-env cb)))
+         (has-desig (some (lambda (el)
+                            (and (consp el)
+                                 (member (car el) '(t-desig-idx t-desig-field t-desig-path))))
+                          init-elems)))
+    (cond
+      ((and (not has-desig) (or (type-array-p ty) (type-aggregate-p ty)))
+       (consume-local-init-items cb base-reg ty init-elems base-off :already-braced t))
       ((type-array-p ty)
        (let* ((ety (second ty))
               (esz (max 1 (type-size ety st)))
@@ -2469,19 +2631,27 @@ Returns (values case-list case-ht def-lbl)."
            (setf (gethash name (cfg-builder-local-types cb)) ty)
            (pushnew vreg (cfg-builder-locals cb) :test #'string=)
            (cond
-             ((or (type-array-p ty) (type-aggregate-p ty))
+             ((or (type-array-p ty) (type-aggregate-p ty) (type-f80-p ty))
               (let ((sz (max 1 (type-size ty st))))
                 (push (cons vreg sz) (cfg-builder-regions cb))
                 (cb-emit cb `(cfg-op :lea-local ,vreg ,vreg))
                 (when init
                   (cb-emit cb `(cfg-op :memzero ,vreg ,sz))
                   (cond
-                    ((and (consp init) (eq (car init) 't-init-list))
+                    ((and (consp init) (eq (car init) 't-init-list) (not (type-f80-p ty)))
                      (lower-local-init-list cb vreg ty (second init) 0))
                     ((and (consp init) (eq (car init) 't-str) (type-array-p ty))
                      (let ((sreg (lower-expr-to-cfg cb init))
                            (cpy-sz (min sz (1+ (length (second init))))))
                        (cb-emit cb `(cfg-op :memcpy ,vreg ,sreg ,cpy-sz))))
+                    ((type-f80-p ty)
+                     (let* ((inner (if (and (consp init) (eq (car init) 't-init-list))
+                                       (or (first (second init)) '(t-lit 0))
+                                       init))
+                            (ity  (infer-expr-type cb inner))
+                            (raw  (lower-expr-to-cfg cb inner))
+                            (sreg (emit-coerce-val cb raw ity ty)))
+                       (cb-emit cb `(cfg-op :memcpy ,vreg ,sreg 16))))
                     (t
                      (let ((sreg (lower-expr-to-cfg cb init)))
                        (cb-emit cb `(cfg-op :memcpy ,vreg ,sreg ,sz))))))))
@@ -2644,15 +2814,18 @@ Returns (values case-list case-ht def-lbl)."
     (dolist (p params)
       (let ((pty (second p)))
         (cond
-          ((type-aggregate-p pty)
+          ((or (type-aggregate-p pty) (type-f80-p pty))
            (let* ((sz (max 1 (type-size pty st)))
-                  (classes (classify-sysv-aggregate pty st))
+                  (pal (type-align pty st))
+                  (classes (if (type-f80-p pty) '(:memory) (classify-sysv-aggregate pty st)))
                   (need-gp (count :integer classes))
                   (need-fp (count :sse classes)))
              (if (or (equal classes '(:memory))
                      (> (+ n-gp need-gp) 6)
                      (> (+ n-fp need-fp) 8))
-                 (incf n-stk (ceiling sz 8))
+                 (progn
+                   (when (and (>= pal 16) (oddp n-stk)) (incf n-stk))
+                   (incf n-stk (ceiling sz 8)))
                  (progn (incf n-gp need-gp) (incf n-fp need-fp)))))
           ((type-float-p pty)
            (if (< n-fp 8) (incf n-fp) (incf n-stk)))
@@ -2666,7 +2839,7 @@ Returns (values case-list case-ht def-lbl)."
               (pty   (second p)))
           (setf (gethash pname (cfg-builder-local-types cb)) pty)
           (pushnew (var-to-reg pname) (cfg-builder-locals cb) :test #'string=)
-          (when (type-aggregate-p pty)
+          (when (or (type-aggregate-p pty) (type-f80-p pty))
             (push (cons (var-to-reg pname) (max 1 (type-size pty st)))
                   (cfg-builder-regions cb)))))
     (cb-start-block cb "entry")
@@ -2675,11 +2848,26 @@ Returns (values case-list case-ht def-lbl)."
       (let ((z (cb-fresh-temp cb)))
         (cb-emit cb `(cfg-op :mov ,z 0))
         (cb-finish-block cb `(cfg-ret ,z))))
+    ;; Ensure every non-parameter local aggregate/array region has its :lea-local initialized
+    ;; at function entry so `goto` / `switch` jumping over a declaration never leaves its slot uninitialized.
+    (let* ((param-vregs (mapcar (lambda (p) (var-to-reg (first p))) params))
+           (all-regions (nreverse (cfg-builder-regions cb)))
+           (blocks      (nreverse (cfg-builder-blocks cb)))
+           (init-leas   (loop for reg in all-regions
+                              for rname = (car reg)
+                              unless (member rname param-vregs :test #'string=)
+                                collect `(cfg-op :lea-local ,rname ,rname))))
+      (when (and init-leas blocks)
+        (let ((entry (first blocks)))
+          (setf (first blocks)
+                `(cfg-block ,(second entry)
+                            ,(append init-leas (third entry))
+                            ,(fourth entry)))))
       `(cfg-fn ,name ,(mapcar #'first params)
                ,(nreverse (cfg-builder-locals cb))
-               ,(nreverse (cfg-builder-regions cb))
-               ,(nreverse (cfg-builder-blocks cb))
-               ,static-p))))
+               ,all-regions
+               ,blocks
+               ,static-p)))))
 
 ;;; ===========================================================================
 ;;; 6. P-IR Rendering & PIE-Safe SysV AMD64 x86-64 Codegen
@@ -2719,9 +2907,11 @@ Returns (values case-list case-ht def-lbl)."
          (:load-idx      (format nil "load ~A, [~A]" dst (first args)))
          (:load-off      (format nil "load ~A, [~A]" dst (first args)))
          (:load-global   (format nil "load ~A, [%g_~A]" dst (first args)))
+         (:load-f80      (format nil "load ~A, [~A]" dst (first args)))
          (:store-idx     (format nil "store ~A, [~A]" dst (first args)))
          (:store-off     (format nil "store ~A, [~A]" dst (first args)))
          (:store-global  (format nil "store ~A, [%g_~A]" dst (first args)))
+         (:store-f80     (format nil "store ~A, [~A]" dst (first args)))
          (:memcpy        (format nil "store ~A, [~A]" dst (first args)))
          (:memzero       (format nil "store ~A, [~A]" dst dst))
          (:call          (format nil "call ~A, ~A" dst (first args)))
@@ -2950,11 +3140,14 @@ Returns (values case-list case-ht def-lbl)."
                      ((and (consp init) (member (car init) '(:str :sym :sym-off))) 1)
                      (t 0))))
          (format out "    .byte ~D~%" bval)))
-      ;; Floating-point scalar (:f32 / :f64)
+      ;; Floating-point scalar (:f32 / :f64 / :f80)
       ((and (type-f32-p ty) (realp init))
        (format out "    .long 0x~8,'0X~%" (float-to-ieee32-bits init)))
       ((and (type-f64-p ty) (realp init))
        (format out "    .quad 0x~16,'0X~%" (float-to-ieee64-bits init)))
+      ((and (type-f80-p ty) (realp init))
+       (multiple-value-bind (sig80 sign-exp) (float-to-x87-80-bits init)
+         (format out "    .quad 0x~16,'0X~%    .word 0x~4,'0X~%    .zero 6~%" sig80 sign-exp)))
       ;; Integer scalar (including truncated float if cast/assigned)
       ((realp init)
        (let ((iv (truncate init)))
@@ -3251,12 +3444,15 @@ used-list is a list of (vreg reg64 reg32)."
                                ((eq acls :agg)
                                 (let* ((asz     (third aspec))
                                        (classes (fourth aspec))
+                                       (arg-al  (or (fifth aspec) 8))
                                        (need-gp (count :integer classes))
                                        (need-fp (count :sse classes)))
                                   (if (or (equal classes '(:memory))
                                           (> (+ gp-idx need-gp) 6)
                                           (> (+ xmm-idx need-fp) 8))
                                       (let ((nwords (ceiling asz 8)))
+                                        (when (and (>= arg-al 16) (oddp (length stack-args)))
+                                          (push '(:pad) stack-args))
                                         (dotimes (wi nwords)
                                           (push (list :mem ar (* 8 wi)) stack-args)))
                                       (loop for cls in classes
@@ -3292,10 +3488,14 @@ used-list is a list of (vreg reg64 reg32)."
                            (when (> pad-bytes 0)
                              (format out "    subq $8, %rsp~%"))
                            (dolist (sa (reverse stack-args))
-                             (if (eq (first sa) :mem)
-                                 (format out "    movq ~A, %rax~%    pushq ~D(%rax)~%"
-                                         (slot-ref (second sa)) (third sa))
-                                 (format out "    pushq ~A~%" (slot-ref (second sa)))))
+                             (cond
+                               ((eq (first sa) :pad)
+                                (format out "    subq $8, %rsp~%"))
+                               ((eq (first sa) :mem)
+                                (format out "    movq ~A, %rax~%    pushq ~D(%rax)~%"
+                                        (slot-ref (second sa)) (third sa)))
+                               (t
+                                (format out "    pushq ~A~%" (slot-ref (second sa))))))
                            (dolist (gl gp-loads)
                              (if (eq (first gl) :mem)
                                  (format out "    movq ~A, %rax~%    movq ~D(%rax), ~A~%"
@@ -3345,10 +3545,12 @@ used-list is a list of (vreg reg64 reg32)."
                       for vreg = (var-to-reg p)
                       for ps = (slot-ref vreg)
                       do (cond
-                           ((type-aggregate-p pty)
+                           ((or (type-aggregate-p pty) (type-f80-p pty))
                             (let* ((roff    (gethash vreg reg-offs))
                                    (psz     (max 1 (type-size pty (mod-env-structs me))))
-                                   (classes (classify-sysv-aggregate pty (mod-env-structs me)))
+                                   (pal     (type-align pty (mod-env-structs me)))
+                                   (classes (if (type-f80-p pty) '(:memory)
+                                                (classify-sysv-aggregate pty (mod-env-structs me))))
                                    (need-gp (count :integer classes))
                                    (need-fp (count :sse classes)))
                               ;; Initialize param slot with address of its local stack copy
@@ -3357,6 +3559,7 @@ used-list is a list of (vreg reg64 reg32)."
                                       (> (+ gp-idx need-gp) 6)
                                       (> (+ xmm-idx need-fp) 8))
                                   (let ((nwords (ceiling psz 8)))
+                                    (when (and (>= pal 16) (oddp stk-idx)) (incf stk-idx))
                                     (dotimes (wi nwords)
                                       (format out "    movq ~D(%rbp), %rax~%    movq %rax, ~D(%rbp)~%"
                                               (+ 16 (* 8 (+ stk-idx wi))) (+ roff (* 8 wi))))
@@ -3859,6 +4062,14 @@ used-list is a list of (vreg reg64 reg32)."
                                         (format out "    movq ~A@GOTPCREL(%rip), %r10~%" gname)
                                         (emit-mem-store dst "0(%r10)" w))
                                       (emit-mem-store dst (format nil "~A(%rip)" gname) w))))
+                               (:load-f80
+                                (let ((src-ptr (first args)))
+                                  (format out "    movq ~A, %rax~%    fldt 0(%rax)~%    fstpl -8(%rsp)~%    movq -8(%rsp), %rax~%    movq %rax, ~A~%"
+                                          (slot-ref src-ptr) (slot-ref dst))))
+                               (:store-f80
+                                (let ((f64-val (first args)))
+                                  (format out "    movq ~A, %rdx~%    movq %rdx, -8(%rsp)~%    fldl -8(%rsp)~%    movq ~A, %rax~%    fstpt 0(%rax)~%"
+                                          (slot-ref f64-val) (slot-ref dst))))
                                (:memcpy
                                 (let ((src-reg (first args)) (nbytes (second args)))
                                   (format out "    movq ~A, %rdi~%    movq ~A, %rsi~%    movq $~D, %rcx~%    rep movsb~%"
@@ -3974,6 +4185,7 @@ used-list is a list of (vreg reg64 reg32)."
                                 (let* ((ap-reg   (first args))
                                        (sz       (second args))
                                        (classes  (third args))
+                                       (align    (or (fourth args) 8))
                                        (aligned  (* 8 (ceiling sz 8)))
                                        (need-gp  (count :integer classes))
                                        (need-fp  (count :sse classes))
@@ -3982,6 +4194,8 @@ used-list is a list of (vreg reg64 reg32)."
                                   (if (or (equal classes '(:memory)) (> sz 16))
                                       (progn
                                         (format out "    movq 8(%rcx), %rsi~%")
+                                        (when (>= align 16)
+                                          (format out "    addq $15, %rsi~%    andq $-16, %rsi~%"))
                                         (format out "    leaq ~D(%rsi), %rax~%" aligned)
                                         (format out "    movq %rax, 8(%rcx)~%")
                                         (format out "    movq ~A, %rdi~%" (slot-ref dst))
@@ -4165,6 +4379,7 @@ used-list is a list of (vreg reg64 reg32)."
     (mini-desig-idx   `(t-desig-idx ,(second expr) ,(rewrite-surface-expr (third expr))))
     (mini-desig-path  `(t-desig-path ,(second expr) ,(rewrite-surface-expr (third expr))))
     (mini-compound-lit `(t-compound-lit ,(second expr) ,(rewrite-surface-expr (third expr))))
+    (mini-stmt-expr    `(t-stmt-expr ,(rewrite-surface-stmts (second expr))))
     (mini-binop       `(t-binop ,(second expr)
                                 ,(rewrite-surface-expr (third expr))
                                 ,(rewrite-surface-expr (fourth expr))))))
@@ -4245,7 +4460,9 @@ used-list is a list of (vreg reg64 reg32)."
      (dolist (e (second expr))
        (setf errors (check-scope-expr e scope globals fns fn-name errors))))
     ((mini-desig-field mini-desig-idx mini-desig-path mini-compound-lit)
-     (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors))))
+     (setf errors (check-scope-expr (third expr) scope globals fns fn-name errors)))
+    (mini-stmt-expr
+     (setf errors (check-scope-stmts (second expr) scope globals fns fn-name errors))))
   errors)
 
 (defun check-scope-stmts (stmts scope globals fns fn-name errors)
@@ -4654,7 +4871,7 @@ algebraic identities, copy propagation, and function-wide dead-temp elimination.
               t-label t-c-goto t-break t-continue t-return
               t-binop t-land t-lor t-ternary t-comma t-unary t-pre-inc t-post-inc
               t-assign t-compound-assign t-cast t-init-list
-              t-desig-field t-desig-idx t-desig-path t-compound-lit
+              t-desig-field t-desig-idx t-desig-path t-compound-lit t-stmt-expr
               t-index t-field-ptr t-field-val t-addr t-deref
               t-call t-call-indirect t-va-start t-va-copy t-va-arg t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
   (:verify (ast ctx)
@@ -4697,7 +4914,7 @@ algebraic identities, copy propagation, and function-wide dead-temp elimination.
               mini-do-while mini-switch mini-case mini-default mini-label mini-c-goto mini-break mini-continue
               mini-return mini-binop mini-land mini-lor mini-ternary mini-comma mini-unary
               mini-pre-inc mini-post-inc mini-assign mini-compound-assign mini-cast mini-init-list
-              mini-desig-field mini-desig-idx mini-desig-path mini-compound-lit
+              mini-desig-field mini-desig-idx mini-desig-path mini-compound-lit mini-stmt-expr
               mini-index mini-field-ptr mini-field-val mini-addr mini-deref
               mini-call mini-call-indirect mini-va-start mini-va-copy mini-va-arg mini-fn-ref mini-sizeof mini-sizeof-expr
               mini-str mini-var mini-lit))

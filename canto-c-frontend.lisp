@@ -34,6 +34,8 @@
 (defvar *extra-globals* nil
   "Anonymous static globals synthesized during lowering (e.g., file-scope compound literals, wide strings).")
 (defvar *extra-global-idx* 0)
+(defvar *fn-used-names* nil
+  "Per-function alpha-renaming set so GNU statement expressions inside expressions rename locals cleanly.")
 
 (defun emit-anon-static-global (prefix mty minit)
   "Emit a fresh anonymous static mini-global and return its symbol name."
@@ -53,9 +55,14 @@ Returns (values lowered-val remaining-items)."
   (let ((rty (vacietis::resolve-named-aggregate ty)))
     (cond
       ((null items) (values :zero nil))
-      ;; Braced sub-initializer for a child aggregate consumes 1 item directly via lower-global-init
+      ;; Braced sub-initializer or compound literal for a child aggregate consumes 1 item directly
       ((and (not already-braced)
-            (consp (car items)) (eq (caar items) :init-list))
+            (consp (car items))
+            (or (eq (caar items) :init-list)
+                (and (eq (caar items) :compound-lit)
+                     (or (vacietis:struct-type-p rty)
+                         (vacietis:union-type-p rty)
+                         (vacietis:array-type-p rty)))))
        (values (lower-global-init (car items) rty cstate) (cdr items)))
       ;; String / wide-string literal initializing an array consumes 1 item
       ((and (not already-braced)
@@ -292,10 +299,25 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                        ((and (consp it) (eq (car it) :desig-field))
                         (let* ((fn (second it))
                                (sl (find fn slots :key #'vacietis::slot-name :test #'equal)))
-                          (setf chosen-name fn
-                                chosen-val (lower-global-init (third it)
-                                                              (when sl (vacietis::slot-type sl))
-                                                              cstate))))
+                          (if sl
+                              (setf chosen-name fn
+                                    chosen-val (lower-global-init (third it) (vacietis::slot-type sl) cstate))
+                              ;; Check anonymous nested struct/union member of the union
+                              (let ((anon-sl
+                                      (find-if (lambda (s)
+                                                 (and (null (vacietis::slot-name s))
+                                                      (let ((st (vacietis::resolve-named-aggregate (vacietis::slot-type s))))
+                                                        (and (vacietis:struct-type-p st)
+                                                             (find fn (vacietis:struct-type-slots st)
+                                                                   :key #'vacietis::slot-name :test #'equal)))))
+                                               slots)))
+                                (when anon-sl
+                                  (setf chosen-name ""
+                                        chosen-val (apply-desig-path
+                                                    (if (equal chosen-name "") chosen-val :zero)
+                                                    (vacietis::slot-type anon-sl)
+                                                    (list (list :field fn))
+                                                    (third it))))))))
                        ((and (consp it) (eq (car it) :desig-path))
                         (let* ((step0 (first (second it)))
                                (fn (when (eq (first step0) :field) (second step0)))
@@ -341,8 +363,14 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                         (incf pos))))
                    `(:init-list ,(coerce vec 'list))))
                 (t
-                 `(:init-list ,(mapcar (lambda (el) (or (lower-global-init el nil cstate) :zero))
-                                       raw-items)))))))
+                 (if (and (= (length raw-items) 1)
+                          (not (or (vacietis:struct-type-p resolved-ty)
+                                   (vacietis:union-type-p resolved-ty)
+                                   (vacietis:array-type-p resolved-ty))))
+                     ;; Superfluous braces around scalar initializer: e.g. { (1) }
+                     (lower-global-init (first raw-items) resolved-ty cstate)
+                     `(:init-list ,(mapcar (lambda (el) (or (lower-global-init el nil cstate) :zero))
+                                           raw-items))))))))
          ((:unary :binop :ternary :land :lor :sizeof-type :sizeof-expr)
           (vacietis::eval-const-expr nil init))
          (otherwise nil))))))
@@ -516,7 +544,12 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                    (second expr))))
        (:compound-lit
         `(canto.mini::mini-compound-lit ,(vacietis:c-type-to-mini-type (second expr))
-                                        ,(lower-c-expr (third expr) env-stack cstate)))))))
+                                        ,(lower-c-expr (third expr) env-stack cstate)))
+       (:stmt-expr
+        `(canto.mini::mini-stmt-expr
+          ,(lower-c-stmts (second expr) env-stack
+                          (or *fn-used-names* (make-hash-table :test #'equal))
+                          cstate)))))))
 
 (defun lower-c-stmts (stmts env-stack used-names cstate)
   "Lower a list of Vacietis C statements into CANTO MiniSurface statements,
@@ -708,10 +741,11 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
              (used     (make-hash-table :test #'equal)))
         (dolist (p mparams)
           (setf (gethash (first p) used) t))
-        (push `(canto.mini::mini-fn ,fname ,mparams ,ret-ty
-                                    ,(lower-c-stmts body nil used cstate)
-                                    ,static-p ,var-p)
-              fns)))
+        (let ((*fn-used-names* used))
+          (push `(canto.mini::mini-fn ,fname ,mparams ,ret-ty
+                                      ,(lower-c-stmts body nil used cstate)
+                                      ,static-p ,var-p)
+                fns))))
     `(canto.mini::mini-module
       ,(nreverse structs)
       ,(nreverse externs)

@@ -18,12 +18,14 @@
     "inline" "__inline" "__inline__" "restrict" "__restrict" "__restrict__"
     "__extension__" "_Noreturn" "__const" "__volatile__" "__signed__"))
 
-(defstruct c-type)
+(defstruct c-type
+  (const-p nil))
 
 (defstruct (prim-type (:include c-type))
   kind      ; :void :i8 :u8 :i16 :u16 :i32 :u32 :i64 :u64 :f32 :f64
   size      ; byte size (0, 1, 2, 4, 8)
-  signed-p) ; boolean
+  signed-p  ; boolean
+  (c-rank nil)) ; optional C rank qualifier (:char :schar :uchar :long :llong) for _Generic
 
 (defstruct (pointer-to (:include c-type))
   type)
@@ -64,7 +66,8 @@
     (:i64  (make-prim-type :kind :i64  :size 8 :signed-p t))
     (:u64  (make-prim-type :kind :u64  :size 8 :signed-p nil))
     (:f32  (make-prim-type :kind :f32  :size 4 :signed-p t))
-    (:f64  (make-prim-type :kind :f64  :size 8 :signed-p t))))
+    (:f64  (make-prim-type :kind :f64  :size 8 :signed-p t))
+    (:f80  (make-prim-type :kind :f80  :size 16 :signed-p t))))
 
 (defun align-up-bytes (n align)
   (if (<= align 1)
@@ -170,7 +173,9 @@
                       (when (> (+ (- bit-off unit-start) bw) ubits)
                         (setf bit-off (+ unit-start ubits)))))
                   (incf bit-off bw))))))
-         (max 1 (align-up-bytes (ceiling bit-off 8) (if packed 1 max-al)))))
+         (if (null (struct-type-slots ty))
+             0
+             (max 1 (align-up-bytes (ceiling bit-off 8) (if packed 1 max-al))))))
       ((union-type-p ty)
        ;; All union members start at offset 0; size is aligned max member size
        (let ((max-sz 0)
@@ -259,6 +264,7 @@ Returns (values byte-offset field-c-type) or (values nil nil) if not found."
        (:u64  '(:u64))
        (:f32  '(:f32))
        (:f64  '(:f64))
+       (:f80  '(:f80))
        (otherwise '(:i32))))
     ((enum-type-p type) (if (enum-type-signed-p type) '(:i32) '(:u32)))
     ((pointer-to-p type)

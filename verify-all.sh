@@ -665,6 +665,75 @@ int main(void) {
 EOF
     bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/c99_conformance.c" -o "$TMP_DIR/c99_conformance" >/dev/null 2>&1
     "$TMP_DIR/c99_conformance"
+
+    # C11/GNU & x87 long double conformance regression (c-testsuite 220/220)
+    cat > "$TMP_DIR/c11_gnu_f80_conformance.c" << 'EOF'
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+
+struct Empty {};
+struct HfaLD2 { long double a, b; } g_hfa_ld2 = { 32.1, 32.2 };
+static struct HfaLD2 ret_ld2(void) { return g_hfa_ld2; }
+
+static int check_va_ld(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int lead = va_arg(ap, int);
+    struct HfaLD2 x = va_arg(ap, struct HfaLD2);
+    va_end(ap);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d %.1Lf %.1Lf", lead, x.a, x.b);
+    return strcmp(buf, "7 32.1 32.2") == 0;
+}
+
+static int test_goto_over_array(int skip) {
+    if (skip) goto after;
+    int arr[4];
+after:
+    arr[0] = 13;
+    arr[3] = 29;
+    return arr[0] + arr[3];
+}
+
+int main(void) {
+    /* 1. goto jumping past local array decl */
+    if (test_goto_over_array(1) != 42) return 1;
+
+    /* 2. GNU statement expressions ({ ... }) */
+    int se = ({ int x = 10; int y = ({ int z = 5; z * 4; }); x + y; });
+    if (se != 30) return 2;
+
+    /* 3. C11 _Generic */
+    int gi = 0;
+    const int *gp = &gi;
+    int g1 = _Generic(gi, char: 1, int: 2, long: 3, default: 9);
+    int g2 = _Generic(gp, int *: 1, const int *: 4, default: 9);
+    int g3 = _Generic((signed char)0, char: 1, signed char: 5, unsigned char: 6, default: 9);
+    if (g1 != 2 || g2 != 4 || g3 != 5) return 3;
+
+    /* 4. Empty struct, GNU range designators, local brace-elision */
+    if (sizeof(struct Empty) != 0) return 4;
+    int rarr[6] = { [1 ... 3] = 7, [5] = 9 };
+    if (rarr[0] != 0 || rarr[1] != 7 || rarr[2] != 7 || rarr[3] != 7 || rarr[4] != 0 || rarr[5] != 9) return 5;
+    struct Pair { int a[2]; int b; };
+    struct Pair lp[2] = { 1, 2, 3, 4, 5, 6 };
+    if (lp[0].b != 3 || lp[1].a[0] != 4 || lp[1].b != 6) return 6;
+
+    /* 5. 80-bit x87 long double struct pass/return/va_arg & %Lf */
+    if (sizeof(long double) != 16) return 7;
+    struct HfaLD2 r = ret_ld2();
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.1Lf %.1Lf", r.a, r.b);
+    if (strcmp(buf, "32.1 32.2") != 0) return 8;
+    if (!check_va_ld("ok", 7, g_hfa_ld2)) return 9;
+
+    printf("PASS: C11 _Generic, GNU stmt-expr/range-desig, goto-array & x87 long double\n");
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/c11_gnu_f80_conformance.c" -o "$TMP_DIR/c11_gnu_f80_conformance" >/dev/null 2>&1
+    "$TMP_DIR/c11_gnu_f80_conformance"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi
