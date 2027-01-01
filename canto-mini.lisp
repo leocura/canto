@@ -1066,26 +1066,81 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
         (intersection r1 w2 :test #'equal)
         (intersection w1 w2 :test #'equal))))
 
-(defun pick-ready-op (pending target-stress)
-  "Dependency-DAG lookahead: return the earliest ready op in PENDING with TARGET-STRESS, or NIL."
-  (let ((prior '()))
-    (dolist (op pending)
-      (when (= (op-stress (second op)) target-stress)
-        (unless (some (lambda (prev) (ops-conflict-p prev op)) prior)
-          (return-from pick-ready-op op)))
-      (push op prior))
-    nil))
+(defun coupled-cmp-select-consumer (op pending)
+  "If OP is a :cmp defining a temp used solely by a :select in PENDING, return that :select op."
+  (when (and (eq (second op) :cmp) (temp-reg-p (third op)))
+    (let ((dst (third op))
+          (sel nil)
+          (uses 0))
+      (dolist (p pending)
+        (unless (eq p op)
+          (when (member dst (cfg-op-reads p) :test #'equal)
+            (incf uses)
+            (when (and (eq (second p) :select) (equal (fourth p) dst))
+              (setf sel p)))))
+      (when (and sel (= uses 1))
+        sel))))
+
+(defun pick-ready-op (pending target-stress &key preferred-op (allow-coupled-cmp t))
+  "Dependency-DAG lookahead: return the earliest ready op in PENDING with TARGET-STRESS, or NIL.
+Keeps coupled (:cmp -> :select) pairs adjacent by deferring :cmp until :select's other
+dependencies are scheduled, and prioritizing PREFERRED-OP (e.g. the coupled :select) next."
+  (labels ((ready-p (op)
+             (let ((prior '()))
+               (dolist (p pending)
+                 (when (eq p op) (return))
+                 (push p prior))
+               (not (some (lambda (prev) (ops-conflict-p prev op)) prior))))
+           (cmp-blocked-by-select-p (op)
+             (let ((sel (coupled-cmp-select-consumer op pending)))
+               (when sel
+                 (or (not allow-coupled-cmp)
+                     ;; Defer :cmp until every op before :select (other than :cmp itself)
+                     ;; that conflicts with :select has already been scheduled.
+                     (let ((prior '()))
+                       (dolist (p pending)
+                         (when (eq p sel) (return))
+                         (unless (eq p op) (push p prior)))
+                       (some (lambda (prev) (ops-conflict-p prev sel)) prior)))))))
+    ;; 1. If a coupled :select was just unlocked by its :cmp, emit it immediately.
+    (when (and preferred-op
+               (= (op-stress (second preferred-op)) target-stress)
+               (member preferred-op pending :test #'eq)
+               (ready-p preferred-op))
+      (return-from pick-ready-op preferred-op))
+    ;; 2. Normal ready scan, deferring coupled :cmp until its :select is ready (and beat allows).
+    (let ((fallback-cmp nil))
+      (dolist (op pending)
+        (when (and (= (op-stress (second op)) target-stress) (ready-p op))
+          (if (cmp-blocked-by-select-p op)
+              (unless fallback-cmp (setf fallback-cmp op))
+              (return-from pick-ready-op op))))
+      ;; 3. If nothing else is ready and allow-coupled-cmp is T, don't deadlock on a deferred :cmp.
+      (when (and allow-coupled-cmp fallback-cmp
+                 (let ((sel (coupled-cmp-select-consumer fallback-cmp pending)))
+                   (not (some (lambda (prev)
+                                (and (not (eq prev fallback-cmp))
+                                     (not (eq prev sel))
+                                     (ops-conflict-p prev sel)))
+                              pending))))
+        fallback-cmp))))
 
 (defun simulate-meter-prefix (pending prefix line-idx)
   "Dry-run scheduling PREFIX stresses against PENDING without mutating PENDING.
 Returns (values real-count total-pads total-ops)."
   (let ((sim (copy-list pending))
-        (real 0))
-    (dolist (st prefix)
-      (let ((chosen (pick-ready-op sim st)))
-        (when chosen
-          (setf sim (remove chosen sim :count 1))
-          (incf real))))
+        (real 0)
+        (pref nil))
+    (loop for cell on prefix
+          for st = (car cell)
+          for next-st = (cadr cell)
+          for allow-cmp = (or (null next-st) (= next-st 0))
+          do (let ((chosen (pick-ready-op sim st :preferred-op pref :allow-coupled-cmp allow-cmp)))
+               (setf pref nil)
+               (when chosen
+                 (setf pref (coupled-cmp-select-consumer chosen sim))
+                 (setf sim (remove chosen sim :count 1))
+                 (incf real))))
     (let* ((plen (length prefix))
            (prefix-pads (- plen real))
            (ends-with-term (and (null sim) (oddp line-idx)))
@@ -1131,20 +1186,37 @@ Returns (values real-count total-pads total-ops)."
   (and (stringp blk-label)
        (not (null (search "ritornello" blk-label :test #'char-equal)))))
 
+(defun find-br-cmp-op (ops term)
+  "If TERM is (cfg-br cond ...) and OPS contains a single-use :cmp defining COND
+with no subsequent conflicting op in OPS, return that :cmp op so the scheduler can
+right-align it directly before cfg-br (preserving cmp+jcc fusion in --meter=strict)."
+  (when (and (eq (car term) 'cfg-br) ops)
+    (let* ((cond-reg (second term))
+           (cmp-op (find-if (lambda (op)
+                              (and (eq (second op) :cmp)
+                                   (equal (third op) cond-reg)))
+                            ops :from-end t)))
+      (when cmp-op
+        (let ((after (cdr (member cmp-op ops :test #'eq))))
+          (unless (some (lambda (op) (ops-conflict-p cmp-op op)) after)
+            cmp-op))))))
+
 (defun schedule-block-to-stanzas (fn-name block-label ops term stanza-counter-cell &key pinned-quartet-idx)
   "Adaptive multi-meter DAG scheduler: packs OPS + TERM into Stage-1-verified
 4/4 Iambic (0 1 0 1), 4/4 Choriambic (1 0 0 1), or 6/8 Anapestic (0 0 1 0 0 1)
 stanzas (couplets <= 48B or quatrains <= 64B) with exact AABB/AA CMU rhymes.
 When PINNED-QUARTET-IDX is non-nil (Ritornello refrain), pins the stanza's
 end-rhyme quartet to the function's home refrain rhyme."
-  (let ((pending (copy-list ops))
-        (stanzas '())
-        (cur-lines '())
-        (cur-quartet nil)
-        (cur-has-6op nil)
-        (real-scheduled 0)
-        (dag-reordered 0)
-        (pad-count 0))
+  (let* ((br-cmp (find-br-cmp-op ops term))
+         (pending (if br-cmp (remove br-cmp (copy-list ops) :count 1 :test #'eq) (copy-list ops)))
+         (stanzas '())
+         (cur-lines '())
+         (cur-quartet nil)
+         (cur-has-6op nil)
+         (real-scheduled 0)
+         (dag-reordered 0)
+         (pad-count 0)
+         (preferred-next nil))
     (labels ((ensure-quartet ()
                (unless cur-quartet
                  (if pinned-quartet-idx
@@ -1154,9 +1226,13 @@ end-rhyme quartet to the function's home refrain rhyme."
                        (incf (car stanza-counter-cell))))))
              (line-rhyme-word (line-idx)
                (nth (mod line-idx 4) cur-quartet))
-             (take-op (stress)
-               (let ((chosen (pick-ready-op pending stress)))
+             (take-op (stress &optional (allow-coupled-cmp t))
+               (let ((chosen (pick-ready-op pending stress
+                                            :preferred-op preferred-next
+                                            :allow-coupled-cmp allow-coupled-cmp)))
+                 (setf preferred-next nil)
                  (when chosen
+                   (setf preferred-next (coupled-cmp-select-consumer chosen pending))
                    (unless (eq chosen (first pending))
                      (incf dag-reordered))
                    (setf pending (remove chosen pending :count 1))
@@ -1180,20 +1256,41 @@ end-rhyme quartet to the function's home refrain rhyme."
                         ;; 6-op (24B) lines are permitted in 2-line couplets (<= 48B <= 64B fixed32 budget)
                         (allow-6op-p (< line-idx 2))
                         (prefix (choose-line-meter pending line-idx allow-6op-p))
+                        (plen (length prefix))
+                        ;; Reserve the final stress-0 beat on an odd line when br-cmp is pending
+                        ;; and all non-br-cmp ops can finish before that final beat.
+                        (place-br-cmp-here
+                          (and br-cmp
+                               (oddp line-idx)
+                               (let ((sim (copy-list pending)))
+                                 (dolist (st (butlast prefix))
+                                   (let ((c (pick-ready-op sim st)))
+                                     (when c (setf sim (remove c sim :count 1)))))
+                                 (null sim))))
                         (line-ops
-                          (loop for st in prefix
-                                for chosen = (take-op st)
-                                collect (if chosen
-                                            `(sched-op ,@(cdr chosen))
+                          (loop for cell on prefix
+                                for idx from 0
+                                for st = (car cell)
+                                for next-st = (cadr cell)
+                                for allow-cmp = (or (null next-st) (= next-st 0))
+                                collect (if (and place-br-cmp-here (= idx (1- plen)))
                                             (progn
-                                              (incf pad-count)
-                                              (if (= st 0)
-                                                  '(sched-op :pad-alu "%pad" "%pad" "%pad")
-                                                  '(sched-op :pad-mem-mid "%pad" "%pad" "%pad")))))))
-                   (when (= (length prefix) 5)
+                                              (incf real-scheduled)
+                                              (let ((op br-cmp))
+                                                (setf br-cmp nil)
+                                                `(sched-op ,@(cdr op))))
+                                            (let ((chosen (take-op st allow-cmp)))
+                                              (if chosen
+                                                  `(sched-op ,@(cdr chosen))
+                                                  (progn
+                                                    (incf pad-count)
+                                                    (if (= st 0)
+                                                        '(sched-op :pad-alu "%pad" "%pad" "%pad")
+                                                        '(sched-op :pad-mem-mid "%pad" "%pad" "%pad")))))))))
+                   (when (= plen 5)
                      (setf cur-has-6op t))
                    (cond
-                     ((and (null pending) (oddp line-idx))
+                     ((and (null pending) (null br-cmp) (oddp line-idx))
                       (let ((tail-op `(sched-term ,(car term) ,rword ,@(cdr term))))
                         (push `(sched-line ,rword ,@line-ops ,tail-op) cur-lines)
                         (setf term-emitted t)
@@ -1212,67 +1309,64 @@ end-rhyme quartet to the function's home refrain rhyme."
   "Attempt to pack an entire CFG basic block (OPS + TERM) into a single Stage-1-verified
 metered line (4/4 Iambic, 4/4 Choriambic, or 6/8 Anapestic) ending on TERM with rhyme RWORD.
 Returns (values sched-line real-cnt reord-cnt pad-cnt line-ops-len) or NIL if >= 2 lines needed."
-  (labels ((try-prefix (prefix)
-             (let ((pending (copy-list ops))
-                   (line-ops '())
-                   (real-c 0)
-                   (reord-c 0)
-                   (pad-c 0)
-                   (is-cmp-br (and (= (length ops) 1)
-                                   (eq (second (first ops)) :cmp)
-                                   (eq (car term) 'cfg-br))))
-               ;; For a 1-op cmp+br block, right-align the cmp into the final stress-0 beat
-               ;; so cmp sits directly before br (enabling cmp+jcc fusion even in --meter=strict!).
-               (if is-cmp-br
-                   (let ((last-z (position 0 prefix :from-end t)))
-                     (loop for st in prefix
-                           for idx from 0
-                           do (if (and last-z (= idx last-z))
-                                  (progn
-                                    (push `(sched-op ,@(cdr (first pending))) line-ops)
-                                    (setf pending nil)
-                                    (incf real-c))
-                                  (progn
-                                    (incf pad-c)
-                                    (push (if (= st 0)
-                                              '(sched-op :pad-alu "%pad" "%pad" "%pad")
-                                              '(sched-op :pad-mem-mid "%pad" "%pad" "%pad"))
-                                          line-ops)))))
-                   (loop for st in prefix
-                         for chosen = (pick-ready-op pending st)
-                         do (if chosen
-                                (progn
-                                  (unless (eq chosen (first pending))
-                                    (incf reord-c))
-                                  (setf pending (remove chosen pending :count 1))
-                                  (incf real-c)
-                                  (push `(sched-op ,@(cdr chosen)) line-ops))
-                                (progn
-                                  (incf pad-c)
-                                  (push (if (= st 0)
-                                            '(sched-op :pad-alu "%pad" "%pad" "%pad")
-                                            '(sched-op :pad-mem-mid "%pad" "%pad" "%pad"))
-                                        line-ops)))))
-               (when (null pending)
-                 (let ((tail-op `(sched-term ,(car term) ,rword ,@(cdr term))))
-                   (values `(sched-line ,rword ,@(nreverse line-ops) ,tail-op)
-                           real-c reord-c pad-c (1+ (length prefix))))))))
-    (multiple-value-bind (i-ln i-r i-d i-p i-len) (try-prefix '(0 1 0))
-      (multiple-value-bind (c-ln c-r c-d c-p c-len) (try-prefix '(1 0 0))
-        (cond
-          ((and i-ln c-ln)
-           ;; Prefer Choriambic if fewer pads, or tie with stress-1 head (except cmp+br prefers Iambic)
-           (if (or (< c-p i-p)
-                   (and (= c-p i-p)
-                        ops
-                        (= (op-stress (second (first ops))) 1)))
-               (values c-ln c-r c-d c-p c-len)
-               (values i-ln i-r i-d i-p i-len)))
-          (i-ln (values i-ln i-r i-d i-p i-len))
-          (c-ln (values c-ln c-r c-d c-p c-len))
-          (allow-6op-p
-           (try-prefix '(0 0 1 0 0)))
-          (t nil))))))
+  (let ((br-cmp (find-br-cmp-op ops term)))
+    (labels ((try-prefix (prefix)
+               (let ((pending (if br-cmp
+                                  (remove br-cmp (copy-list ops) :count 1 :test #'eq)
+                                  (copy-list ops)))
+                     (line-ops '())
+                     (real-c 0)
+                     (reord-c 0)
+                     (pad-c 0)
+                     (pref nil)
+                     (sched-prefix (if br-cmp (butlast prefix) prefix)))
+                 ;; When BR-CMP is present, schedule all other ops into (butlast prefix) and
+                 ;; right-align BR-CMP into the final stress-0 beat directly before cfg-br.
+                 (loop for cell on sched-prefix
+                       for st = (car cell)
+                       for next-st = (cadr cell)
+                       for allow-cmp = (or (null next-st) (= next-st 0))
+                       for chosen = (pick-ready-op pending st
+                                                   :preferred-op pref
+                                                   :allow-coupled-cmp allow-cmp)
+                       do (setf pref nil)
+                          (if chosen
+                              (progn
+                                (setf pref (coupled-cmp-select-consumer chosen pending))
+                                (unless (eq chosen (first pending))
+                                  (incf reord-c))
+                                (setf pending (remove chosen pending :count 1))
+                                (incf real-c)
+                                (push `(sched-op ,@(cdr chosen)) line-ops))
+                              (progn
+                                (incf pad-c)
+                                (push (if (= st 0)
+                                          '(sched-op :pad-alu "%pad" "%pad" "%pad")
+                                          '(sched-op :pad-mem-mid "%pad" "%pad" "%pad"))
+                                      line-ops))))
+                 (when (null pending)
+                   (when br-cmp
+                     (incf real-c)
+                     (push `(sched-op ,@(cdr br-cmp)) line-ops))
+                   (let ((tail-op `(sched-term ,(car term) ,rword ,@(cdr term))))
+                     (values `(sched-line ,rword ,@(nreverse line-ops) ,tail-op)
+                             real-c reord-c pad-c (1+ (length prefix))))))))
+      (multiple-value-bind (i-ln i-r i-d i-p i-len) (try-prefix '(0 1 0))
+        (multiple-value-bind (c-ln c-r c-d c-p c-len) (try-prefix '(1 0 0))
+          (cond
+            ((and i-ln c-ln)
+             ;; Prefer Choriambic if fewer pads, or tie with stress-1 head (except 1-op cmp+br prefers Iambic)
+             (if (or (< c-p i-p)
+                     (and (= c-p i-p)
+                          ops
+                          (= (op-stress (second (first ops))) 1)))
+                 (values c-ln c-r c-d c-p c-len)
+                 (values i-ln i-r i-d i-p i-len)))
+            (i-ln (values i-ln i-r i-d i-p i-len))
+            (c-ln (values c-ln c-r c-d c-p c-len))
+            (allow-6op-p
+             (try-prefix '(0 0 1 0 0)))
+            (t nil)))))))
 
 (defun stichomythia-hot-block-p (blk-label)
   "Return T if BLK-LABEL looks like a loop or branch interior block (prioritized for pairing)."
@@ -5709,12 +5803,14 @@ Returns (values xmm-map used-xmm-regs)."
                                               (= (gethash dst reg-reads 0) 1)
                                               (let ((sdst (third next-real))
                                                     (stv  (fifth next-real))
+                                                    (sfv  (sixth next-real))
                                                     (lhs  (second args))
                                                     (rhs  (third args)))
                                                 (and (gethash sdst reg-alloc)
                                                      (not (same-gpr-p sdst stv))
-                                                     (not (same-gpr-p sdst lhs))
-                                                     (not (same-gpr-p sdst rhs)))))))
+                                                     (or (same-gpr-p sdst sfv)
+                                                         (and (not (same-gpr-p sdst lhs))
+                                                              (not (same-gpr-p sdst rhs)))))))))
                                   (cond
                                     (fuse-p
                                      (let ((targs (cdddr next-real)))
@@ -7653,19 +7749,34 @@ Returns (values new-blocks new-locals)."
                                              (push v live-outs)))
                                          (setf live-outs (nreverse live-outs))
                                          (when (and (>= (length live-outs) 1) (<= (length live-outs) 2))
-                                           (let ((sel-ops
-                                                   (mapcar (lambda (v)
-                                                             `(cfg-op :select ,v ,cond-reg
-                                                                      ,(or (gethash v tmap) v)
-                                                                      ,(or (gethash v emap) v)))
-                                                           live-outs)))
+                                           (let* ((sel-ops
+                                                    (mapcar (lambda (v)
+                                                              `(cfg-op :select ,v ,cond-reg
+                                                                       ,(or (gethash v tmap) v)
+                                                                       ,(or (gethash v emap) v)))
+                                                            live-outs))
+                                                  (arm-ops (append new-tops new-eops))
+                                                  (last-bop (and bops (car (last bops))))
+                                                  ;; Sink a single-select :cmp past independent arm ops so :cmp sits
+                                                  ;; directly before :select (enabling cmovcc fusion).
+                                                  (sink-cmp-p
+                                                    (and (= (length sel-ops) 1)
+                                                         last-bop
+                                                         (eq (second last-bop) :cmp)
+                                                         (equal (third last-bop) cond-reg)
+                                                         (not (some (lambda (op) (ops-conflict-p last-bop op))
+                                                                    arm-ops))))
+                                                  (merged-ops
+                                                    (if sink-cmp-p
+                                                        (append (butlast bops) arm-ops (list last-bop) sel-ops)
+                                                        (append bops arm-ops sel-ops))))
                                              (setf blocks
                                                    (loop for ob in blocks
                                                          for olbl = (second ob)
                                                          unless (member olbl drop-lbls :test #'string=)
                                                            collect (if (string= olbl blbl)
                                                                        `(cfg-block ,blbl
-                                                                                   ,(append bops new-tops new-eops sel-ops)
+                                                                                   ,merged-ops
                                                                                    (cfg-jmp ,mlbl))
                                                                        ob)))
                                              (setf changed t)
