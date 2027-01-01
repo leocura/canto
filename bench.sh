@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bench.sh — Reproducible static, runtime, and Stage 5 music-theory benchmarks for CANTO
+# bench.sh — Reproducible static, multi-workload runtime, and Stage 5 music-theory benchmarks for CANTO
 set -euo pipefail
 
 CANTO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,7 +12,7 @@ sbcl --version | head -n 1
 echo ""
 
 python3 - "$CANTO_DIR" << 'PYEOF'
-import os, re, statistics, subprocess, sys, tempfile
+import math, os, re, statistics, subprocess, sys, tempfile
 
 CANTO_DIR = sys.argv[1]
 
@@ -54,32 +54,26 @@ def analyze_obj_and_asm(obj_path, asm_path):
         "gpr_refs": gpr_refs,
     }
 
-with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
-    print("=== [1/3] C89 Torture Suite Static Metrics ===")
-    pir_strict = os.path.join(tmp, "torture_strict.pir")
-    for mode in ("strict", "soft"):
-        s_path = os.path.join(tmp, f"torture_{mode}.s")
-        o_path = os.path.join(tmp, f"torture_{mode}.o")
-        cmd = ["sbcl", "--script", os.path.join(CANTO_DIR, "canto-c-frontend.lisp"),
-               f"--meter={mode}", "--emit-torture", s_path]
-        if mode == "strict":
-            cmd += ["--pir", pir_strict]
-        res = run(cmd)
-        run(["as", s_path, "-o", o_path])
-        st = analyze_obj_and_asm(o_path, s_path)
-        pct = 100.0 * st["r11d_pads"] / st["insns"] if st["insns"] else 0.0
-        print(f"  --meter={mode:6s} | .text={st['text_bytes']:5d} B | insns={st['insns']:4d} | "
-              f"%r11d={st['r11d_pads']:3d} ({pct:4.1f}%) | fused={st['fused_cmp_jcc']:2d} | "
-              f"setcc={st['setcc']:2d} | callee_gpr_insns={st['gpr_refs']}")
-
-    print("\n=== [2/3] Runtime Microbenchmarks (50M branch_sum + 20M Inline ChaCha20 QR, best / median of 5) ===")
-    kernels_c = os.path.join(tmp, "kernels.c")
-    driver_c  = os.path.join(tmp, "driver.c")
-    with open(kernels_c, "w") as f:
-        f.write(r"""
+KERNELS_C = r"""
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
-uint32_t branch_sum(int32_t n, uint32_t seed) {
+/* 1. Pure 32-bit Integer ALU / Crypto (RFC 8439 ChaCha20 quarter-round) */
+uint32_t bench_chacha20(int32_t n, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    int32_t i = 0;
+    while (i < n) {
+        a = a + b; d = d ^ a; d = (d << 16) | (d >> 16);
+        c = c + d; b = b ^ c; b = (b << 12) | (b >> 20);
+        a = a + b; d = d ^ a; d = (d << 8)  | (d >> 24);
+        c = c + d; b = b ^ c; b = (b << 7)  | (b >> 25);
+        i = i + 1;
+    }
+    return a ^ b ^ c ^ d;
+}
+
+/* 2. Branch-heavy LFSR/CRC mix (data-dependent branches + cmp+jcc fusion) */
+uint32_t bench_branch_sum(int32_t n, uint32_t seed) {
     uint32_t acc = seed;
     int32_t i = 0;
     while (i < n) {
@@ -96,26 +90,138 @@ uint32_t branch_sum(int32_t n, uint32_t seed) {
     return acc;
 }
 
-uint32_t chacha20_qr_bench(int32_t n, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+/* 3. Sieve of Eratosthenes (memory/byte-array indexing & nested loops) */
+uint32_t bench_sieve(int32_t limit, int32_t reps) {
+    uint8_t *flags = (uint8_t *)malloc((size_t)(limit + 1));
+    uint32_t total = 0;
+    int32_t r = 0;
+    while (r < reps) {
+        memset(flags, 1, (size_t)(limit + 1));
+        flags[0] = 0;
+        flags[1] = 0;
+        int32_t p = 2;
+        while (p * p <= limit) {
+            if (flags[p]) {
+                int32_t m = p * p;
+                while (m <= limit) {
+                    flags[m] = 0;
+                    m = m + p;
+                }
+            }
+            p = p + 1;
+        }
+        uint32_t count = 0;
+        int32_t i = 2;
+        while (i <= limit) {
+            if (flags[i]) count = count + 1u;
+            i = i + 1;
+        }
+        total = total + count;
+        r = r + 1;
+    }
+    free(flags);
+    return total;
+}
+
+/* 4. IEEE-754 SSE2 Double-Precision Matrix Multiply (128x128 DGEMM) */
+uint32_t bench_dgemm(int32_t n) {
+    size_t nn = (size_t)n * (size_t)n;
+    double *A = (double *)malloc(nn * sizeof(double));
+    double *B = (double *)malloc(nn * sizeof(double));
+    double *C = (double *)malloc(nn * sizeof(double));
     int32_t i = 0;
     while (i < n) {
-        a = a + b; d = d ^ a; d = (d << 16) | (d >> 16);
-        c = c + d; b = b ^ c; b = (b << 12) | (b >> 20);
-        a = a + b; d = d ^ a; d = (d << 8)  | (d >> 24);
-        c = c + d; b = b ^ c; b = (b << 7)  | (b >> 25);
+        int32_t j = 0;
+        while (j < n) {
+            A[i * n + j] = (double)((i * 3 + j) & 15) * 0.25;
+            B[i * n + j] = (double)((i + j * 5) & 15) * 0.125;
+            C[i * n + j] = 0.0;
+            j = j + 1;
+        }
         i = i + 1;
     }
-    return a ^ b ^ c ^ d;
+    i = 0;
+    while (i < n) {
+        int32_t k = 0;
+        while (k < n) {
+            double aik = A[i * n + k];
+            int32_t j = 0;
+            while (j < n) {
+                C[i * n + j] = C[i * n + j] + aik * B[k * n + j];
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    double sum = 0.0;
+    size_t idx = 0;
+    while (idx < nn) {
+        sum = sum + C[idx];
+        idx = idx + 1;
+    }
+    free(A);
+    free(B);
+    free(C);
+    return (uint32_t)(uint64_t)(sum * 16.0);
 }
-""")
-    with open(driver_c, "w") as f:
-        f.write(r"""
+
+/* 5. Recursive Quicksort (SysV call-frame ABI, partitioning, swaps, recursion) */
+static void qsort_rec(int32_t *a, int32_t lo, int32_t hi) {
+    if (lo >= hi) return;
+    int32_t pivot = a[lo + ((hi - lo) >> 1)];
+    int32_t i = lo;
+    int32_t j = hi;
+    while (i <= j) {
+        while (a[i] < pivot) i = i + 1;
+        while (a[j] > pivot) j = j - 1;
+        if (i <= j) {
+            int32_t tmp = a[i];
+            a[i] = a[j];
+            a[j] = tmp;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    if (lo < j) qsort_rec(a, lo, j);
+    if (i < hi) qsort_rec(a, i, hi);
+}
+
+uint32_t bench_quicksort(int32_t n) {
+    int32_t *arr = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    uint32_t st = 0x12345678u;
+    int32_t i = 0;
+    while (i < n) {
+        st = st * 1664525u + 1013904223u;
+        arr[i] = (int32_t)(st >> 1);
+        i = i + 1;
+    }
+    qsort_rec(arr, 0, n - 1);
+    uint32_t h = 2166136261u;
+    i = 0;
+    while (i < n) {
+        if (i > 0 && arr[i - 1] > arr[i]) {
+            free(arr);
+            return 0xDEADBEEFu;
+        }
+        h = (h ^ (uint32_t)arr[i]) * 16777619u;
+        i = i + 1;
+    }
+    free(arr);
+    return h;
+}
+"""
+
+DRIVER_C = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
 
-extern uint32_t branch_sum(int32_t n, uint32_t seed);
-extern uint32_t chacha20_qr_bench(int32_t n, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+extern uint32_t bench_chacha20(int32_t n, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+extern uint32_t bench_branch_sum(int32_t n, uint32_t seed);
+extern uint32_t bench_sieve(int32_t limit, int32_t reps);
+extern uint32_t bench_dgemm(int32_t n);
+extern uint32_t bench_quicksort(int32_t n);
 
 static double now_s(void) {
     struct timespec ts;
@@ -125,14 +231,53 @@ static double now_s(void) {
 
 int main(void) {
     double t0 = now_s();
-    uint32_t r1 = branch_sum(50000000, 0x12345678u);
+    uint32_t r1 = bench_chacha20(20000000, 0x11111111u, 0x01020304u, 0x9b8d6f43u, 0x01234567u);
     double t1 = now_s();
-    uint32_t r2 = chacha20_qr_bench(20000000, 0x11111111u, 0x01020304u, 0x9b8d6f43u, 0x01234567u);
+    uint32_t r2 = bench_branch_sum(50000000, 0x12345678u);
     double t2 = now_s();
-    printf("%.4f %.4f 0x%08x 0x%08x\n", t1 - t0, t2 - t1, r1, r2);
+    uint32_t r3 = bench_sieve(1000000, 15);
+    double t3 = now_s();
+    uint32_t r4 = bench_dgemm(192);
+    double t4 = now_s();
+    uint32_t r5 = bench_quicksort(200000);
+    double t5 = now_s();
+    printf("%.4f %.4f %.4f %.4f %.4f 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x\n",
+           t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, r1, r2, r3, r4, r5);
     return 0;
 }
-""")
+"""
+
+BENCH_NAMES = [
+    ("ChaCha20 QR (20M)",     0),
+    ("Branch Sum (50M)",      1),
+    ("Sieve 1M x15 (Mem)",    2),
+    ("DGEMM 192x192 (SSE2)",  3),
+    ("Quicksort 200K (Rec)",  4),
+]
+
+with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
+    print("=== [1/4] C89 Torture Suite Static Metrics ===")
+    pir_strict = os.path.join(tmp, "torture_strict.pir")
+    for mode in ("strict", "soft"):
+        s_path = os.path.join(tmp, f"torture_{mode}.s")
+        o_path = os.path.join(tmp, f"torture_{mode}.o")
+        cmd = ["sbcl", "--script", os.path.join(CANTO_DIR, "canto-c-frontend.lisp"),
+               f"--meter={mode}", "--emit-torture", s_path]
+        if mode == "strict":
+            cmd += ["--pir", pir_strict]
+        run(cmd)
+        run(["as", s_path, "-o", o_path])
+        st = analyze_obj_and_asm(o_path, s_path)
+        pct = 100.0 * st["r11d_pads"] / st["insns"] if st["insns"] else 0.0
+        print(f"  --meter={mode:6s} | .text={st['text_bytes']:5d} B | insns={st['insns']:4d} | "
+              f"%r11d={st['r11d_pads']:3d} ({pct:4.1f}%) | fused={st['fused_cmp_jcc']:2d} | "
+              f"setcc={st['setcc']:2d} | callee_gpr_insns={st['gpr_refs']}")
+
+    print("\n=== [2/4] Multi-Workload Runtime Benchmarks (best / median of 5 runs) ===")
+    kernels_c = os.path.join(tmp, "kernels.c")
+    driver_c  = os.path.join(tmp, "driver.c")
+    with open(kernels_c, "w") as f: f.write(KERNELS_C)
+    with open(driver_c,  "w") as f: f.write(DRIVER_C)
 
     configs = [
         ("CANTO --meter=strict", "canto_strict"),
@@ -141,11 +286,16 @@ int main(void) {
         ("gcc -O2",              "gcc_o2"),
     ]
     ref_ck = None
+    best_by_cfg = {}
+    med_by_cfg = {}
+    text_by_cfg = {}
+    bench_pir = os.path.join(tmp, "k_canto_strict.o.pir")
     for label, key in configs:
         obj = os.path.join(tmp, f"k_{key}.o")
         exe = os.path.join(tmp, f"b_{key}")
         if key == "canto_strict":
-            run(["bash", os.path.join(CANTO_DIR, "canto-cc-native.sh"), "--meter=strict", "-c", kernels_c, "-o", obj])
+            env = dict(os.environ, CANTO_KEEP_TEMPS="1")
+            run(["bash", os.path.join(CANTO_DIR, "canto-cc-native.sh"), "--meter=strict", "-c", kernels_c, "-o", obj], env=env)
         elif key == "canto_soft":
             run(["bash", os.path.join(CANTO_DIR, "canto-cc-native.sh"), "--meter=soft", "-c", kernels_c, "-o", obj])
         elif key == "gcc_o0":
@@ -153,23 +303,55 @@ int main(void) {
         elif key == "gcc_o2":
             run(["gcc", "-O2", "-c", kernels_c, "-o", obj])
         run(["gcc", "-O2", driver_c, obj, "-o", exe])
-        tsz = text_size_bytes(obj)
+        text_by_cfg[key] = text_size_bytes(obj)
         run([exe])  # warmup
-        b_times, c_times = [], []
+        runs = [[] for _ in range(len(BENCH_NAMES))]
         for _ in range(5):
             parts = run([exe]).stdout.strip().split()
-            b_times.append(float(parts[0]))
-            c_times.append(float(parts[1]))
-            ck = (parts[2], parts[3])
+            for idx in range(len(BENCH_NAMES)):
+                runs[idx].append(float(parts[idx]))
+            ck = tuple(parts[len(BENCH_NAMES):])
             if ref_ck is None:
                 ref_ck = ck
             else:
                 assert ck == ref_ck, f"Checksum mismatch for {label}: {ck} != {ref_ck}"
-        print(f"  {label:22s} | branch_sum: {min(b_times):.4f}s / {statistics.median(b_times):.4f}s | "
-              f"chacha20: {min(c_times):.4f}s / {statistics.median(c_times):.4f}s | .text={tsz:4d} B")
-    print(f"  Checksums verified identical across all builds: branch_sum={ref_ck[0]}, chacha20={ref_ck[1]}")
+        best_by_cfg[key] = [min(r) for r in runs]
+        med_by_cfg[key]  = [statistics.median(r) for r in runs]
 
-    print("\n=== [3/3] Stage 5 v4 Music-Theory Attestation (C89 Torture) ===")
+    header = f"  {'Workload':23s} | {'CANTO strict':>15s} | {'CANTO soft':>15s} | {'gcc -O0':>15s} | {'gcc -O2':>15s} | {'soft vs -O0':>11s}"
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    ratios_soft_o0 = []
+    ratios_strict_o0 = []
+    ratios_soft_o2 = []
+    for name, idx in BENCH_NAMES:
+        bs, ms = best_by_cfg["canto_strict"][idx], med_by_cfg["canto_strict"][idx]
+        bf, mf = best_by_cfg["canto_soft"][idx],   med_by_cfg["canto_soft"][idx]
+        b0, m0 = best_by_cfg["gcc_o0"][idx],       med_by_cfg["gcc_o0"][idx]
+        b2, m2 = best_by_cfg["gcc_o2"][idx],       med_by_cfg["gcc_o2"][idx]
+        r_f0 = b0 / bf
+        r_s0 = b0 / bs
+        r_f2 = bf / b2
+        ratios_soft_o0.append(r_f0)
+        ratios_strict_o0.append(r_s0)
+        ratios_soft_o2.append(r_f2)
+        print(f"  {name:23s} | {bs:.4f} / {ms:.4f} | {bf:.4f} / {mf:.4f} | {b0:.4f} / {m0:.4f} | {b2:.4f} / {m2:.4f} | {r_f0:9.2f}x")
+    gm_f0 = math.exp(sum(math.log(x) for x in ratios_soft_o0) / len(ratios_soft_o0))
+    gm_s0 = math.exp(sum(math.log(x) for x in ratios_strict_o0) / len(ratios_strict_o0))
+    gm_f2 = math.exp(sum(math.log(x) for x in ratios_soft_o2) / len(ratios_soft_o2))
+    print(f"\n  Geomean speedup vs gcc -O0: CANTO strict = {gm_s0:.2f}x | CANTO soft = {gm_f0:.2f}x (within {gm_f2:.2f}x of gcc -O2)")
+    print(f"  .text (all 5 kernels): strict={text_by_cfg['canto_strict']} B | soft={text_by_cfg['canto_soft']} B | "
+          f"gcc -O0={text_by_cfg['gcc_o0']} B | gcc -O2={text_by_cfg['gcc_o2']} B")
+    print(f"  Checksums verified identical across all 4 builds: {' '.join(ref_ck)}")
+
+    print("\n=== [3/4] Stage 5 v4 Acoustic Attestation (5-Benchmark Suite) ===")
+    s5b = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
+               "--pir", bench_pir, "-o", os.path.join(tmp, "bench_suite.mid")]).stdout
+    for line in s5b.splitlines():
+        if line.strip().startswith(("Overall Gradus", "Meter Profile", "Status")):
+            print(" ", line.strip())
+
+    print("\n=== [4/4] Stage 5 v4 Acoustic Attestation (C89 Torture Suite) ===")
     s5 = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
               "--pir", pir_strict, "-o", os.path.join(tmp, "stage5.mid")]).stdout
     for line in s5.splitlines():
