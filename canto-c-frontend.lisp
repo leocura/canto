@@ -1320,12 +1320,31 @@ int main(void) {
   #+ecl (ext:quit code)
   #-(or sbcl clisp ecl) code)
 
+(defun emit-midi-outputs (pir-text midi-out midi-strict-out midi-honest-out)
+  (when midi-out
+    (canto.stage5:compile-pir-to-midi pir-text midi-out
+                                      :isa :fixed32
+                                      :meter-mode canto.mini:*meter-mode*
+                                      :quiet t))
+  (when midi-strict-out
+    (canto.stage5:compile-pir-to-midi pir-text midi-strict-out
+                                      :isa :fixed32
+                                      :meter-mode :strict
+                                      :quiet t))
+  (when midi-honest-out
+    (canto.stage5:compile-pir-to-midi pir-text midi-honest-out
+                                      :isa :fixed32
+                                      :meter-mode :soft
+                                      :quiet t)))
+
 (defun main ()
   (let ((args (cli-args))
         (in-file nil)
         (out-s nil)
         (pir-out nil)
         (midi-out nil)
+        (midi-strict-out nil)
+        (midi-honest-out nil)
         (allow-goto nil)
         (trace nil)
         (mode :compile))
@@ -1348,6 +1367,8 @@ int main(void) {
                ((string= a "-o") (setf out-s (pop args)))
                ((string= a "--pir") (setf pir-out (pop args)))
                ((string= a "--midi") (setf midi-out (pop args)))
+               ((string= a "--midi-strict") (setf midi-strict-out (pop args)))
+               ((string= a "--midi-honest") (setf midi-honest-out (pop args)))
                ((null in-file) (setf in-file a))
                ((null out-s) (setf out-s a))))
     (ecase mode
@@ -1366,7 +1387,7 @@ int main(void) {
            (exit-with 1))
          (write-text-file out-s (canto.mini:mini-payload-asm-text payload))
          (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
-         (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
+         (emit-midi-outputs (canto.mini:mini-payload-pir-text payload) midi-out midi-strict-out midi-honest-out)
          (format t "Compiled C89 Torture Suite (~D verified stanzas) -> ~A~%"
                  (canto.mini:mini-payload-stanza-count payload) out-s)
          (exit-with 0)))
@@ -1383,7 +1404,7 @@ int main(void) {
            (exit-with 1))
          (write-text-file out-s (canto.mini:mini-payload-asm-text payload))
          (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
-         (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
+         (emit-midi-outputs (canto.mini:mini-payload-pir-text payload) midi-out midi-strict-out midi-honest-out)
          (format t "Compiled FPU Torture Suite (~D verified stanzas) -> ~A~%"
                  (canto.mini:mini-payload-stanza-count payload) out-s)
          (exit-with 0)))
@@ -1400,13 +1421,13 @@ int main(void) {
            (exit-with 1))
          (write-text-file out-s (canto.mini:mini-payload-asm-text payload))
          (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
-         (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
+         (emit-midi-outputs (canto.mini:mini-payload-pir-text payload) midi-out midi-strict-out midi-honest-out)
          (format t "Compiled C99 Torture Suite (~D verified stanzas) -> ~A~%"
                  (canto.mini:mini-payload-stanza-count payload) out-s)
          (exit-with 0)))
       (:compile
        (unless (and in-file out-s)
-         (format *error-output* "Usage: canto-c-frontend.lisp <input.i|input.c> -o <out.s> [--pir <out.pir>] [--midi <out.mid>] [--allow-c-goto]~%")
+         (format *error-output* "Usage: canto-c-frontend.lisp <input.i|input.c> -o <out.s> [--pir <out.pir>] [--midi <out.mid>] [--midi-strict <s.mid>] [--midi-honest <h.mid>] [--allow-c-goto]~%")
          (exit-with 2))
        (multiple-value-bind (payload errs)
            (compile-c-file in-file :allow-c-goto allow-goto :trace trace)
@@ -1415,7 +1436,7 @@ int main(void) {
            (exit-with 1))
          (write-text-file out-s (canto.mini:mini-payload-asm-text payload))
          (when pir-out (write-text-file pir-out (canto.mini:mini-payload-pir-text payload)))
-         (when midi-out (canto.stage5:compile-pir-to-midi (canto.mini:mini-payload-pir-text payload) midi-out :isa :fixed32))
+         (emit-midi-outputs (canto.mini:mini-payload-pir-text payload) midi-out midi-strict-out midi-honest-out)
          (format t "Compiled ~A (~D verified stanzas) -> ~A~%"
                  in-file (canto.mini:mini-payload-stanza-count payload) out-s)
          (exit-with 0))))))

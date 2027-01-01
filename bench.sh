@@ -346,15 +346,25 @@ with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
 
     print("\n=== [3/4] Stage 5 v4 Acoustic Attestation (5-Benchmark Suite) ===")
     s5b = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
-               "--pir", bench_pir, "-o", os.path.join(tmp, "bench_suite.mid")]).stdout
+               "--meter=strict", "--pir", bench_pir, "-o", os.path.join(tmp, "bench_suite.strict.mid")]).stdout
     for line in s5b.splitlines():
-        if line.strip().startswith(("Overall Gradus", "Meter Profile", "Status")):
+        if line.strip().startswith(("Overall Gradus", "Meter Mode", "Meter Profile", "Status")):
+            print(" ", line.strip())
+    s5b_soft = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
+                    "--meter=soft", "--pir", bench_pir, "-o", os.path.join(tmp, "bench_suite.honest.mid")]).stdout
+    for line in s5b_soft.splitlines():
+        if line.strip().startswith(("Meter Mode", "Spliced Bars", "Status")):
             print(" ", line.strip())
 
     print("\n=== [4/4] Stage 5 v4 Acoustic Attestation (C89 Torture Suite) ===")
     s5 = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
-              "--pir", pir_strict, "-o", os.path.join(tmp, "stage5.mid")]).stdout
+              "--meter=strict", "--pir", pir_strict, "-o", os.path.join(tmp, "stage5.strict.mid")]).stdout
     for line in s5.splitlines():
-        if line.strip().startswith(("Overall Gradus", "Meter Profile", "Status")):
+        if line.strip().startswith(("Overall Gradus", "Meter Mode", "Meter Profile", "Status")):
+            print(" ", line.strip())
+    s5_soft = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
+                   "--meter=soft", "--pir", pir_strict, "-o", os.path.join(tmp, "stage5.honest.mid")]).stdout
+    for line in s5_soft.splitlines():
+        if line.strip().startswith(("Meter Mode", "Spliced Bars", "Status")):
             print(" ", line.strip())
 PYEOF

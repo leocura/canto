@@ -35,15 +35,16 @@ foo.c ──▶ gcc -E -std=gnu11 ──▶ Vacietis C89/C99/C11 parser ──�
 | **Compiler & Backend** | [`canto-mini.lisp`](canto-mini.lisp) | 6-layer nanopass compiler (`MiniSurface` $\to$ `MiniTyped` $\to$ `MiniCFG` $\to$ `MiniScheduled` $\to$ `MiniPIR` $\to$ `MiniX86`): `MiniCFG` optimizer, dependency-DAG prosodic scheduler, auto-rhyming stanza packer, callee-saved GPR allocator (`%rbx`, `%r12`–`%r15`), SSE2 + x87 FPU, and PIE/PIC x86-64 emitter. |
 | **C Frontend** | [`canto-c-frontend.lisp`](canto-c-frontend.lisp) | Lowers Vacietis C89/C99/C11 ASTs (spiral-rule declarators, anonymous structs/unions, bitfields, designated/brace-elided initializers, compound literals, `_Generic`, GNU `({ ... })`, `switch` with $O(\log N)$ binary-search dispatch & Duff's device, `va_list`, multi-TU `static`/`inline` linkage) into Layer 6 `MiniSurface`. |
 | **C Parser** | [`vendor/vacietis/`](vendor/vacietis/) | Vendored, dependency-free LLGPL Vacietis C reader, extended for LP64 SysV ABI types, spiral-rule declarators, `_Generic`, GNU extensions, `long double`, and C23 `true`/`false`/`nullptr`. |
-| **Driver** | [`canto-cc-native.sh`](canto-cc-native.sh) | Drop-in `CC` wrapper supporting `-c`, `-S`, `-E`, `-fPIC`/`-shared`, `-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP`, `--meter=strict\|soft`, single-step compile+link (zero silent `gcc` fallback), and `.canto.harmony` ELF section merging. |
+| **Driver** | [`canto-cc-native.sh`](canto-cc-native.sh) | Drop-in `CC` wrapper supporting `-c`, `-S`, `-E`, `-fPIC`/`-shared`, `-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP`, `--meter=strict\|soft`, `--midi=current\|all\|omit`, single-step compile+link (zero silent `gcc` fallback), and `.canto.harmony` ELF section merging. |
 
 ## What Is Actually Happening in the Binary
 
 No hand-waving—here is what `objdump -d` and `objcopy --dump-section .canto.harmony` show on CANTO-compiled code:
 
 - **Executed iambic meter:** `schedule-block-to-stanzas` performs real dependency-DAG lookahead to pack instructions into iambic dimeter (`da DUM da DUM`: unstressed ALU = `0`, stressed MEM/MUL/CALL/CTRL = `1`). When the dependency graph cannot fill a beat, `--meter=strict` emits real executed scratch instructions on `%r11d`—`xorl %r11d, %r11d` (`da`) and `imull $1, %r11d, %r11d` (`DUM`).
-- **Rhyming & $D_{12}$ sealing:** Every stanza is packed into 2-line (couplet) or 4-line (quatrain) P-IR blocks with AABB/AA end-rhyme tags checked by Stage 1 (`verify-pir`) and hashed into unforced $D_{12}$ Tonnetz seals by Stage 5 (`build-stanza-chords`) on every compilation. In `.s`, rhyme words appear as `# rhyme: <word>` annotations; in the linked ELF (with `CANTO_EMBED_MIDI=1`), the full polyphonic SMF proof lives in `.canto.harmony` (`readonly,noload`).
-- **Meter modes (`--meter=strict|soft`):** `--meter=strict` (default) emits live executed `%r11d` iambic padding ops; `--meter=soft` (`CANTO_METER=soft` or `--meter=soft`) preserves DAG scheduling, Stage 1 rhyme/scansion verification, Stage 5 $D_{12}$ sealing, and single-use `cmp+jcc` macro-fusion while eliding `%r11d` padding instructions.
+- **Rhyming & $D_{12}$ sealing:** Every stanza is packed into 2-line (couplet) or 4-line (quatrain) P-IR blocks with AABB/AA end-rhyme tags checked by Stage 1 (`verify-pir`) and hashed into unforced $D_{12}$ Tonnetz seals by Stage 5 (`build-stanza-chords`) on every compilation. In `.s`, rhyme words appear as `# rhyme: <word>` annotations; by default (`--midi=current`), CANTO writes the corresponding `.mid` proof and embeds it in `.canto.harmony` (`readonly,noload`).
+- **Meter modes (`--meter=strict|soft`) & honest MIDI:** `--meter=strict` (default) emits live executed `%r11d` iambic padding ops and realizes Stage 5 MIDI in strict 4/4 & 6/8 bars. `--meter=soft` (`CANTO_METER=soft` or `--meter=soft`) preserves DAG scheduling, Stage 1 rhyme/scansion verification, Stage 5 $D_{12}$ sealing, and single-use `cmp+jcc` macro-fusion while eliding `%r11d` padding instructions—and emits **honest spliced/odd-meter Stage 5 MIDI** (`1/4`, `2/4`, `3/4`, `1/8`–`5/8`, skipping empty padded bars) reflecting only the non-pad operations actually executed.
+- **MIDI output levels (`--midi=current|all|omit`):** `current` (**default**) emits the MIDI matching the active `--meter` (`<out>.mid` + `.canto.harmony`); `all` emits **both** strict and honest proofs (`<out>.strict.mid` + `<out>.honest.mid`, plus `.canto.harmony.strict` and `.canto.harmony.honest`); `omit` disables MIDI file output and `.canto.harmony` embedding.
 - **Optimization & register allocation:** `MiniCFG` runs self-tail-call optimization (`apply-self-tco`), unreachable block elimination, address-taken analysis, constant folding, algebraic identities, power-of-two multiply strength reduction (`* 8` $\to$ `shl 3`), bitwise rotate idiom recognition (`(x << k) | (x >> (W - k))` $\to$ `roll`/`rolq`), copy propagation, 2-pass dead-temp elimination, single-use temp-to-register destination coalescing, and natural single-entry inner-loop invariant code motion (`apply-inner-licm`). `MiniX86` allocates up to 5 callee-saved GPRs (`%rbx`, `%r12`–`%r15`), up to 5 caller-saved scratch GPRs (`%r8`–`%r10`, `%rsi`, `%rdi`, saved around calls and respecting `%r11d` for `--meter=strict` padding), and up to 8 scalar FP XMM registers (`%xmm8`–`%xmm15`), alongside direct SIB addressing (`(%base,%idx,scale)`) and 2-address/immediate x86-64 instruction selection.
 - **IEEE-754 SSE2 + 80-bit x87 FPU & SysV AMD64 ABI:** Full scalar `float`/`double` (`:f32`/`:f64`) SSE2 codegen, 80-bit x87 `long double` (`:f80`, 16B/16B-aligned `fldt`/`fstpt`), 6 GP + 8 XMM register passing, stack spill, variadic `float -> double` promotion (`%al = n_xmm`), 176-byte `va_list` FP save area, SysV struct-by-value pass/return (`INTEGER`/`SSE`/`MEMORY` + hidden `sret` for `> 16B`), struct `va_arg`, and `@GOTPCREL`/`@PLT` shared libraries.
 - **Explicit scope & diagnostics:** Preprocessing uses `gcc -E`, assembly uses GNU `as`, and linking uses `gcc`. Unsupported constructs (`_Static_assert(0)`, GNU inline `__asm__`, unknown `__builtin_*`) fail loudly at compile time rather than silently miscompiling or falling back to `gcc`. Computed-goto (`&&label`), `__int128`, `_Complex`, VLAs, and `_Atomic` are outside the current subset (e.g., Lua 5.4.7 builds cleanly with standard `-DLUA_USE_JUMPTABLE=0`).
@@ -70,7 +71,7 @@ Measured on **Linux x86-64 (AMD Ryzen 5 3600 6-Core, GCC 16.2.0, SBCL 2.4.5)** v
 | **5-Workload Bench Suite** | 96 | `54` Harpsichord · `23` Positiv Organ · `19` Baroque Lute | `10.37` / `14` | `3.16` st | `2.3%` | `Q.E.D.` |
 | **C89 Torture Suite** | 117 | `84` Harpsichord · `14` Positiv Organ · `19` Baroque Lute | `10.42` / `15` | `3.03` st | `1.7%` | `Q.E.D.` |
 
-All stanzas close their $D_{12}$ Tonnetz walk (`dc = 0`); flipping a single integer constant breaks closure (`dc != 0`).
+All stanzas close their $D_{12}$ Tonnetz walk (`dc = 0`); flipping a single integer constant breaks closure (`dc != 0`). In `--meter=soft` honest mode, Stage 5 elides the exact `%pad` instructions (`533` pads / `9` empty bars on the 5-workload suite; `649` pads / `12` empty bars on the C89 torture suite) and emits dynamic spliced odd-meter time signatures (`1/4`–`4/4`, `1/8`–`6/8`) while keeping identical $D_{12}$ seals.
 
 ### C89 Torture Suite — Meter & Codegen (117 verified stanzas)
 
@@ -120,22 +121,22 @@ sbcl --script canto-c-frontend.lisp --test      # Vacietis C89/C99/C11 torture s
 ```bash
 git clone https://github.com/ozkl/doomgeneric.git
 cd doomgeneric/doomgeneric
-CANTO_EMBED_MIDI=1 make -f Makefile.xlib CC=/path/to/canto/canto-cc-native.sh
+make -f Makefile.xlib CC=/path/to/canto/canto-cc-native.sh
 ./doomgeneric -iwad /path/to/doom1.wad
 ```
 
-Provide your own shareware or registered `doom1.wad` (not included in this repository). With `CANTO_EMBED_MIDI=1`, you can extract the musical proof straight out of the DOOM binary via `objcopy --dump-section .canto.harmony=doom.mid doomgeneric`.
+Provide your own shareware or registered `doom1.wad` (not included in this repository). By default (`CANTO_MIDI=current`), CANTO writes `doomgeneric.mid` and embeds the merged musical proof inside the DOOM binary (`objcopy --dump-section .canto.harmony=doom.mid doomgeneric`); pass `CANTO_MIDI=all` for both strict and honest proofs, or `CANTO_MIDI=omit` to skip MIDI generation.
 
 ### Lua 5.4.7 (33 TUs)
 
 ```bash
-CANTO_EMBED_MIDI=1 make -C lua-5.4.7/src posix CC=/path/to/canto/canto-cc-native.sh MYCFLAGS="-DLUA_USE_JUMPTABLE=0"
+make -C lua-5.4.7/src posix CC=/path/to/canto/canto-cc-native.sh MYCFLAGS="-DLUA_USE_JUMPTABLE=0"
 ```
 
 ### Driver Toggles (`canto-cc-native.sh`)
 
 - `CANTO_METER=strict|soft` (or `--meter=strict|soft`; default `strict`) — toggle live `%r11d` iambic padding while preserving verified P-IR, $D_{12}$ sealing, and `cmp+jcc` fusion.
-- `CANTO_EMBED_MIDI=1` — emit Stage 5 `.mid` and embed merged `.canto.harmony` SMF section into the final ELF via `objcopy`.
+- `CANTO_MIDI=current|all|omit` (or `--midi=current|all|omit`; default `current`) — control Stage 5 MIDI output & `.canto.harmony` embedding: `current` matches active `--meter` (`strict` 4/4 & 6/8 or `soft` honest spliced/odd-meter), `all` emits both `.strict.mid` and `.honest.mid`, and `omit` skips MIDI output (`CANTO_EMBED_MIDI=0|1` remains supported as a legacy alias when `CANTO_MIDI` is unset).
 - `CANTO_ALLOW_C_GOTO=1` (default `1` for legacy C89 codebases like Doom; set `0` for strict `E0501 TowerLeakage`).
 - `CANTO_KEEP_TEMPS=1` — preserve `.i`, `.s`, and `.pir` alongside each `.o`.
 

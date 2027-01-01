@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # canto-cc-native.sh — Drop-in C89/C99 CC wrapper for CANTO's pure Common Lisp frontend
 # Pipeline (-c or direct compile+link): gcc -E -> Lisp canto-c-frontend.lisp -> GNU as -> .o [-> gcc link]
-# Link invocations (*.o -lX11 -lm -o bin) link via gcc (and merge .canto.harmony if CANTO_EMBED_MIDI=1).
+# Link invocations (*.o -lX11 -lm -o bin) link via gcc and emit/embed Stage 5 MIDI according to CANTO_MIDI.
 #
 # Environment toggles:
 #   CANTO_LISP            (override Lisp runner: sbcl | ecl | clisp)
 #   CANTO_METER           (meter mode: strict | soft; default: strict; also --meter=strict|soft)
+#   CANTO_MIDI            (MIDI output level: current | all | omit; default: current; also --midi=current|all|omit)
+#                           current: emit MIDI matching active meter (strict 4/4&6/8 or honest soft odd-meter)
+#                           all:     emit BOTH <out>.strict.mid and <out>.honest.mid
+#                           omit:    do not emit a MIDI file or embed .canto.harmony
 #   CANTO_ALLOW_C_GOTO=1  (default: 1 for legacy C89 TUs like Doom; set 0 for strict E0501)
 #   CANTO_KEEP_TEMPS=1    (preserve .i, .s, .pir alongside .o)
-#   CANTO_EMBED_MIDI=1    (embed readonly/noload .canto.harmony SMF section, merged on link)
+#   CANTO_EMBED_MIDI      (legacy alias: 0 -> omit, 1 -> current when CANTO_MIDI is unset)
 
 set -euo pipefail
 
@@ -17,8 +21,14 @@ FRONTEND="${CANTO_DIR}/canto-c-frontend.lisp"
 STAGE5="${CANTO_DIR}/canto-stage5.lisp"
 ALLOW_GOTO="${CANTO_ALLOW_C_GOTO:-1}"
 KEEP_TEMPS="${CANTO_KEEP_TEMPS:-0}"
-EMBED_MIDI="${CANTO_EMBED_MIDI:-0}"
 METER_MODE="${CANTO_METER:-strict}"
+if [ -n "${CANTO_MIDI:-}" ]; then
+    MIDI_LEVEL="$CANTO_MIDI"
+elif [ "${CANTO_EMBED_MIDI:-}" = "0" ]; then
+    MIDI_LEVEL="omit"
+else
+    MIDI_LEVEL="current"
+fi
 
 IS_COMPILE=0
 IS_ASM_ONLY=0
@@ -33,6 +43,7 @@ C_FILES=()
 OBJ_FILES=()
 CPP_FLAGS=()
 DEP_FLAGS=()
+PASSTHROUGH_ARGS=()
 ALL_ARGS=("$@")
 
 i=0
@@ -41,12 +52,15 @@ while [ $i -lt $# ]; do
     case "$arg" in
         -E|-M|-MM)
             IS_PREPROC_ONLY=1
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         -S)
             IS_ASM_ONLY=1
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         -c)
             IS_COMPILE=1
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         --meter=strict|--meter=soft)
             METER_MODE="${arg#--meter=}"
@@ -57,69 +71,105 @@ while [ $i -lt $# ]; do
                 METER_MODE="${ALL_ARGS[$i]}"
             fi
             ;;
+        --midi=all|--midi=current|--midi=omit)
+            MIDI_LEVEL="${arg#--midi=}"
+            ;;
+        --midi)
+            if [ $((i + 1)) -lt $# ]; then
+                i=$((i + 1))
+                MIDI_LEVEL="${ALL_ARGS[$i]}"
+            fi
+            ;;
         -fPIC|-fpic|-fPIE|-fpie)
             PIC_MODE=1
             CPP_FLAGS+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         -MD|-MMD)
             HAS_DEP=1
             DEP_FLAGS+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         -MP)
             DEP_FLAGS+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         -MF)
             HAS_MF=1
             DEP_FLAGS+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             if [ $((i + 1)) -lt $# ]; then
                 i=$((i + 1))
                 DEP_FLAGS+=("${ALL_ARGS[$i]}")
+                PASSTHROUGH_ARGS+=("${ALL_ARGS[$i]}")
             fi
             ;;
         -MT|-MQ)
             HAS_MT=1
             DEP_FLAGS+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             if [ $((i + 1)) -lt $# ]; then
                 i=$((i + 1))
                 DEP_FLAGS+=("${ALL_ARGS[$i]}")
+                PASSTHROUGH_ARGS+=("${ALL_ARGS[$i]}")
             fi
             ;;
         -o)
+            PASSTHROUGH_ARGS+=("$arg")
             if [ $((i + 1)) -lt $# ]; then
                 i=$((i + 1))
                 OUT_FILE="${ALL_ARGS[$i]}"
+                PASSTHROUGH_ARGS+=("$OUT_FILE")
             fi
             ;;
         -o?*)
             OUT_FILE="${arg#-o}"
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         -I|-D|-U|-isystem|-include)
             CPP_FLAGS+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             if [ $((i + 1)) -lt $# ]; then
                 i=$((i + 1))
                 CPP_FLAGS+=("${ALL_ARGS[$i]}")
+                PASSTHROUGH_ARGS+=("${ALL_ARGS[$i]}")
             fi
             ;;
         -std=*)
             HAS_STD=1
             CPP_FLAGS+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         -I*|-D*|-U*)
             CPP_FLAGS+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         *.c)
             C_FILES+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
         *.o|*.a)
             OBJ_FILES+=("$arg")
+            PASSTHROUGH_ARGS+=("$arg")
+            ;;
+        *)
+            PASSTHROUGH_ARGS+=("$arg")
             ;;
     esac
     i=$((i + 1))
 done
 
+case "$MIDI_LEVEL" in
+    all|current|omit) ;;
+    *)
+        echo "canto-cc-native.sh: invalid --midi/CANTO_MIDI level '$MIDI_LEVEL' (expected: current | all | omit)" >&2
+        exit 2
+        ;;
+esac
+
 # Preprocessor-only (-E) or pure dependency-generation (-M/-MM)
 if [ "$IS_PREPROC_ONLY" -eq 1 ]; then
-    exec gcc "$@"
+    exec gcc "${PASSTHROUGH_ARGS[@]}"
 fi
 
 run_lisp() {
@@ -146,13 +196,51 @@ run_lisp() {
 embed_harmony_section() {
     local elf_target="$1"
     local mid_file="$2"
+    local sec_name="${3:-.canto.harmony}"
 
     if [ -s "$mid_file" ] && command -v objcopy >/dev/null 2>&1; then
-        objcopy --remove-section ".canto.harmony" "$elf_target" 2>/dev/null || true
-        objcopy --add-section ".canto.harmony=$mid_file" \
-                --set-section-flags ".canto.harmony=readonly,noload" \
+        objcopy --remove-section "$sec_name" "$elf_target" 2>/dev/null || true
+        objcopy --add-section "${sec_name}=${mid_file}" \
+                --set-section-flags "${sec_name}=readonly,noload" \
                 "$elf_target"
     fi
+}
+
+embed_midi_for_target() {
+    local elf_target="$1"
+    local base_prefix="$2"
+
+    case "$MIDI_LEVEL" in
+        current)
+            embed_harmony_section "$elf_target" "${base_prefix}.mid" ".canto.harmony"
+            ;;
+        all)
+            if [ "$METER_MODE" = "soft" ]; then
+                embed_harmony_section "$elf_target" "${base_prefix}.honest.mid" ".canto.harmony"
+            else
+                embed_harmony_section "$elf_target" "${base_prefix}.strict.mid" ".canto.harmony"
+            fi
+            embed_harmony_section "$elf_target" "${base_prefix}.strict.mid" ".canto.harmony.strict"
+            embed_harmony_section "$elf_target" "${base_prefix}.honest.mid" ".canto.harmony.honest"
+            ;;
+    esac
+}
+
+emit_merged_midi_for_target() {
+    local elf_target="$1"
+    local combined_pir="$2"
+
+    case "$MIDI_LEVEL" in
+        current)
+            run_lisp "$STAGE5" --meter="$METER_MODE" --pir "$combined_pir" -o "${elf_target}.mid" --bpm 112 >&2
+            embed_midi_for_target "$elf_target" "$elf_target"
+            ;;
+        all)
+            run_lisp "$STAGE5" --meter=strict --pir "$combined_pir" -o "${elf_target}.strict.mid" --bpm 112 >&2
+            run_lisp "$STAGE5" --meter=soft   --pir "$combined_pir" -o "${elf_target}.honest.mid" --bpm 112 >&2
+            embed_midi_for_target "$elf_target" "$elf_target"
+            ;;
+    esac
 }
 
 compile_c_to_asm() {
@@ -160,21 +248,20 @@ compile_c_to_asm() {
     local asm_out="$2"
     local dep_target="$3"
     local idx="$4"
+    local midi_prefix="${5:-$dep_target}"
     local base
     base="$(basename "$src" .c)"
     local asm_dir
     asm_dir="$(dirname "$asm_out")"
     mkdir -p "$asm_dir"
 
-    local tmp_i tmp_pir tmp_mid
+    local tmp_i tmp_pir
     if [ "$KEEP_TEMPS" = "1" ]; then
         tmp_i="${asm_out%.s}.i"
         tmp_pir="${dep_target}.pir"
-        tmp_mid="${dep_target}.mid"
     else
         tmp_i="${TMP_DIR}/${idx}_${base}.i"
         tmp_pir="${dep_target}.pir"
-        tmp_mid="${TMP_DIR}/${idx}_${base}.mid"
     fi
 
     local extra_dep=()
@@ -201,12 +288,17 @@ compile_c_to_asm() {
     if [ "$PIC_MODE" -eq 1 ]; then
         fe_args+=("--fpic")
     fi
-    if [ "$KEEP_TEMPS" = "1" ] || [ "$EMBED_MIDI" = "1" ]; then
+    if [ "$KEEP_TEMPS" = "1" ] || [ "$MIDI_LEVEL" != "omit" ]; then
         fe_args+=("--pir" "$tmp_pir")
     fi
-    if [ "$EMBED_MIDI" = "1" ]; then
-        fe_args+=("--midi" "$tmp_mid")
-    fi
+    case "$MIDI_LEVEL" in
+        current)
+            fe_args+=("--midi" "${midi_prefix}.mid")
+            ;;
+        all)
+            fe_args+=("--midi-strict" "${midi_prefix}.strict.mid" "--midi-honest" "${midi_prefix}.honest.mid")
+            ;;
+    esac
 
     run_lisp "$FRONTEND" "${fe_args[@]}"
 }
@@ -215,33 +307,32 @@ compile_c_to_obj() {
     local src="$1"
     local obj="$2"
     local idx="$3"
+    local midi_prefix="${4:-$obj}"
     local base
     base="$(basename "$src" .c)"
     local obj_dir
     obj_dir="$(dirname "$obj")"
     mkdir -p "$obj_dir"
 
-    local tmp_s tmp_mid
+    local tmp_s
     if [ "$KEEP_TEMPS" = "1" ]; then
         tmp_s="${obj%.o}.s"
-        tmp_mid="${obj}.mid"
     else
         tmp_s="${TMP_DIR}/${idx}_${base}.s"
-        tmp_mid="${TMP_DIR}/${idx}_${base}.mid"
     fi
 
-    compile_c_to_asm "$src" "$tmp_s" "$obj" "$idx"
+    compile_c_to_asm "$src" "$tmp_s" "$obj" "$idx" "$midi_prefix"
     as "$tmp_s" -o "$obj"
 
-    if [ "$EMBED_MIDI" = "1" ] && [ -f "$tmp_mid" ]; then
-        embed_harmony_section "$obj" "$tmp_mid"
+    if [ "$MIDI_LEVEL" != "omit" ]; then
+        embed_midi_for_target "$obj" "$midi_prefix"
     fi
 }
 
 # Pure link or compiler-probe invocations (no .c sources)
 if [ "${#C_FILES[@]}" -eq 0 ]; then
-    if [ "$EMBED_MIDI" = "1" ] && [ "$IS_COMPILE" -eq 0 ] && [ "${#OBJ_FILES[@]}" -gt 0 ]; then
-        gcc "$@"
+    if [ "$MIDI_LEVEL" != "omit" ] && [ "$IS_COMPILE" -eq 0 ] && [ "${#OBJ_FILES[@]}" -gt 0 ]; then
+        gcc "${PASSTHROUGH_ARGS[@]}"
         TARGET="${OUT_FILE:-a.out}"
         LINK_PIRS=()
         for obj in "${OBJ_FILES[@]}"; do
@@ -258,12 +349,11 @@ if [ "${#C_FILES[@]}" -eq 0 ]; then
                 cat "$p" >> "$COMBINED_PIR"
                 printf '\n' >> "$COMBINED_PIR"
             done
-            run_lisp "$STAGE5" --pir "$COMBINED_PIR" -o "${TARGET}.mid" --bpm 112 >&2
-            embed_harmony_section "$TARGET" "${TARGET}.mid"
+            emit_merged_midi_for_target "$TARGET" "$COMBINED_PIR"
         fi
         exit 0
     fi
-    exec gcc "$@"
+    exec gcc "${PASSTHROUGH_ARGS[@]}"
 fi
 
 # Single temp dir for the entire compile (or compile+link) invocation
@@ -280,7 +370,7 @@ if [ "$IS_ASM_ONLY" -eq 1 ]; then
         else
             asm_out="${base}.s"
         fi
-        compile_c_to_asm "$src" "$asm_out" "$asm_out" "$idx"
+        compile_c_to_asm "$src" "$asm_out" "$asm_out" "$idx" "${asm_out%.s}"
         idx=$((idx + 1))
     done
     exit 0
@@ -290,20 +380,29 @@ fi
 if [ "$IS_COMPILE" -eq 0 ]; then
     LINK_ARGS=()
     LINK_OBJS=("${OBJ_FILES[@]}")
+    TARGET="${OUT_FILE:-a.out}"
+    SINGLE_TU_FAST=0
+    if [ "${#C_FILES[@]}" -eq 1 ] && [ "${#OBJ_FILES[@]}" -eq 0 ]; then
+        SINGLE_TU_FAST=1
+    fi
     idx=0
     ai=0
     while [ $ai -lt "${#ALL_ARGS[@]}" ]; do
         arg="${ALL_ARGS[$ai]}"
         case "$arg" in
-            -MD|-MMD|-MP|--meter=strict|--meter=soft)
+            -MD|-MMD|-MP|--meter=strict|--meter=soft|--midi=all|--midi=current|--midi=omit)
                 ;;
-            -MF|-MT|-MQ|--meter)
+            -MF|-MT|-MQ|--meter|--midi)
                 ai=$((ai + 1))
                 ;;
             *.c)
                 base="$(basename "$arg" .c)"
                 tmp_obj="${TMP_DIR}/${idx}_${base}.o"
-                compile_c_to_obj "$arg" "$tmp_obj" "$idx"
+                if [ "$SINGLE_TU_FAST" -eq 1 ]; then
+                    compile_c_to_obj "$arg" "$tmp_obj" "$idx" "$TARGET"
+                else
+                    compile_c_to_obj "$arg" "$tmp_obj" "$idx" "$tmp_obj"
+                fi
                 LINK_ARGS+=("$tmp_obj")
                 LINK_OBJS+=("$tmp_obj")
                 idx=$((idx + 1))
@@ -315,23 +414,25 @@ if [ "$IS_COMPILE" -eq 0 ]; then
         ai=$((ai + 1))
     done
     gcc "${LINK_ARGS[@]}"
-    if [ "$EMBED_MIDI" = "1" ]; then
-        TARGET="${OUT_FILE:-a.out}"
-        LINK_PIRS=()
-        for obj in "${LINK_OBJS[@]}"; do
-            if [ -s "${obj}.pir" ]; then
-                LINK_PIRS+=("${obj}.pir")
-            fi
-        done
-        if [ "${#LINK_PIRS[@]}" -gt 0 ] && [ -f "$TARGET" ]; then
-            COMBINED_PIR="${TMP_DIR}/combined.pir"
-            : > "$COMBINED_PIR"
-            for p in "${LINK_PIRS[@]}"; do
-                cat "$p" >> "$COMBINED_PIR"
-                printf '\n' >> "$COMBINED_PIR"
+    if [ "$MIDI_LEVEL" != "omit" ] && [ -f "$TARGET" ]; then
+        if [ "$SINGLE_TU_FAST" -eq 1 ]; then
+            embed_midi_for_target "$TARGET" "$TARGET"
+        else
+            LINK_PIRS=()
+            for obj in "${LINK_OBJS[@]}"; do
+                if [ -s "${obj}.pir" ]; then
+                    LINK_PIRS+=("${obj}.pir")
+                fi
             done
-            run_lisp "$STAGE5" --pir "$COMBINED_PIR" -o "${TARGET}.mid" --bpm 112 >&2
-            embed_harmony_section "$TARGET" "${TARGET}.mid"
+            if [ "${#LINK_PIRS[@]}" -gt 0 ]; then
+                COMBINED_PIR="${TMP_DIR}/combined.pir"
+                : > "$COMBINED_PIR"
+                for p in "${LINK_PIRS[@]}"; do
+                    cat "$p" >> "$COMBINED_PIR"
+                    printf '\n' >> "$COMBINED_PIR"
+                done
+                emit_merged_midi_for_target "$TARGET" "$COMBINED_PIR"
+            fi
         fi
     fi
     exit 0
@@ -346,6 +447,6 @@ for src in "${C_FILES[@]}"; do
     else
         obj="${base}.o"
     fi
-    compile_c_to_obj "$src" "$obj" "$idx"
+    compile_c_to_obj "$src" "$obj" "$idx" "$obj"
     idx=$((idx + 1))
 done

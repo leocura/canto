@@ -142,9 +142,9 @@ int main(void) {
     return 0;
 }
 EOF
-    CANTO_EMBED_MIDI=1 bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/tu_a.c" -o "$TMP_DIR/tu_a.o" >/dev/null
-    CANTO_EMBED_MIDI=1 bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/tu_b.c" -o "$TMP_DIR/tu_b.o" >/dev/null
-    CANTO_EMBED_MIDI=1 bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/tu_a.o" "$TMP_DIR/tu_b.o" -o "$TMP_DIR/tu_linked" 2>/dev/null
+    bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/tu_a.c" -o "$TMP_DIR/tu_a.o" >/dev/null
+    bash "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/tu_b.c" -o "$TMP_DIR/tu_b.o" >/dev/null
+    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/tu_a.o" "$TMP_DIR/tu_b.o" -o "$TMP_DIR/tu_linked" 2>/dev/null
     "$TMP_DIR/tu_linked"
     if command -v objcopy >/dev/null 2>&1; then
         objcopy --dump-section .canto.harmony="$TMP_DIR/extracted.mid" "$TMP_DIR/tu_linked"
@@ -152,9 +152,65 @@ EOF
 import sys
 data = open(sys.argv[1], "rb").read()
 assert data[:4] == b"MThd" and data.count(b"MThd") == 1, f"Invalid merged SMF: len={len(data)}, headers={data.count(b'MThd')}"
-print(f"PASS: Merged .canto.harmony SMF extracted from multi-TU ELF ({len(data)} bytes, 1 MThd header)")
+print(f"PASS: Merged .canto.harmony SMF extracted from multi-TU ELF by default ({len(data)} bytes, 1 MThd header)")
 PYEOF
     fi
+
+    # Verify three MIDI output levels: current (default), all (strict+honest), omit (none)
+    cat << 'EOF' > "$TMP_DIR/midi_levels.c"
+int compute_mid(int n) {
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        if (i & 1) s += i * 3;
+        else s ^= i;
+    }
+    return s;
+}
+int main(void) { return compute_mid(10) == 0 ? 1 : 0; }
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/midi_levels.c" -o "$TMP_DIR/ml_cur_soft" >/dev/null
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict --midi=all "$TMP_DIR/midi_levels.c" -o "$TMP_DIR/ml_all" >/dev/null
+    bash "$CANTO_DIR/canto-cc-native.sh" --midi=omit "$TMP_DIR/midi_levels.c" -o "$TMP_DIR/ml_omit" >/dev/null
+    python3 - "$TMP_DIR" << 'PYEOF'
+import os, sys, subprocess
+tmp = sys.argv[1]
+
+def extract_time_sigs(path):
+    data = open(path, "rb").read()
+    assert data[:4] == b"MThd", f"Bad SMF header in {path}"
+    sigs = []
+    for i in range(len(data) - 5):
+        if data[i] == 0xFF and data[i+1] == 0x58 and data[i+2] == 0x04:
+            sigs.append((data[i+3], 1 << data[i+4]))
+    return sigs
+
+# 1. Default (current) with --meter=soft emits honest spliced/odd-meter MIDI
+soft_mid = os.path.join(tmp, "ml_cur_soft.mid")
+assert os.path.isfile(soft_mid), "Default --midi=current did not emit ml_cur_soft.mid"
+soft_sigs = extract_time_sigs(soft_mid)
+assert any(ts not in ((4, 4), (6, 8)) for ts in soft_sigs), f"Expected odd/spliced time sigs in honest soft MIDI, got {soft_sigs}"
+
+# 2. --midi=all emits both .strict.mid (only 4/4 & 6/8) and .honest.mid (spliced odd meters)
+all_strict = os.path.join(tmp, "ml_all.strict.mid")
+all_honest = os.path.join(tmp, "ml_all.honest.mid")
+assert os.path.isfile(all_strict) and os.path.isfile(all_honest), "--midi=all missing strict or honest MIDI"
+assert not os.path.exists(os.path.join(tmp, "ml_all.mid")), "--midi=all should emit .strict.mid and .honest.mid"
+strict_sigs = extract_time_sigs(all_strict)
+honest_sigs = extract_time_sigs(all_honest)
+assert all(ts in ((4, 4), (6, 8)) for ts in strict_sigs), f"Strict MIDI had non-4/4,6/8 time sigs: {strict_sigs}"
+assert any(ts not in ((4, 4), (6, 8)) for ts in honest_sigs), f"Honest MIDI lacked odd time sigs: {honest_sigs}"
+
+# 3. --midi=omit emits no MIDI file and no .canto.harmony section
+for suf in (".mid", ".strict.mid", ".honest.mid"):
+    assert not os.path.exists(os.path.join(tmp, "ml_omit" + suf)), f"--midi=omit unexpectedly wrote ml_omit{suf}"
+if subprocess.run(["which", "objdump"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    sec_omit = subprocess.check_output(["objdump", "-h", os.path.join(tmp, "ml_omit")], text=True)
+    assert ".canto.harmony" not in sec_omit, "--midi=omit unexpectedly embedded .canto.harmony"
+    sec_all = subprocess.check_output(["objdump", "-h", os.path.join(tmp, "ml_all")], text=True)
+    assert ".canto.harmony.strict" in sec_all and ".canto.harmony.honest" in sec_all, "--midi=all missing strict/honest ELF sections"
+
+print(f"PASS: Three MIDI output levels verified (current default, all={len(set(strict_sigs))} strict / {len(set(honest_sigs))} honest meters, omit=none)")
+PYEOF
 
     # Phase 1 C89/C99 semantics & single-step driver verification
     cat << 'EOF' > "$TMP_DIR/p1_semantics.c"

@@ -6039,7 +6039,8 @@ fn main() -> i32 {
     (when pir-out
       (write-file-all pir-out (mini-payload-pir-text payload)))
     (when midi-out
-      (canto.stage5:compile-pir-to-midi (mini-payload-pir-text payload) midi-out :isa :fixed32))
+      (canto.stage5:compile-pir-to-midi (mini-payload-pir-text payload) midi-out
+                                        :isa :fixed32 :meter-mode *meter-mode*))
     (format t "Compiled ~A (~D verified stanzas) -> ~A~%"
             label (mini-payload-stanza-count payload) asm-out)
     (exit-code 0)))
