@@ -378,7 +378,7 @@
                                                         (third b))))
                           (poly-tag (fn-poly-meta-tag fname)))
                       (multiple-value-bind (all-stanzas r d p)
-                          (schedule-fn-blocks-to-stanzas fname blocks stanza-counter)
+                          (schedule-fn-blocks-to-stanzas fname blocks stanza-counter :loop-depths loop-depths)
                         (loop for stz in all-stanzas
                               for stz-idx from 0
                               for sname = (second stz)

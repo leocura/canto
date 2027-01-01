@@ -54,6 +54,40 @@ def analyze_obj_and_asm(obj_path, asm_path):
         "gpr_refs": gpr_refs,
     }
 
+def analyze_hot_cold_r11d(asm_path, pir_path):
+    """Map .L_* assembly labels to CFG loop depth via P-IR @meta and split %r11d pads into hot (depth>=1) vs cold (depth=0)."""
+    label_depth = {}
+    cur_stanza = None
+    for line in open(pir_path):
+        m_stz = re.match(r"^\s*;\s*Stanza\s+([^:]+):", line)
+        if m_stz:
+            cur_stanza = m_stz.group(1).strip()
+            continue
+        m_meta = re.match(r"^\s*;\s*@meta\s+(.*)$", line)
+        if m_meta and cur_stanza:
+            kv = dict(tok.split("=", 1) for tok in m_meta.group(1).split() if "=" in tok)
+            depth = int(kv.get("depth", "0"))
+            fn = kv.get("fn", "")
+            label_depth[f".L_{cur_stanza}"] = depth
+            if fn and cur_stanza.startswith(fn + "_"):
+                tail = cur_stanza[len(fn) + 1:]
+                if "__" in tail:
+                    b1, b2 = tail.split("__", 1)
+                    label_depth[f".L_{fn}_{b1}"] = depth
+                    label_depth[f".L_{fn}_{b2}"] = depth
+    hot = cold = 0
+    cur_depth = 0
+    for line in open(asm_path):
+        s = line.strip()
+        if s.endswith(":") and s[:-1] in label_depth:
+            cur_depth = label_depth[s[:-1]]
+        elif "%r11d" in s and not s.startswith("#") and not s.startswith(";"):
+            if cur_depth > 0:
+                hot += 1
+            else:
+                cold += 1
+    return hot, cold
+
 KERNELS_C = r"""
 #include <stdint.h>
 #include <stdlib.h>
@@ -288,9 +322,13 @@ with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
         pct = 100.0 * st["r11d_pads"] / st["insns"] if st["insns"] else 0.0
         denom = pir_total if mode == "strict" else pir_real
         fidelity = st["insns"] / denom if denom else 0.0
+        hc_str = ""
+        if mode == "strict":
+            hot_p, cold_p = analyze_hot_cold_r11d(s_path, pir_strict)
+            hc_str = f" [hot={hot_p}, cold={cold_p}]"
         print(f"  --meter={mode:6s} | .text={st['text_bytes']:5d} B | insns={st['insns']:4d} | "
               f"fidelity={fidelity:.2f}x ({st['insns']}/{denom}) | "
-              f"%r11d={st['r11d_pads']:3d} ({pct:4.1f}%) | fused={st['fused_cmp_jcc']:2d} | "
+              f"%r11d={st['r11d_pads']:3d} ({pct:4.1f}%){hc_str} | fused={st['fused_cmp_jcc']:2d} | "
               f"setcc={st['setcc']:2d} | callee_gpr_insns={st['gpr_refs']}")
 
     print("\n=== [2/4] Multi-Workload Runtime Benchmarks (best / median of 5 runs) ===")
@@ -362,13 +400,17 @@ with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
     print(f"\n  Geomean speedup vs gcc -O0: CANTO strict = {gm_s0:.2f}x | CANTO soft = {gm_f0:.2f}x (within {gm_f2:.2f}x of gcc -O2)")
     print(f"  .text (all 5 kernels): strict={text_by_cfg['canto_strict']} B | soft={text_by_cfg['canto_soft']} B | "
           f"gcc -O0={text_by_cfg['gcc_o0']} B | gcc -O2={text_by_cfg['gcc_o2']} B")
+    bench_s = os.path.join(tmp, "k_canto_strict.s")
+    if os.path.exists(bench_s) and os.path.exists(bench_pir):
+        k_hot, k_cold = analyze_hot_cold_r11d(bench_s, bench_pir)
+        print(f"  Strict %r11d pads (all 5 kernels): total={k_hot + k_cold} [hot={k_hot}, cold={k_cold}]")
     print(f"  Checksums verified identical across all 4 builds: {' '.join(ref_ck)}")
 
     print("\n=== [3/4] Stage 5 v4 Acoustic Attestation (5-Benchmark Suite) ===")
     s5b = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
                "--meter=strict", "--pir", bench_pir, "-o", os.path.join(tmp, "bench_suite.strict.mid")]).stdout
     for line in s5b.splitlines():
-        if line.strip().startswith(("Overall Gradus", "Meter Mode", "Meter Profile", "Status")):
+        if line.strip().startswith(("Overall Gradus", "CFG Form", "Meter Mode", "Meter Profile", "Status")):
             print(" ", line.strip())
     s5b_soft = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
                     "--meter=soft", "--pir", bench_pir, "-o", os.path.join(tmp, "bench_suite.honest.mid")]).stdout
@@ -380,7 +422,7 @@ with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
     s5 = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
               "--meter=strict", "--pir", pir_strict, "-o", os.path.join(tmp, "stage5.strict.mid")]).stdout
     for line in s5.splitlines():
-        if line.strip().startswith(("Overall Gradus", "Meter Mode", "Meter Profile", "Status")):
+        if line.strip().startswith(("Overall Gradus", "CFG Form", "Meter Mode", "Meter Profile", "Status")):
             print(" ", line.strip())
     s5_soft = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
                    "--meter=soft", "--pir", pir_strict, "-o", os.path.join(tmp, "stage5.honest.mid")]).stdout

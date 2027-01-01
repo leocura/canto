@@ -1103,11 +1103,12 @@ Returns (values real-count total-pads total-ops)."
            (total-pads (+ prefix-pads (if ends-with-term 0 1))))
       (values real total-pads (1+ plen)))))
 
-(defun choose-line-meter (pending line-idx allow-6op-p)
+(defun choose-line-meter (pending line-idx allow-6op-p &key hot-p)
   "Select the minimum-pad valid CANTO meter prefix for the next line:
   - Anapestic (0 0 1 0 0 [1]) in 6/8 when ALU-dense and couplet byte budget allows
   - Choriambic (1 0 0 [1]) in 4/4 when memory/mul-leading ops reduce pads or avoid leading pad
-  - Iambic (0 1 0 [1]) in 4/4 as the balanced default."
+  - Iambic (0 1 0 [1]) in 4/4 as the balanced default.
+When HOT-P is true (loop depth >= 1), prioritize strict pad-density reduction aggressively."
   (multiple-value-bind (i-real i-pads i-tot) (simulate-meter-prefix pending '(0 1 0) line-idx)
     (multiple-value-bind (c-real c-pads c-tot) (simulate-meter-prefix pending '(1 0 0) line-idx)
       (let ((best-prefix '(0 1 0))
@@ -1128,9 +1129,9 @@ Returns (values real-count total-pads total-ops)."
                 best-tot    c-tot))
         ;; Prefer Anapestic (0 0 1 0 0 1) in 6/8 when couplet budget permits and pad density strictly drops
         ;; (or ties in pad density while packing strictly more real ops into fewer stanzas)
-        (when (and allow-6op-p (>= (length pending) 3))
+        (when (and allow-6op-p (>= (length pending) (if hot-p 2 3)))
           (multiple-value-bind (a-real a-pads a-tot) (simulate-meter-prefix pending '(0 0 1 0 0) line-idx)
-            (when (and (>= a-real 3)
+            (when (and (>= a-real (if hot-p 2 3))
                        (or (< (* a-pads best-tot) (* best-pads a-tot))
                            (and (= (* a-pads best-tot) (* best-pads a-tot))
                                 (> a-real best-real))))
@@ -1157,7 +1158,7 @@ right-align it directly before cfg-br (preserving cmp/test+jcc fusion in --meter
           (unless (some (lambda (op) (ops-conflict-p cmp-op op)) after)
             cmp-op))))))
 
-(defun schedule-block-to-stanzas (fn-name block-label ops term stanza-counter-cell &key pinned-quartet-idx)
+(defun schedule-block-to-stanzas (fn-name block-label ops term stanza-counter-cell &key pinned-quartet-idx hot-p)
   "Adaptive multi-meter DAG scheduler: packs OPS + TERM into Stage-1-verified
 4/4 Iambic (0 1 0 1), 4/4 Choriambic (1 0 0 1), or 6/8 Anapestic (0 0 1 0 0 1)
 stanzas (couplets <= 48B or quatrains <= 64B) with exact AABB/AA CMU rhymes.
@@ -1211,7 +1212,7 @@ end-rhyme quartet to the function's home refrain rhyme."
                         (rword (line-rhyme-word line-idx))
                         ;; 6-op (24B) lines are permitted in 2-line couplets (<= 48B <= 64B fixed32 budget)
                         (allow-6op-p (< line-idx 2))
-                        (prefix (choose-line-meter pending line-idx allow-6op-p))
+                        (prefix (choose-line-meter pending line-idx allow-6op-p :hot-p hot-p))
                         (plen (length prefix))
                         ;; Reserve the final stress-0 beat on an odd line when br-cmp is pending
                         ;; and all non-br-cmp ops can finish before that final beat.
@@ -1338,11 +1339,18 @@ Returns (values sched-line real-cnt reord-cnt pad-cnt line-ops-len) or NIL if >=
              (search "while" s)
              (search "do" s)))))
 
-(defun schedule-fn-blocks-to-stanzas (fn-name blocks stanza-counter-cell)
+(defun block-heat-score (blk-label loop-depths)
+  "Return numeric execution heat score for BLK-LABEL using real CFG loop depth (when available)
+plus label-heuristic tie-breaking. Higher score = hotter block that should avoid solo padding."
+  (let ((d (if loop-depths (gethash blk-label loop-depths 0) 0)))
+    (+ (* d 10)
+       (if (stichomythia-hot-block-p blk-label) 1 0))))
+
+(defun schedule-fn-blocks-to-stanzas (fn-name blocks stanza-counter-cell &key loop-depths)
   "Stichomythia cross-block couplet scheduler: pairs consecutive 1-line-eligible basic blocks
 (e.g. loop header + body, then + else) into shared AA rhyming couplets (<= 12 ops, 1 cache line)
 while preserving exact CFG block order, per-line assembly labels, Ritornello refrain rhyme pinning,
-and Stage-1/5 verification."
+heat-aware odd-run splitting (minimizing hot-loop solo padding), and Stage-1/5 verification."
   (let ((all-stanzas '())
         (total-real 0)
         (total-reord 0)
@@ -1413,7 +1421,9 @@ and Stage-1/5 verification."
                                               stanza-counter-cell
                                               :pinned-quartet-idx
                                               (when (ritornello-block-label-p (second blk))
-                                                fn-home-qidx))
+                                                fn-home-qidx)
+                                              :hot-p (and loop-depths
+                                                          (> (gethash (second blk) loop-depths 0) 0)))
                  (dolist (s stzs) (push s all-stanzas))
                  (incf total-real r)
                  (incf total-reord d)
@@ -1455,19 +1465,27 @@ and Stage-1/5 verification."
                             (emit-solo (aref blk-vec i))
                             (incf i))
                            (t
-                            ;; For an odd-length run >= 3 where the first block is cold (e.g. entry/pre)
-                            ;; and the next is hot (e.g. loop header), emit the cold block solo so hot
-                            ;; loop blocks pair together in the same cache line!
-                            (when (and (oddp run-len)
-                                       (not (stichomythia-hot-block-p (second (aref blk-vec i))))
-                                       (stichomythia-hot-block-p (second (aref blk-vec (1+ i)))))
-                              (emit-solo (aref blk-vec i))
-                              (incf i))
-                            (loop while (<= (+ i 2) j)
-                                  do (emit-pair (aref blk-vec i) (aref blk-vec (1+ i)))
-                                     (incf i 2))
-                            (when (< i j)
-                              (emit-solo (aref blk-vec i))
-                              (incf i))))))))))
+                            ;; For an odd-length run >= 3, pick the coldest block at an even offset
+                            ;; (0, 2, ..., run-len-1) to emit solo so deeper/hotter loop blocks
+                            ;; always pair together in shared Stichomythia cache lines!
+                            (if (oddp run-len)
+                                (let ((best-off (1- run-len))
+                                      (best-heat (block-heat-score (second (aref blk-vec (1- j))) loop-depths)))
+                                  (loop for off from 0 below run-len by 2
+                                        for h = (block-heat-score (second (aref blk-vec (+ i off))) loop-depths)
+                                        when (< h best-heat)
+                                          do (setf best-heat h best-off off))
+                                  (let ((solo-idx (+ i best-off)))
+                                    (loop while (< i solo-idx)
+                                          do (emit-pair (aref blk-vec i) (aref blk-vec (1+ i)))
+                                             (incf i 2))
+                                    (emit-solo (aref blk-vec solo-idx))
+                                    (incf i)
+                                    (loop while (< i j)
+                                          do (emit-pair (aref blk-vec i) (aref blk-vec (1+ i)))
+                                             (incf i 2))))
+                                (loop while (< i j)
+                                      do (emit-pair (aref blk-vec i) (aref blk-vec (1+ i)))
+                                         (incf i 2)))))))))))
     (values (nreverse all-stanzas) total-real total-reord total-pad)))
 
