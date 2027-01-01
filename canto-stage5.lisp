@@ -363,10 +363,10 @@ Reduces single-line constant-tamper collision rate from 25% (mod 4) to ~8.3%."
                       (canto.stage1::pir-line-ops ln)))
          (h (line-token-hash ln))
          (base-idx (cond
-                     ((member "div" ops :test #'string=) 3)
-                     ((some (lambda (m) (member m '("mul" "fadd") :test #'string=)) ops) 1)
+                     ((some (lambda (m) (member m '("div" "fdiv") :test #'string=)) ops) 3)
+                     ((some (lambda (m) (member m '("mul" "fadd" "fsub" "fmul") :test #'string=)) ops) 1)
                      ((some (lambda (m) (member m '("br" "call") :test #'string=)) ops) 2)
-                     ((some (lambda (m) (member m '("xor" "and" "cmp") :test #'string=)) ops) 0)
+                     ((some (lambda (m) (member m '("xor" "and" "cmp" "cmov") :test #'string=)) ops) 0)
                      (t 2)))
          (gens #(:P :L :R :H))
          (i1 (mod (+ base-idx (mod h 4)) 4))
@@ -432,7 +432,9 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
       ((string= op "shl")   4) ((string= op "cmp")  -1)
       ((string= op "load")  3) ((string= op "store") -2)
       ((string= op "mul")   5) ((string= op "div")  -4)
-      ((string= op "fadd")  3) ((string= op "br")   -1)
+      ((string= op "fadd")  3) ((string= op "fsub") -2)
+      ((string= op "fmul")  5) ((string= op "fdiv") -4)
+      ((string= op "cmov")  1) ((string= op "br")   -1)
       ((string= op "call")  4) (t 0))))
 
 (defun voice-triad-close (tr &key (center 55))
@@ -1231,7 +1233,35 @@ add %pad, %pad, 0 | mul %pad, %pad, 1 | add %pad, %pad, 0 | store %flg, [%trap]~
                     () "Expected honest soft MIDI to contain 3/4, 2/4, 1/4 time signatures, got ~A"
                     (nreverse found-ts))
             (format t "PASS: Honest soft spliced/odd-meter realization verified (~A, D12 seal preserved)~%"
-                    (nreverse found-ts))))))))
+                    (nreverse found-ts))))))
+    ;; 11. Verify semantic tamper sensitivity on cmp predicate, cmov false-arm, and load/store offsets
+    (let* ((base-pir (format nil "; Stanza 1: sem_canary (Iambic Dimeter | AABB | .p2align 6)~%~
+cmp %c, lt, %a, %b | load %x, [%ptr], 8, 8 | cmov %r, %c, %x, %y | mul %pad, %pad, %rate~%~
+add %r, %r, 1 | fadd %f, %g, %h | sub %r, %r, 1 | ret %gate~%"))
+           (stz-base (first (canto.stage1::parse-pir base-pir))))
+      (multiple-value-bind (vok diags-base) (canto.stage1::verify-pir base-pir)
+        (assert vok () "Semantic canary P-IR failed Stage 1: ~A" diags-base)
+        (multiple-value-bind (_c _w _t _f clean-seal clean-ok)
+            (build-stanza-chords stz-base diags-base)
+          (declare (ignore _c _w _t _f))
+          (assert clean-ok () "Semantic canary failed to close cleanly")
+          (dolist (mut `(("cmp-pred"  ,(canto.stage1::parse-pir
+                                        (format nil "; Stanza 1: sem_canary~%~
+cmp %c, le, %a, %b | load %x, [%ptr], 8, 8 | cmov %r, %c, %x, %y | mul %pad, %pad, %rate~%~
+add %r, %r, 1 | fadd %f, %g, %h | sub %r, %r, 1 | ret %gate~%")))
+                         ("cmov-farm" ,(canto.stage1::parse-pir
+                                        (format nil "; Stanza 1: sem_canary~%~
+cmp %c, lt, %a, %b | load %x, [%ptr], 8, 8 | cmov %r, %c, %x, %z | mul %pad, %pad, %rate~%~
+add %r, %r, 1 | fadd %f, %g, %h | sub %r, %r, 1 | ret %gate~%")))
+                         ("load-off"  ,(canto.stage1::parse-pir
+                                        (format nil "; Stanza 1: sem_canary~%~
+cmp %c, lt, %a, %b | load %x, [%ptr], 16, 8 | cmov %r, %c, %x, %y | mul %pad, %pad, %rate~%~
+add %r, %r, 1 | fadd %f, %g, %h | sub %r, %r, 1 | ret %gate~%")))))
+            (multiple-value-bind (_c2 _w2 _t2 _f2 _s2 ok2)
+                (build-stanza-chords (first (second mut)) nil :expected-seal clean-seal)
+              (declare (ignore _c2 _w2 _t2 _f2 _s2))
+              (assert (not ok2) () "Expected ~A tamper to break D12 seal" (first mut))))
+          (format t "PASS: Semantic tamper canary (cmp pred, cmov false-arm, load offset) broke D12 seal (dc != 0)~%"))))))
 
 (defun main ()
   (let ((input-file nil) (output-file "canto-proof.mid") (pir-mode nil)

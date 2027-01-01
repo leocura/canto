@@ -990,20 +990,22 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
   "Loop header labels explicitly annotated with `#pragma canto chord`.")
 
 (defun op-stress (kind)
-  "Map CFG op keyword to prosodic stress: 0 (unstressed ALU) or 1 (stressed MEM/MUL/CALL/CTRL)."
+  "Map CFG op keyword to prosodic stress: 0 (unstressed ALU) or 1 (stressed MEM/MUL/FPU/CALL/CTRL)."
   (ecase kind
     ((:mov :select :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt :neg :fneg :bitnot :bswap64
-      :add :sub :fadd :fsub :and :or :xor :shl :shr :rol :cmp :fcmp :pad-alu
+      :add :sub :and :or :xor :shl :shr :rol :cmp :fcmp :pad-alu
       :vbroadcast-f64 :vadd-f64 :vsub-f64) 0)
     ((:load-idx :store-idx :load-off :store-off :load-global :store-global :load-f80 :store-f80 :memcpy :memzero
       :vload-idx-f64 :vstore-idx-f64 :vmul-f64
-      :mul :div :mod :fmul :fdiv :call :call-indirect :va-start :va-arg :va-arg-agg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
+      :mul :div :mod :fadd :fsub :fmul :fdiv :call :call-indirect :va-start :va-arg :va-arg-agg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
 
 (defun op-pir-mnemonic (kind)
   (ecase kind
-    ((:mov :select :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt) "mov")
+    ((:mov :lea-local :lea-global :lea-str :lea-fn :cast :fcvt) "mov")
+    (:select "cmov")
     ((:neg :fneg :bitnot :bswap64) "xor")
-    ((:add :fadd) "add") ((:sub :fsub) "sub") ((:mul :fmul) "mul") ((:div :fdiv) "div") (:mod "mod")
+    ((:add :add-off) "add") (:sub "sub") (:mul "mul") (:div "div") (:mod "mod")
+    (:fadd "fadd") (:fsub "fsub") (:fmul "fmul") (:fdiv "fdiv")
     (:vbroadcast-f64 "vmov") (:vadd-f64 "vadd") (:vsub-f64 "vsub") (:vmul-f64 "vmul")
     (:vload-idx-f64 "vload") (:vstore-idx-f64 "vstore")
     (:and "and") (:or  "or")  (:xor "xor") (:shl "shl") (:shr "shr") (:rol "rol")
@@ -3190,30 +3192,41 @@ Returns (values case-list case-ht def-lbl)."
          (:pad-mem-mid   "mul %pad, %pad, %pad")
          (:pad-mem-rhyme (format nil "mul %pad, %pad, ~A" (second args)))
          (:mov           (format nil "mov ~A, ~A" dst (first args)))
-         (:select        (format nil "mov ~A, ~A" dst (second args)))
-         ((:cast :fcvt)  (format nil "mov ~A, ~A" dst (first args)))
-         (:add-off       (format nil "mov ~A, ~A" dst (first args)))
+         (:select        (format nil "cmov ~A, ~A, ~A, ~A" dst (first args) (second args) (third args)))
+         (:cast          (format nil "mov ~A, ~A, ~D, ~D" dst (first args) (or (second args) 8) (or (third args) 1)))
+         (:fcvt          (format nil "mov ~A, ~A, ~A" dst (first args)
+                                 (string-downcase (symbol-name (second args)))))
+         (:add-off       (format nil "add ~A, ~A, ~D" dst (first args) (second args)))
          (:lea-local     (format nil "mov ~A, ~A" dst (first args)))
          (:lea-global    (format nil "mov ~A, %g_~A" dst (first args)))
          (:lea-fn        (format nil "mov ~A, %fn_~A" dst (first args)))
-         (:lea-str       (format nil "mov ~A, %str" dst))
+         (:lea-str       (format nil "mov ~A, %str_~A" dst (string-trim '(#\.) (princ-to-string (first args)))))
          ((:neg :fneg :bitnot :bswap64) (format nil "xor ~A, ~A, %zero" dst (first args)))
-         ((:cmp :fcmp)   (format nil "cmp ~A, ~A, ~A" dst (second args) (third args)))
-         (:load-idx      (format nil "load ~A, [~A]" dst (first args)))
-         (:vload-idx-f64 (format nil "vload ~A, [~A]" dst (first args)))
-         (:load-off      (format nil "load ~A, [~A]" dst (first args)))
+         ((:cmp :fcmp)   (format nil "cmp ~A, ~A~A, ~A, ~A" dst
+                                 (string-downcase (symbol-name (first args)))
+                                 (if (and (eq kind :cmp) (eql (fifth args) 0)) "u" "")
+                                 (second args) (third args)))
+         (:load-idx      (format nil "load ~A, [~A], ~A, ~D" dst (first args) (second args) (or (third args) 8)))
+         (:vload-idx-f64 (format nil "vload ~A, [~A], ~A" dst (first args) (second args)))
+         (:load-off      (format nil "load ~A, [~A], ~D, ~D" dst (first args) (second args) (or (third args) 8)))
          (:load-global   (format nil "load ~A, [%g_~A]" dst (first args)))
          (:load-f80      (format nil "load ~A, [~A]" dst (first args)))
-         (:store-idx     (format nil "store ~A, [~A]" dst (first args)))
-         (:vstore-idx-f64 (format nil "vstore ~A, [~A]" dst (first args)))
+         (:store-idx     (format nil "store ~A, [~A], ~A, ~D" dst (first args) (second args) (or (third args) 8)))
+         (:vstore-idx-f64 (format nil "vstore ~A, [~A], ~A" dst (first args) (second args)))
          (:vbroadcast-f64 (format nil "vmov ~A, ~A" dst (first args)))
-         (:store-off     (format nil "store ~A, [~A]" dst (first args)))
+         (:store-off     (format nil "store ~A, [~A], ~D, ~D" dst (first args) (second args) (or (third args) 8)))
          (:store-global  (format nil "store ~A, [%g_~A]" dst (first args)))
          (:store-f80     (format nil "store ~A, [~A]" dst (first args)))
          (:memcpy        (format nil "store ~A, [~A]" dst (first args)))
          (:memzero       (format nil "store ~A, [~A]" dst dst))
-         (:call          (format nil "call ~A, ~A" dst (first args)))
-         (:call-indirect (format nil "call ~A, ~A" dst (first args)))
+         (:call          (let ((cargs (mapcar (lambda (a) (if (consp a) (first a) a)) (fourth args))))
+                           (if cargs
+                               (format nil "call ~A, ~A~{, ~A~}" dst (first args) cargs)
+                               (format nil "call ~A, ~A" dst (first args)))))
+         (:call-indirect (let ((cargs (mapcar (lambda (a) (if (consp a) (first a) a)) (second args))))
+                           (if cargs
+                               (format nil "call ~A, ~A~{, ~A~}" dst (first args) cargs)
+                               (format nil "call ~A, ~A" dst (first args)))))
          (:va-start      (format nil "store ~A, [~A]" dst (first args)))
          (:va-arg        (format nil "load ~A, [~A]" dst (first args)))
          (:va-arg-agg    (format nil "load ~A, [~A]" dst (first args)))

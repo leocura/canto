@@ -258,6 +258,21 @@ BENCH_NAMES = [
 with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
     print("=== [1/4] C89 Torture Suite Static Metrics ===")
     pir_strict = os.path.join(tmp, "torture_strict.pir")
+    def count_pir_ops(pir_path):
+        total = non_pad = 0
+        for line in open(pir_path):
+            s = line.split(";", 1)[0].strip()
+            if not s or s.endswith(":"):
+                continue
+            for part in s.split("|"):
+                p = part.strip()
+                if not p:
+                    continue
+                total += 1
+                if "%pad" not in p:
+                    non_pad += 1
+        return total, non_pad
+    pir_total = pir_real = 0
     for mode in ("strict", "soft"):
         s_path = os.path.join(tmp, f"torture_{mode}.s")
         o_path = os.path.join(tmp, f"torture_{mode}.o")
@@ -266,10 +281,15 @@ with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
         if mode == "strict":
             cmd += ["--pir", pir_strict]
         run(cmd)
+        if mode == "strict":
+            pir_total, pir_real = count_pir_ops(pir_strict)
         run(["as", s_path, "-o", o_path])
         st = analyze_obj_and_asm(o_path, s_path)
         pct = 100.0 * st["r11d_pads"] / st["insns"] if st["insns"] else 0.0
+        denom = pir_total if mode == "strict" else pir_real
+        fidelity = st["insns"] / denom if denom else 0.0
         print(f"  --meter={mode:6s} | .text={st['text_bytes']:5d} B | insns={st['insns']:4d} | "
+              f"fidelity={fidelity:.2f}x ({st['insns']}/{denom}) | "
               f"%r11d={st['r11d_pads']:3d} ({pct:4.1f}%) | fused={st['fused_cmp_jcc']:2d} | "
               f"setcc={st['setcc']:2d} | callee_gpr_insns={st['gpr_refs']}")
 
