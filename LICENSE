@@ -22,5 +22,7 @@ SOFTWARE.
 
 ---
 Third-party components:
-- vendor/vacietis/ is licensed under the Lisp Lesser General Public License (LLGPL);
-  see vendor/vacietis/LICENSE.
+- vendor/vacietis/ is a git submodule tracking leocura/vacietis-continued (a
+  continuation fork of vsedach/Vacietis by Vladimir Sedach and contributors),
+  licensed under the Lisp Lesser General Public License (LLGPL); see
+  vendor/vacietis/LICENSE.

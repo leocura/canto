@@ -13,9 +13,9 @@
       (setf (symbol-value (intern "*CANTO-MINI-AS-LIBRARY*" '#:canto.mini)) t)
       (load (merge-pathnames "canto-mini.lisp" base)))
     (unless (find-package '#:vacietis)
-      (load (merge-pathnames "vendor/vacietis/state.lisp" base))
-      (load (merge-pathnames "vendor/vacietis/type.lisp" base))
-      (load (merge-pathnames "vendor/vacietis/reader.lisp" base)))))
+      (load (merge-pathnames "vendor/vacietis/ansi-c/state.lisp" base))
+      (load (merge-pathnames "vendor/vacietis/ansi-c/type.lisp" base))
+      (load (merge-pathnames "vendor/vacietis/ansi-c/reader.lisp" base)))))
 
 (defpackage #:canto.cfrontend
   (:use #:cl)

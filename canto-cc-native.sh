@@ -276,9 +276,9 @@ compile_c_to_asm() {
     fi
 
     if [ "$HAS_STD" -eq 0 ]; then
-        gcc -E -std=gnu11 "${CPP_FLAGS[@]}" "${extra_dep[@]}" "$src" -o "$tmp_i"
+        gcc -E -std=gnu11 -D__CANTO__=1 "${CPP_FLAGS[@]}" "${extra_dep[@]}" "$src" -o "$tmp_i"
     else
-        gcc -E "${CPP_FLAGS[@]}" "${extra_dep[@]}" "$src" -o "$tmp_i"
+        gcc -E -D__CANTO__=1 "${CPP_FLAGS[@]}" "${extra_dep[@]}" "$src" -o "$tmp_i"
     fi
 
     local fe_args=("$tmp_i" "-o" "$asm_out" "--meter=${METER_MODE}")

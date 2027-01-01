@@ -1,0 +1,3 @@
+[submodule "vendor/vacietis"]
+	path = vendor/vacietis
+	url = https://github.com/leocura/vacietis-continued.git
