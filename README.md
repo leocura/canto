@@ -1,6 +1,6 @@
 # CANTO
 
-> **We make your C code rhyme against its will.**
+> **We make your code rhyme against its will.**
 
 **CANTO** (*CANTO Ain't No Toy Organon*) is a native **C89 / C99 / C11-to-x86-64 compiler** written in ~12K lines of pure ANSI Common Lisp with **zero external Lisp dependencies**.
 
