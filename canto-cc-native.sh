@@ -5,6 +5,7 @@
 #
 # Environment toggles:
 #   CANTO_LISP            (override Lisp runner: sbcl | ecl | clisp)
+#   CANTO_METER           (meter mode: strict | soft; default: strict; also --meter=strict|soft)
 #   CANTO_ALLOW_C_GOTO=1  (default: 1 for legacy C89 TUs like Doom; set 0 for strict E0501)
 #   CANTO_KEEP_TEMPS=1    (preserve .i, .s, .pir alongside .o)
 #   CANTO_EMBED_MIDI=1    (embed readonly/noload .canto.harmony SMF section, merged on link)
@@ -46,6 +47,15 @@ while [ $i -lt $# ]; do
             ;;
         -c)
             IS_COMPILE=1
+            ;;
+        --meter=strict|--meter=soft)
+            METER_MODE="${arg#--meter=}"
+            ;;
+        --meter)
+            if [ $((i + 1)) -lt $# ]; then
+                i=$((i + 1))
+                METER_MODE="${ALL_ARGS[$i]}"
+            fi
             ;;
         -fPIC|-fpic|-fPIE|-fpie)
             PIC_MODE=1
@@ -285,9 +295,9 @@ if [ "$IS_COMPILE" -eq 0 ]; then
     while [ $ai -lt "${#ALL_ARGS[@]}" ]; do
         arg="${ALL_ARGS[$ai]}"
         case "$arg" in
-            -MD|-MMD|-MP)
+            -MD|-MMD|-MP|--meter=strict|--meter=soft)
                 ;;
-            -MF|-MT|-MQ)
+            -MF|-MT|-MQ|--meter)
                 ai=$((ai + 1))
                 ;;
             *.c)
