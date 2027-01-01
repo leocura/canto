@@ -2,28 +2,49 @@
 
 > **We make your code rhyme against its will.**
 
-**CANTO** (*CANTO Ain't No Toy Organon*) is a native **C89 / C99 / C11-to-x86-64 compiler** written in ~12K lines of pure ANSI Common Lisp with **zero external Lisp dependencies**.
+**CANTO** (*CANTO Ain't No Toy Organon*) is a native C89/C99/C11-to-x86-64 compiler written from scratch in pure ANSI Common Lisp, with zero external Lisp dependencies.
 
-Feed it arbitrary, unmodified C—DOOM, Lua 5.4.7, or the entire `c-testsuite`—and CANTO forces every basic block into **metered, IPA-rhyming iambic dimeter**, executes live poetic padding instructions on your CPU, voices every stanza as **4-part Baroque counterpoint on a Neo-Riemannian $D_{12}$ Tonnetz**, and embeds the resulting **tamper-evident MIDI proof** directly inside your ELF binary.
+Every basic block it compiles is scheduled into classical poetic meter and checked for IPA end-rhymes. When a block falls short of a beat, `--meter=strict` fills the gap with real, executed x86-64 instructions so the CPU literally runs on rhythm. Each stanza is then voiced as 4-part Baroque counterpoint and embedded as a tamper-evident MIDI file inside a `.canto.harmony` ELF section—change a single integer constant in a stanza, and the harmonic progression refuses to resolve.
 
-### What CANTO Forces Your Code to Do
+It compiles real C (`220/220` `c-testsuite`, `doomgeneric`, Lua 5.4.7) with no silent `gcc` fallback.
 
-- **Adaptive multi-meter hardware prosody & Stichomythia couplet pairing:** Every basic block is dependency-DAG scheduled into the minimum-pad Stage-1-verified classical meter—**4/4 Iambic Dimeter** (`0 1 0 1`), **4/4 Choriambic** (`1 0 0 1`, load-first), or **6/8 Anapestic Gigue** (`0 0 1 0 0 1`, 48B ALU-dense couplets)—while **Stichomythia** pairs adjacent single-line basic blocks (loop headers + bodies, `then` + `else` branches) into shared `AA` rhyming couplets with strict-meter `cmp+jcc` right-alignment, verified against an embedded CMU Pronouncing Dictionary IPA kernel (`canto-stage1.lisp`). When the DAG cannot fill a beat, `--meter=strict` emits real, executed x86-64 instructions on `%r11d` (`xorl %r11d, %r11d` for `da`, `imull $1, %r11d, %r11d` for `DUM`)—**20.9%** of the instructions executing on your CPU in the C89 torture suite are literal poetic meter.
-- **Tamper-evident $D_{12}$ Tonnetz, Baroque counterpoint, SIMD double stops & multi-core polyphony:** Every stanza is hashed into a closed Neo-Riemannian walk (`P`, `L`, `R`, `H = LPL`) on the 24-triad $D_{12}$ Tonnetz and voiced in 4-part Fuxian Species II counterpoint with meter-driven Baroque instrumentation (**Harpsichord** for 4/4 Iambic, **Positiv Organ** for 4/4 Choriambic, **Baroque Lute** for 6/8 Anapestic Gigue), 2-wide SSE2 SIMD ops (`vload`/`vstore`/`vadd`/`vsub`/`vmul`/`vmov`) voiced as **Baroque double stops** on the lead voice, and `#pragma canto canon` / `#pragma canto fugue` multi-core workers voiced as a staggered contrapuntal **Track 4 Solo Violin Answer** (strict canon at the 5th / fugal stretto resolving at the closing cadence), alongside octave-aware 5-limit Euler *Gradus Suavitatis* (`10.56`–`10.58` mean vs. `9.00` pure triad), Tymoczko parsimonious voice-leading (`2.90`–`2.91` semitones average $L_1$), Bjorklund Euclidean continuo rhythms ($E(k,8)$ in 4/4, $E(k,6)$ in 6/8), Clough–Douthett maximally even scales $\text{ME}(d,12)$, and an active Fuxian parallel 5th/8ve veto. Flip a single integer constant in a stanza and the $D_{12}$ harmonic seal fails to close (`dc != 0`). By default (`--midi=current`), multi-TU stanzas are merged into a single Standard MIDI File and stamped into a `.canto.harmony` ELF section.
+## Quick Start
+
+Requires SBCL (or ECL/CLISP), GCC (preprocessing/linking), and GNU `as` on Linux x86-64.
+
+```bash
+./canto-cc-native.sh foo.c -o foo
+objcopy --dump-section .canto.harmony=foo.mid foo
+
+./verify-all.sh     # 5-stage verification + live x86-64 test suite
+./bench.sh          # Stage 5 attestation, meter stats & runtime benchmarks
+```
+
+- **`--meter=strict` (default):** Executes live `%r11d` padding instructions to hold strict 4/4 and 6/8 bars in both the binary and the embedded MIDI.
+- **`--meter=soft`:** Keeps the same scheduling, rhyming, and tamper-evident harmonic seals, drops the `%r11d` padding, and emits honest odd-meter MIDI (`1/4`–`3/4`, `1/8`–`5/8`) matching only the real instructions executed.
+
+---
+
+## Deep Dive: Technical Architecture & Verification
+
+### Technical Highlights
+
+- **Adaptive multi-meter hardware prosody, Stichomythia & Ritornello:** Every basic block is dependency-DAG scheduled into the minimum-pad Stage-1-verified classical meter—**4/4 Iambic Dimeter** (`0 1 0 1`), **4/4 Choriambic** (`1 0 0 1`, load-first), or **6/8 Anapestic Gigue** (`0 0 1 0 0 1`, 48B ALU-dense couplets). **Stichomythia** pairs adjacent single-line basic blocks (loop headers + bodies, `then` + `else` branches) into shared `AA` rhyming couplets with strict-meter `cmp+jcc` right-alignment, while **Ritornello** deduplicates repeated return/epilogue tails across branches and `switch` arms into a shared refrain stanza pinned to the function's home end-rhyme—all verified against an embedded CMU Pronouncing Dictionary IPA kernel (`canto-stage1.lisp`). When the DAG cannot fill a beat, `--meter=strict` emits real, executed x86-64 instructions on `%r11d` (`xorl %r11d, %r11d` for `da`, `imull $1, %r11d, %r11d` for `DUM`)—**22.6%** of the instructions executing on your CPU in the C89 torture suite are literal poetic meter.
+- **Tamper-evident $D_{12}$ Tonnetz, Baroque counterpoint, SIMD double stops, Ritornello tutti & multi-core polyphony:** Every stanza is hashed into a closed Neo-Riemannian walk (`P`, `L`, `R`, `H = LPL`) on the 24-triad $D_{12}$ Tonnetz and voiced in 4-part Fuxian Species II counterpoint with meter-driven Baroque instrumentation (**Harpsichord** for 4/4 Iambic, **Positiv Organ** for 4/4 Choriambic, **Baroque Lute** for 6/8 Anapestic Gigue), recurring **Ritornello tutti** refrain gestures in the function's home key, 2-wide SSE2 SIMD ops (`vload`/`vstore`/`vadd`/`vsub`/`vmul`/`vmov`) voiced as **Baroque double stops** on the lead voice, and `#pragma canto canon` / `#pragma canto fugue` multi-core workers voiced as a staggered contrapuntal **Track 4 Solo Violin Answer** (strict canon at the 5th / fugal stretto resolving at the closing cadence), alongside octave-aware 5-limit Euler *Gradus Suavitatis* (`10.44`–`10.66` mean vs. `9.00` pure triad), Tymoczko parsimonious voice-leading (`3.14`–`3.19` semitones average $L_1$), Bjorklund Euclidean continuo rhythms ($E(k,8)$ in 4/4, $E(k,6)$ in 6/8), Clough–Douthett maximally even scales $\text{ME}(d,12)$, and an active Fuxian parallel 5th/8ve veto. Flip a single integer constant in a stanza and the $D_{12}$ harmonic seal fails to close (`dc != 0`). By default (`--midi=current`), multi-TU stanzas are merged into a single Standard MIDI File and stamped into a `.canto.harmony` ELF section.
 - **6-layer nanopass grammar isolation (`E0501 TowerLeakage`):** `canto-stage4.lisp` enforces strict `+`/`-` grammar deltas across layers (`MiniSurface` $\to$ `MiniX86`), blocking abolished forms like raw `goto` from leaking upward or being resurrected.
-- **Real C, not toy snippets—and faster than `gcc -O0` across all 5 workloads in BOTH strict and soft meter:** Passes **220 / 220 (`100%`) `c-testsuite` (`single-exec`)** (C11 `_Generic`, GNU statement expressions, 80-bit x87 `long double`, full System V AMD64 ABI, `-fPIC -shared`), compiles all **81 translation units of [`doomgeneric`](https://github.com/ozkl/doomgeneric)** (playable DOOM on Linux X11) and all **33 translation units of Lua 5.4.7** (full IEEE-754 SSE2 FPU, `libm`, closures, coroutines, `setjmp`/`longjmp`). Across a 5-workload benchmark suite (crypto, branch-heavy, byte-sieve memory, SSE2 `double` DGEMM, recursive quicksort), `--meter=soft` achieves a **2.27× geometric-mean speedup over `gcc -O0`** (up to **4.35×** on SSE2 DGEMM and **4.25×** on ChaCha20 QR, within **2.19×** of `gcc -O2`)—and **even `--meter=strict` (executing live poetic padding) beats `gcc -O0` on all 5 workloads with a 1.97× geometric-mean speedup** (3.87× on ChaCha20 QR, 3.33× on SSE2 DGEMM).
+- **Full C89/C99/C11 compatibility:** Passes **220 / 220 (`100%`) `c-testsuite` (`single-exec`)** (C11 `_Generic`, GNU statement expressions, 80-bit x87 `long double`, full System V AMD64 ABI, `-fPIC -shared`), compiles all **81 translation units of [`doomgeneric`](https://github.com/ozkl/doomgeneric)** (playable DOOM on Linux X11) and all **33 translation units of Lua 5.4.7** (full IEEE-754 SSE2 FPU, `libm`, closures, coroutines, `setjmp`/`longjmp`).
 
-## Architecture
+### Architecture
 
 Pipeline per translation unit (`canto-cc-native.sh -c` or single-step compile+link):
 
 ```text
 foo.c ──▶ gcc -E -std=gnu11 ──▶ Vacietis C89/C99/C11 parser ──▶ 6-Layer Nanopass Tower (L6..L1)
-                                                                   ├── MiniCFG optimizer (fold, rotate, TCO, LICM, copy-prop, coalesce, DCE)
-                                                                   ├── DAG adaptive multi-meter scheduler & auto-rhymer
+                                                                   ├── MiniCFG optimizer (fold, rotate, TCO, LICM, if-conv, Ritornello, copy-prop, coalesce, DCE)
+                                                                   ├── DAG adaptive multi-meter scheduler, Stichomythia & auto-rhymer
                                                                    ├── Stage 1 scansion, 64B P-IR & IPA rhyme verifier
                                                                    ├── Stage 5 D_12 Tonnetz seal, Gradus & SMF MIDI emitter
-                                                                   └── GPR + XMM regalloc, SIB addressing & PIE/PIC x86-64 emitter
+                                                                   └── GPR + XMM regalloc, SIB addressing, peephole & PIE/PIC x86-64 emitter
                                                                        ──▶ GNU as ──▶ foo.o [──▶ gcc link + .canto.harmony]
 ```
 
@@ -31,26 +52,26 @@ foo.c ──▶ gcc -E -std=gnu11 ──▶ Vacietis C89/C99/C11 parser ──�
 | :--- | :--- | :--- |
 | **Stage 1** | [`canto-stage1.lisp`](canto-stage1.lisp) | Scansion, fixed-width 64B P-IR byte-budget, and IPA end-rhyme verifier backed by an embedded ~90-word CMU Pronouncing Dictionary kernel (extensible via external JSON). |
 | **Stage 4** | [`canto-stage4.lisp`](canto-stage4.lisp) | Nanopass tower engine (`define-canto-layer`, `+`/`-` grammar inheritance, `E0501 TowerLeakage` enforcement, `compile-tower`). |
-| **Stage 5** | [`canto-stage5.lisp`](canto-stage5.lisp) | Acoustic attestation & Standard MIDI File (SMF) encoder: Neo-Riemannian $D_{12}$ Tonnetz walks (`P`, `L`, `R`, `H = LPL`), Tymoczko $L_1$ voice-leading distance, octave-aware 5-limit Euler *Gradus Suavitatis*, Bjorklund Euclidean rhythms $E(k,8)$, Clough–Douthett maximally even scales $\text{ME}(d,12)$, and Fuxian parallel 5th/8ve veto. |
-| **Compiler & Backend** | [`canto-mini.lisp`](canto-mini.lisp) | 6-layer nanopass compiler (`MiniSurface` $\to$ `MiniTyped` $\to$ `MiniCFG` $\to$ `MiniScheduled` $\to$ `MiniPIR` $\to$ `MiniX86`): `MiniCFG` optimizer, dependency-DAG prosodic scheduler, auto-rhyming stanza packer, callee-saved GPR allocator (`%rbx`, `%r12`–`%r15`), SSE2 + x87 FPU, and PIE/PIC x86-64 emitter. |
+| **Stage 5** | [`canto-stage5.lisp`](canto-stage5.lisp) | Acoustic attestation & Standard MIDI File (SMF) encoder: Neo-Riemannian $D_{12}$ Tonnetz walks (`P`, `L`, `R`, `H = LPL`), Tymoczko $L_1$ voice-leading distance, octave-aware 5-limit Euler *Gradus Suavitatis*, Bjorklund Euclidean rhythms $E(k,8)$, Clough–Douthett maximally even scales $\text{ME}(d,12)$, Ritornello tutti refrains, and Fuxian parallel 5th/8ve veto. |
+| **Compiler & Backend** | [`canto-mini.lisp`](canto-mini.lisp) | 6-layer nanopass compiler (`MiniSurface` $\to$ `MiniTyped` $\to$ `MiniCFG` $\to$ `MiniScheduled` $\to$ `MiniPIR` $\to$ `MiniX86`): `MiniCFG` optimizer (including branchless if-conversion and Ritornello), dependency-DAG prosodic scheduler, Stichomythia couplet packer, callee-saved + scratch GPR allocators, SSE2 + x87 FPU, x86-64 peephole optimizer, and PIE/PIC x86-64 emitter. |
 | **C Frontend** | [`canto-c-frontend.lisp`](canto-c-frontend.lisp) | Lowers Vacietis C89/C99/C11 ASTs (spiral-rule declarators, anonymous structs/unions, bitfields, designated/brace-elided initializers, compound literals, `_Generic`, GNU `({ ... })`, `switch` with $O(\log N)$ binary-search dispatch & Duff's device, `va_list`, multi-TU `static`/`inline` linkage) into Layer 6 `MiniSurface`. |
 | **C Parser** | [`vendor/vacietis/`](vendor/vacietis/) | Vendored, dependency-free LLGPL Vacietis C reader, extended for LP64 SysV ABI types, spiral-rule declarators, `_Generic`, GNU extensions, `long double`, and C23 `true`/`false`/`nullptr`. |
 | **Driver** | [`canto-cc-native.sh`](canto-cc-native.sh) | Drop-in `CC` wrapper supporting `-c`, `-S`, `-E`, `-fPIC`/`-shared`, `-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP`, `--meter=strict\|soft`, `--midi=current\|all\|omit`, single-step compile+link (zero silent `gcc` fallback), automatic on-demand linking of `runtime/canto_polyphony.c` (`-lpthread`) only when polyphony pragmas are used, and `.canto.harmony` ELF section merging. |
 | **Polyphony Runtime** | [`runtime/canto_polyphony.c`](runtime/canto_polyphony.c) | Persistent POSIX `pthread` worker pool (`CANTO_VOICES=N`, default = online CPUs) with deterministic chunk partitioning (`__canto_canon_run`), task-parallel voice dispatch (`__canto_fugue_run`), and deadlock-free nested fallback. |
 
-## What Is Actually Happening in the Binary
+### What Is Actually Happening in the Binary
 
 No hand-waving—here is what `objdump -d` and `objcopy --dump-section .canto.harmony` show on CANTO-compiled code:
 
-- **Executed iambic meter & Stichomythia:** `schedule-fn-blocks-to-stanzas` performs dependency-DAG lookahead to pack instructions into classical meters (`da DUM da DUM`: unstressed ALU = `0`, stressed MEM/MUL/CALL/CTRL = `1`), while **Stichomythia** pairs adjacent 1-line basic blocks (loop headers + bodies, `then` + `else` branches) into shared `AA` rhyming couplets with per-line jump labels—eliminating ghost second lines and right-aligning single-use `cmp+br` pairs so x86-64 `cmp+jcc` macro-fusion fires even in `--meter=strict`. When the dependency graph cannot fill a beat, `--meter=strict` emits real executed scratch instructions on `%r11d`—`xorl %r11d, %r11d` (`da`) and `imull $1, %r11d, %r11d` (`DUM`).
+- **Executed iambic meter, Stichomythia & Ritornello:** `schedule-fn-blocks-to-stanzas` performs dependency-DAG lookahead to pack instructions into classical meters (`da DUM da DUM`: unstressed ALU = `0`, stressed MEM/MUL/CALL/CTRL = `1`), while **Stichomythia** pairs adjacent 1-line basic blocks (loop headers + bodies, `then` + `else` branches) into shared `AA` rhyming couplets with per-line jump labels—eliminating ghost second lines and right-aligning single-use `cmp+br` pairs so x86-64 `cmp+jcc` macro-fusion fires even in `--meter=strict`. **Ritornello** (`apply-ritornello-cfg`) merges duplicate return/epilogue tails across branches and `switch` arms into shared refrain blocks pinned to the function's home rhyme. When the dependency graph cannot fill a beat, `--meter=strict` emits real executed scratch instructions on `%r11d`—`xorl %r11d, %r11d` (`da`) and `imull $1, %r11d, %r11d` (`DUM`).
 - **Rhyming & $D_{12}$ sealing:** Every stanza is packed into 2-line (couplet) or 4-line (quatrain) P-IR blocks with AABB/AA end-rhyme tags checked by Stage 1 (`verify-pir`) and hashed into unforced $D_{12}$ Tonnetz seals by Stage 5 (`build-stanza-chords`) on every compilation. In `.s`, rhyme words appear as `# rhyme: <word>` annotations; by default (`--midi=current`), CANTO writes the corresponding `.mid` proof and embeds it in `.canto.harmony` (`readonly,noload`).
 - **Meter modes (`--meter=strict|soft`) & honest MIDI:** `--meter=strict` (default) emits live executed `%r11d` iambic padding ops and realizes Stage 5 MIDI in strict 4/4 & 6/8 bars. `--meter=soft` (`CANTO_METER=soft` or `--meter=soft`) preserves DAG scheduling, Stage 1 rhyme/scansion verification, Stage 5 $D_{12}$ sealing, and single-use `cmp+jcc` macro-fusion while eliding `%r11d` padding instructions—and emits **honest spliced/odd-meter Stage 5 MIDI** (`1/4`, `2/4`, `3/4`, `1/8`–`5/8`, skipping empty padded bars) reflecting only the non-pad operations actually executed.
 - **MIDI output levels (`--midi=current|all|omit`):** `current` (**default**) emits the MIDI matching the active `--meter` (`<out>.mid` + `.canto.harmony`); `all` emits **both** strict and honest proofs (`<out>.strict.mid` + `<out>.honest.mid`, plus `.canto.harmony.strict` and `.canto.harmony.honest`); `omit` disables MIDI file output and `.canto.harmony` embedding.
-- **Optimization, SIMD Chords, Multi-Core Polyphony & register allocation:** `MiniCFG` runs self-tail-call optimization (`apply-self-tco`), unreachable block elimination, address-taken analysis, constant folding, algebraic identities, power-of-two multiply strength reduction (`* 8` $\to$ `shl 3`), bitwise rotate idiom recognition (`(x << k) | (x >> (W - k))` $\to$ `roll`/`rolq`), copy propagation, 2-pass dead-temp elimination, single-use temp-to-register destination coalescing, natural single-entry inner-loop invariant code motion (`apply-inner-licm`), and **intra-core 2-wide SSE2 SIMD Chord vectorization** (`apply-chord-vectorization`, triggered automatically on provably disjoint unit-stride `double` inner loops or explicitly via `#pragma canto chord`, with overflow-safe scalar epilogues). For **multi-core polyphony**, `canto-c-frontend.lisp` outlines `#pragma canto canon` loops (data-parallel loop chunking) and `#pragma canto fugue` / `#pragma canto voice` blocks (task-parallel independent voices) into closure-captured `static` worker functions that compile through the full 6-layer tower, SIMD Chords, and Stage 1/5 attestation; GCC/Clang ignore `#pragma canto ...` so source remains 100% standard C. `MiniX86` allocates up to 5 callee-saved GPRs (`%rbx`, `%r12`–`%r15`), up to 5 caller-saved scratch GPRs (`%r8`–`%r10`, `%rsi`, `%rdi`, saved around calls and respecting `%r11d` for `--meter=strict` padding), and up to 8 scalar/128-bit vector XMM registers (`%xmm8`–`%xmm15`), alongside direct SIB addressing (`(%base,%idx,scale)`) and 2-address/immediate x86-64 instruction selection.
+- **Optimization, Branchless If-Conversion, SIMD Chords, Multi-Core Polyphony & register allocation:** `MiniCFG` runs self-tail-call optimization (`apply-self-tco`), unreachable block elimination, address-taken analysis, constant folding, algebraic identities, power-of-two multiply strength reduction (`* 8` $\to$ `shl 3`), bitwise rotate idiom recognition (`(x << k) | (x >> (W - k))` $\to$ `roll`/`rolq`), copy propagation, 2-pass dead-temp elimination, single-use temp-to-register destination coalescing, natural single-entry inner-loop invariant code motion (`apply-inner-licm`), **intra-core 2-wide SSE2 SIMD Chord vectorization** (`apply-chord-vectorization`, triggered automatically on provably disjoint unit-stride `double` inner loops or explicitly via `#pragma canto chord`, with overflow-safe scalar epilogues), **branchless CFG if-conversion** (`apply-if-conversion-cfg`, lowering pure non-trapping integer/pointer diamond & half-diamond branches into `:select` $\to$ `testq` + `cmovneq`), and **Ritornello** refrain tail-merging. For **multi-core polyphony**, `canto-c-frontend.lisp` outlines `#pragma canto canon` loops (data-parallel loop chunking) and `#pragma canto fugue` / `#pragma canto voice` blocks (task-parallel independent voices) into closure-captured `static` worker functions that compile through the full 6-layer tower, SIMD Chords, and Stage 1/5 attestation; GCC/Clang ignore `#pragma canto ...` so source remains 100% standard C. `MiniX86` allocates up to 5 callee-saved GPRs (`%rbx`, `%r12`–`%r15`), up to 5 caller-saved scratch GPRs (`%r8`–`%r10`, `%rsi`, `%rdi`, saved around calls and respecting `%r11d` for `--meter=strict` padding), and up to 8 scalar/128-bit vector XMM registers (`%xmm8`–`%xmm15`), alongside direct-to-GPR ALU/shift/mul/LEA lowering, direct SIB addressing (`(%base,%idx,scale)`), 2-address/immediate x86-64 instruction selection, and `peephole-optimize-x86-64`.
 - **IEEE-754 SSE2 + 80-bit x87 FPU & SysV AMD64 ABI:** Full scalar `float`/`double` (`:f32`/`:f64`) SSE2 codegen, 80-bit x87 `long double` (`:f80`, 16B/16B-aligned `fldt`/`fstpt`), 6 GP + 8 XMM register passing, stack spill, variadic `float -> double` promotion (`%al = n_xmm`), 176-byte `va_list` FP save area, SysV struct-by-value pass/return (`INTEGER`/`SSE`/`MEMORY` + hidden `sret` for `> 16B`), struct `va_arg`, and `@GOTPCREL`/`@PLT` shared libraries.
 - **Explicit scope & diagnostics:** Preprocessing uses `gcc -E`, assembly uses GNU `as`, and linking uses `gcc`. Unsupported constructs (`_Static_assert(0)`, GNU inline `__asm__`, unknown `__builtin_*`) fail loudly at compile time rather than silently miscompiling or falling back to `gcc`. Computed-goto (`&&label`), `__int128`, `_Complex`, VLAs, and `_Atomic` are outside the current subset (e.g., Lua 5.4.7 builds cleanly with standard `-DLUA_USE_JUMPTABLE=0`).
 
-## Microarchitecture Notes: OoO vs. In-Order & Cache-Line Scaling
+### Microarchitecture Notes: OoO vs. In-Order & Cache-Line Scaling
 
 - **Why `--meter=soft` and `cmp + br` fusion matter on OoO cores:** On modern out-of-order x86-64 cores (Zen, Golden Cove, etc.), hardware register renaming hides independent `%r11d` padding on straight-line ALU code, so `--meter=strict` pays its tax in decode width, ROB/uop-cache capacity, and I-cache footprint. Eliding `%r11d` padding and fusing `cmp + jcc` reclaims those front-end resources directly.
 - **In-order & VLIW trade-offs:**
@@ -67,19 +88,19 @@ Measured on **Linux x86-64 (AMD Ryzen 5 3600 6-Core, GCC 16.2.0, SBCL 2.4.5)** v
 
 ### Stage 5 v4 Acoustic Attestation
 
-| Suite | Stanzas | Meter & Timbre Profile (4/4 Iambic · 4/4 Choriambic · 6/8 Gigue) | Mean / Peak Gradus (Triad = 9.00) | Avg VL $L_1$ | Ornaments / Chords | Status |
-| :--- | ---: | :--- | :---: | ---: | ---: | :---: |
-| **5-Workload Bench Suite** | 69 | `27` Harpsichord · `23` Positiv Organ · `19` Baroque Lute | `10.56` / `17` | `2.91` st | `4.3%` · `6` double stops | `Q.E.D.` |
-| **C89 Torture Suite** | 75 | `41` Harpsichord · `14` Positiv Organ · `20` Baroque Lute | `10.58` / `19` | `2.90` st | `4.0%` | `Q.E.D.` |
+| Suite | Stanzas | Meter & Timbre Profile (4/4 Iambic · 4/4 Choriambic · 6/8 Gigue) | Mean / Peak Gradus (Triad = 9.00) | Avg VL $L_1$ | Status |
+| :--- | ---: | :--- | :---: | ---: | :---: |
+| **5-Workload Bench Suite** | 68 | `25` Harpsichord · `23` Positiv Organ · `20` Baroque Lute | `10.66` / `17` | `3.19` st | `Q.E.D.` |
+| **C89 Torture Suite** | 70 | `32` Harpsichord · `13` Positiv Organ · `25` Baroque Lute | `10.44` / `19` | `3.14` st | `Q.E.D.` |
 
-All stanzas close their $D_{12}$ Tonnetz walk (`dc = 0`); flipping a single integer constant breaks closure (`dc != 0`). In `--meter=soft` honest mode, Stage 5 elides the exact `%pad` instructions (`309` pads / `3` empty bars on the 5-workload suite; `315` pads / `2` empty bars on the C89 torture suite) and emits dynamic spliced odd-meter time signatures (`1/4`–`4/4`, `1/8`–`6/8`) while keeping identical $D_{12}$ seals.
+All stanzas close their $D_{12}$ Tonnetz walk (`dc = 0`); flipping a single integer constant breaks closure (`dc != 0`). In `--meter=soft` honest mode, Stage 5 elides the exact `%pad` instructions (`308` pads on the 5-workload suite; `297` pads on the C89 torture suite) and emits dynamic spliced odd-meter time signatures (`1/4`–`4/4`, `1/8`–`6/8`) while keeping identical $D_{12}$ seals.
 
-### C89 Torture Suite — Meter & Codegen (75 verified stanzas)
+### C89 Torture Suite — Meter & Codegen (70 verified stanzas)
 
 | Mode | `.text` Size | Emitted Insns | `%r11d` Pad Ops | Fused `cmp+jcc` | `setcc` Materializations | Callee-Saved GPR Refs |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `--meter=strict` (default) | 9,938 B | 1,510 | 315 (20.9%) | 23 | 27 | 301 |
-| `--meter=soft` | **8,631 B** (-13.2%) | **1,143** (-24.3%) | **0** (0.0%) | **33** | **17** | 301 |
+| `--meter=strict` (default) | 8,861 B | 1,312 | 297 (22.6%) | 19 | 31 | 234 |
+| `--meter=soft` | **7,618 B** (-14.0%) | **950** (-27.6%) | **0** (0.0%) | **26** | **24** | 219 |
 
 ### Multi-Workload Runtime Benchmarks (best / median of 5 runs)
 
@@ -87,14 +108,14 @@ All 4 builds produce bit-for-bit identical checksums (`0x22dd874f`, `0x435378f2`
 
 | Workload (Regime) | CANTO `--meter=strict` | CANTO `--meter=soft` | `gcc -O0` | `gcc -O2` | `soft` vs `gcc -O0` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **DGEMM 192×192** (SSE2 Chords) | **0.0060s** / 0.0063s | **0.0046s** / 0.0047s | 0.0200s / 0.0205s | 0.0017s / 0.0017s | **4.35×** |
-| **ChaCha20 QR 20M** (ALU / Bitwise) | **0.0759s** / 0.0799s | **0.0692s** / 0.0702s | 0.2941s / 0.2946s | 0.0587s / 0.0591s | **4.25×** |
-| **Sieve 1M × 15** (Memory / Byte Array) | **0.0507s** / 0.0531s | **0.0495s** / 0.0504s | 0.0899s / 0.1053s | 0.0131s / 0.0133s | **1.82×** |
-| **Branch Sum 50M** (Control Flow) | **0.2486s** / 0.2601s | **0.2125s** / 0.2132s | 0.2856s / 0.2869s | 0.0650s / 0.0652s | **1.34×** |
-| **Quicksort 200K** (Recursive Calls) | **0.0200s** / 0.0204s | **0.0170s** / 0.0173s | 0.0226s / 0.0229s | 0.0133s / 0.0133s | **1.33×** |
-| **Geometric Mean vs `gcc -O0`** | **1.97×** | **2.27×** (2.19× of `-O2`) | 1.00× | 4.97× | **2.27×** |
+| **ChaCha20 QR 20M** (ALU / Bitwise) | **0.0762s** / 0.0763s | **0.0667s** / 0.0668s | 0.2915s / 0.2917s | 0.0585s / 0.0585s | **4.37×** |
+| **DGEMM 192×192** (SSE2 Chords) | **0.0059s** / 0.0059s | **0.0046s** / 0.0046s | 0.0199s / 0.0199s | 0.0016s / 0.0017s | **4.33×** |
+| **Branch Sum 50M** (Control Flow / `cmov`) | **0.1286s** / 0.1287s | **0.1150s** / 0.1151s | 0.2829s / 0.2831s | 0.0644s / 0.0645s | **2.46×** |
+| **Sieve 1M × 15** (Memory / Byte Array) | **0.0441s** / 0.0441s | **0.0418s** / 0.0419s | 0.0983s / 0.1051s | 0.0128s / 0.0129s | **2.35×** |
+| **Quicksort 200K** (Recursive Calls) | **0.0193s** / 0.0194s | **0.0162s** / 0.0163s | 0.0223s / 0.0226s | 0.0127s / 0.0132s | **1.38×** |
+| **Geometric Mean vs `gcc -O0`** | **2.36×** | **2.73×** (1.89× of `-O2`) | 1.00× | 5.16× | **2.73×** |
 
-`.text` size across all 5 kernels: `CANTO strict = 9,289 B`, `CANTO soft = 8,309 B` (`-10.6%`), `gcc -O0 = 2,088 B`, `gcc -O2 = 2,610 B`. Remaining gap to `gcc -O2` on DGEMM is 256-bit AVX/FMA & loop unrolling (`CANTO` emits portable 128-bit SSE2 `movupd`/`mulpd`/`addpd`).
+`.text` size across all 5 kernels: `CANTO strict = 9,033 B`, `CANTO soft = 8,181 B` (`-9.4%`), `gcc -O0 = 2,088 B`, `gcc -O2 = 2,610 B`. Remaining gap to `gcc -O2` on DGEMM is 256-bit AVX/FMA & loop unrolling (`CANTO` emits portable 128-bit SSE2 `movupd`/`mulpd`/`addpd`).
 
 ### Multi-Core Polyphony Scaling (`#pragma canto canon` + `#pragma canto chord`, 384×384 DGEMM)
 
@@ -109,16 +130,7 @@ Measured on the same 6-core Ryzen 5 3600 (best / median of 5 warm runs; bit-for-
 | `gcc -O2` | 1T | `0.0197s` / `0.0197s` | — | Single-thread GCC reference |
 | `gcc -O2 -fopenmp` | 6T | `0.0035s` / `0.0039s` | 5.63× | Multi-thread GCC OpenMP reference |
 
-## Verification & Benchmarks
-
-Requires SBCL (or ECL/CLISP), GCC, and GNU `as` on Linux x86-64:
-
-```bash
-./verify-all.sh     # Full 5-stage verification + live x86-64 C89/FPU/C99/C11/-fPIC proofs
-./bench.sh          # Reproduce Stage 5 attestation, static meter, and runtime benchmarks
-```
-
-Individual suites:
+## Verification & Individual Suites
 
 ```bash
 sbcl --script canto-stage1.lisp                 # Stage 1 scansion & IPA rhyme verifier
