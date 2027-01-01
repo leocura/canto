@@ -108,7 +108,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *unstressed-ops* '("add" "sub" "xor" "and" "or" "shl" "shr" "rol" "cmp" "test" "mov" "cmov" "vadd" "vsub" "vmov"))
-(defparameter *stressed-ops*   '("load" "store" "mul" "div" "mod" "fadd" "fsub" "fmul" "fdiv" "br" "jmp" "call" "ret" "vload" "vstore" "vmul"))
+(defparameter *stressed-ops*   '("load" "store" "alloca" "mul" "div" "mod" "fadd" "fsub" "fmul" "fdiv" "br" "jmp" "call" "ret" "vload" "vstore" "vmul"))
 
 (defun opcode-stress (opcode)
   "Map opcode to 0 (da / Integer ALU), 1 (DUM / Mem-Mul-Branch), or NIL."

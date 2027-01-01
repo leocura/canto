@@ -934,9 +934,11 @@ Returns (values params variadic-p) where params is list of (name . c-type)."
      (cp-next cp)
      nil)
     (t
-     (let ((d (eval-const-expr cp (parse-assign-expr cp))))
+     (let ((expr (parse-assign-expr cp)))
        (cp-expect-op cp "]")
-       d))))
+       (if (const-expr-p expr)
+           (eval-const-expr cp expr)
+           (list :vla-dim expr))))))
 
 (defun parse-declarator-raw (cp base-type &key (allow-abstract nil))
   "Parse C declarator using spiral-rule hole substitution. Returns (values name full-type)."
@@ -1517,6 +1519,25 @@ Returns (values name full-type fn-params-or-nil variadic-p is-fn-decl)."
         (eval-expr-c-type (if (member (car expr) '(:assign)) (second expr) (third expr))))
        (:comma (eval-expr-c-type (third expr)))
        (otherwise (make-c-prim :i32))))))
+
+(defun const-expr-p (expr)
+  "Return T if EXPR is a C compile-time constant expression evaluable by EVAL-CONST-EXPR."
+  (cond
+    ((realp expr) t)
+    ((not (consp expr)) nil)
+    (t
+     (case (car expr)
+       ((:lit :sizeof-type :sizeof-expr) t)
+       (:var (not (null (gethash (second expr) (compiler-state-enums *compiler-state*)))))
+       ((:cast :unary) (const-expr-p (third expr)))
+       (:ternary (and (const-expr-p (second expr))
+                      (const-expr-p (third expr))
+                      (const-expr-p (fourth expr))))
+       ((:land :lor) (and (const-expr-p (second expr))
+                          (const-expr-p (third expr))))
+       (:binop (and (const-expr-p (third expr))
+                    (const-expr-p (fourth expr))))
+       (otherwise nil)))))
 
 (defun eval-const-expr (cp expr)
   "Fold a C constant expression into an integer or IEEE-754 float (for array sizes, enums, cases, globals)."

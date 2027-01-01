@@ -488,6 +488,8 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
                    (or (first args) '(canto.mini::mini-lit 0)))
                   ((string= raw-fn "__builtin_unreachable")
                    '(canto.mini::mini-call "abort" ()))
+                  ((or (string= raw-fn "__builtin_alloca") (string= raw-fn "alloca"))
+                   `(canto.mini::mini-alloca ,(or (first args) '(canto.mini::mini-lit 0 (:i64)))))
                   ((and (> (length raw-fn) 10) (string= (subseq raw-fn 0 10) "__builtin_"))
                    (let ((libc-fn (subseq raw-fn 10)))
                      (if (member libc-fn
@@ -581,10 +583,29 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
            (let* ((raw-name (second st))
                   (cty      (third st))
                   (init     (fourth st))
-                  (mty      (vacietis:c-type-to-mini-type cty))
+                  (vla-p    (and (vacietis:array-type-p cty)
+                                 (some (lambda (d) (and (consp d) (eq (car d) :vla-dim)))
+                                       (vacietis:array-type-dimensions cty))))
+                  (mty      (if vla-p
+                                `(:ptr ,(vacietis:c-type-to-mini-type (vacietis:array-type-element-type cty)))
+                                (vacietis:c-type-to-mini-type cty)))
                   ;; Lower initializer BEFORE binding the new variable in cur-frame
                   ;; (handles `int x = x + 1;` shadowing cleanly!)
                   (minit    (cond
+                              (vla-p
+                               (let* ((elem-sz (max 1 (vacietis:type-size (vacietis:array-type-element-type cty))))
+                                      (bytes-expr `(canto.mini::mini-lit ,elem-sz (:i64))))
+                                 (dolist (d (vacietis:array-type-dimensions cty))
+                                   (let ((dexpr (cond
+                                                  ((and (consp d) (eq (car d) :vla-dim))
+                                                   `(canto.mini::mini-cast (:i64)
+                                                                           ,(lower-c-expr (second d) env-stack cstate)))
+                                                  ((integerp d)
+                                                   `(canto.mini::mini-lit ,d (:i64)))
+                                                  (t
+                                                   '(canto.mini::mini-lit 1 (:i64))))))
+                                     (setf bytes-expr `(canto.mini::mini-binop :mul ,bytes-expr ,dexpr))))
+                                 `(canto.mini::mini-cast ,mty (canto.mini::mini-alloca ,bytes-expr))))
                               ((null init) nil)
                               ((and (consp init) (eq (car init) :wstr) (vacietis:array-type-p cty))
                                `(canto.mini::mini-init-list

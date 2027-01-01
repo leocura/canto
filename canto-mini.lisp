@@ -995,7 +995,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
     ((:mov :select :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt :neg :fneg :bitnot :bswap64
       :add :sub :and :or :xor :shl :shr :rol :cmp :test :fcmp :pad-alu
       :vbroadcast-f64 :vadd-f64 :vsub-f64) 0)
-    ((:load-idx :store-idx :load-off :store-off :load-global :store-global :load-f80 :store-f80 :memcpy :memzero
+    ((:load-idx :store-idx :load-off :store-off :load-global :store-global :load-f80 :store-f80 :memcpy :memzero :alloca
       :vload-idx-f64 :vstore-idx-f64 :vmul-f64
       :mul :div :mod :fadd :fsub :fmul :fdiv :call :call-indirect :va-start :va-arg :va-arg-agg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
 
@@ -1013,6 +1013,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
     (:test "test")
     ((:load-idx :load-off :load-global :load-f80 :va-arg :va-arg-agg) "load")
     ((:store-idx :store-off :store-global :store-f80 :memcpy :memzero :va-start) "store")
+    (:alloca "alloca")
     ((:call :call-indirect) "call")
     (:pad-alu "xor") (:pad-mem-mid "mul") (:pad-mem-rhyme "mul")
     (:br "br") (:jmp "jmp") (:ret "ret")))
@@ -1036,7 +1037,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
          (args (cdddr op))
          (regs (collect-regs-in-list args))
          (base (case kind
-                 ((:load-idx :vload-idx-f64 :load-off :load-global :load-f80 :call :call-indirect :va-start :va-arg) (cons :mem regs))
+                 ((:load-idx :vload-idx-f64 :load-off :load-global :load-f80 :call :call-indirect :va-start :va-arg :alloca) (cons :mem regs))
                  ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :memcpy :memzero :va-arg-agg)
                   (cons :mem (if (reg-operand-p dst) (cons dst regs) regs)))
                  (otherwise regs))))
@@ -1051,7 +1052,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
         (dst  (third op)))
     (case kind
       ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :memcpy :memzero) (list :mem))
-      ((:call :call-indirect :va-start :va-arg :va-arg-agg) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
+      ((:call :call-indirect :va-start :va-arg :va-arg-agg :alloca) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
       (otherwise (cond
                    ((local-var-reg-p dst) (list :mem dst))
                    ((reg-operand-p dst)   (list dst))
@@ -1686,6 +1687,7 @@ and Stage-1/5 verification."
       (t-va-start '(:i32))
       (t-va-copy '(:i32))
       (t-va-arg (second expr))
+      (t-alloca '(:ptr (:void)))
       (t-call-indirect
        (let ((fty (infer-expr-type cb (second expr))))
          (cond
@@ -2430,6 +2432,11 @@ and Stage-1/5 verification."
          (cb-emit cb `(cfg-op :memcpy ,dst-ap ,src-ap 24))
          (cb-emit cb `(cfg-op :mov ,res 0))
          res))
+      (t-alloca
+       (let* ((sz-reg (lower-expr-to-cfg cb (second expr)))
+              (dst    (cb-fresh-temp cb)))
+         (cb-emit cb `(cfg-op :alloca ,dst ,sz-reg))
+         dst))
       (t-va-arg
        (let* ((vty    (second expr))
               (ap-reg (lower-expr-to-cfg cb (third expr))))
@@ -3344,6 +3351,7 @@ Returns (values case-list case-ht def-lbl)."
          (:va-start      (format nil "store ~A, [~A]" dst (first args)))
          (:va-arg        (format nil "load ~A, [~A]" dst (first args)))
          (:va-arg-agg    (format nil "load ~A, [~A]" dst (first args)))
+         (:alloca        (format nil "alloca ~A, ~A" dst (first args)))
          (otherwise      (format nil "~A ~A, ~A, ~A"
                                  (op-pir-mnemonic kind) dst (first args) (second args))))))
     (sched-term
@@ -4687,6 +4695,15 @@ Returns (values xmm-map used-xmm-regs)."
                                              (cddr ln)))
                                      (third stz)))
                              stanzas))
+                     (has-alloca-p
+                       (some (lambda (stz)
+                               (some (lambda (ln)
+                                       (some (lambda (op)
+                                               (and (eq (car op) 'sched-op)
+                                                    (eq (second op) :alloca)))
+                                             (cddr ln)))
+                                     (third stz)))
+                             stanzas))
                      (va-save-off
                        (when uses-va-p
                          (setf next-off (align-up (+ next-off 176) 16))
@@ -4708,7 +4725,7 @@ Returns (values xmm-map used-xmm-regs)."
                                     (t (if (< gpi 6) (incf gpi) (setf has-sp t)))))
                          has-sp))
                      (frameless-p (and (not has-calls-p) (null regions) (null used-callees)
-                                       (not uses-va-p) (not fn-sret-p) (not has-stack-params-p)
+                                       (not uses-va-p) (not has-alloca-p) (not fn-sret-p) (not has-stack-params-p)
                                        (zerop next-off)))
                      (frame-bytes (if frameless-p 0 (align-up (max 16 next-off) 16))))
                 (labels ((pic-got-sym-p (gname)
@@ -6085,6 +6102,12 @@ Returns (values xmm-map used-xmm-regs)."
                                      (format out "    movsd %xmm0, ~A~%" (slot-ref dst)))
                                     (t
                                      (format out "    movq %rax, ~A~%" (slot-ref dst))))))
+                               (:alloca
+                                (emit-load-64 (first args) "%rax")
+                                (format out "    addq $15, %rax~%")
+                                (format out "    andq $-16, %rax~%")
+                                (format out "    subq %rax, %rsp~%")
+                                (format out "    movq %rsp, ~A~%" (slot-ref dst)))
                                (:va-start
                                 (let* ((ap-reg   (first args))
                                        (ngp      (or (second args) 0))
@@ -6312,6 +6335,7 @@ Returns (values xmm-map used-xmm-regs)."
     (mini-va-start    `(t-va-start ,(rewrite-surface-expr (second expr))))
     (mini-va-copy     `(t-va-copy ,(rewrite-surface-expr (second expr)) ,(rewrite-surface-expr (third expr))))
     (mini-va-arg      `(t-va-arg ,(second expr) ,(rewrite-surface-expr (third expr))))
+    (mini-alloca      `(t-alloca ,(rewrite-surface-expr (second expr))))
     (mini-addr        `(t-addr ,(rewrite-surface-expr (second expr))))
     (mini-deref       `(t-deref ,(rewrite-surface-expr (second expr))))
     (mini-index       `(t-index ,(rewrite-surface-expr (second expr))
@@ -6403,7 +6427,7 @@ Returns (values xmm-map used-xmm-regs)."
      (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors))
      (dolist (a (third expr))
        (setf errors (check-scope-expr a scope globals fns fn-name errors))))
-    ((mini-addr mini-deref mini-field-ptr mini-field-val mini-sizeof-expr mini-va-start)
+    ((mini-addr mini-deref mini-field-ptr mini-field-val mini-sizeof-expr mini-va-start mini-alloca)
      (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors)))
     (mini-va-copy
      (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors))
@@ -6995,7 +7019,7 @@ Returns (values new-blocks extra-locals)."
   ;; Bail if function takes local addresses or uses varargs
   (dolist (b blocks)
     (dolist (op (third b))
-      (when (member (second op) '(:lea-local :va-start) :test #'eq)
+      (when (member (second op) '(:lea-local :va-start :alloca) :test #'eq)
         (return-from apply-self-tco (values blocks nil)))))
   (let* ((fn-sig    (and *last-mod-env* (gethash fname (mod-env-fns *last-mod-env*))))
          (fn-void-p (and fn-sig (equal (second fn-sig) '(:void))))
@@ -7634,7 +7658,7 @@ and 64-bit IV promotion for index-only IVs (eliminating movslq inside hot loops)
                         (dolist (op body-ops)
                           (let ((k (second op)) (d (third op)))
                             (when (member k '(:call :call-indirect :div :mod :fdiv
-                                              :va-start :va-arg :va-arg-agg :memcpy :memzero
+                                              :va-start :va-arg :va-arg-agg :alloca :memcpy :memzero
                                               :vload-idx-f64 :vstore-idx-f64
                                               :vadd-f64 :vsub-f64 :vmul-f64 :vbroadcast-f64) :test #'eq)
                               (setf ok nil))
@@ -8142,7 +8166,7 @@ Returns (values new-blocks new-locals)."
                    (some (lambda (b)
                            (some (lambda (op)
                                    (member (second op)
-                                           '(:call :call-indirect :memcpy :va-start
+                                           '(:call :call-indirect :memcpy :va-start :alloca
                                              :fadd :fsub :fmul :fdiv :fneg :fcmp :fcvt)
                                            :test #'eq))
                                  (third b)))
@@ -8386,7 +8410,7 @@ movslq inside hot partition/scan loops)."
               t-assign t-compound-assign t-cast t-init-list
               t-desig-field t-desig-idx t-desig-path t-compound-lit t-stmt-expr
               t-index t-field-ptr t-field-val t-addr t-deref
-              t-call t-call-indirect t-va-start t-va-copy t-va-arg t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
+              t-call t-call-indirect t-va-start t-va-copy t-va-arg t-alloca t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
   (:verify (ast ctx)
     (declare (ignore ast ctx))
     nil)
@@ -8430,7 +8454,7 @@ movslq inside hot partition/scan loops)."
               mini-pre-inc mini-post-inc mini-assign mini-compound-assign mini-cast mini-init-list
               mini-desig-field mini-desig-idx mini-desig-path mini-compound-lit mini-stmt-expr
               mini-index mini-field-ptr mini-field-val mini-addr mini-deref
-              mini-call mini-call-indirect mini-va-start mini-va-copy mini-va-arg mini-fn-ref mini-sizeof mini-sizeof-expr
+              mini-call mini-call-indirect mini-va-start mini-va-copy mini-va-arg mini-alloca mini-fn-ref mini-sizeof mini-sizeof-expr
               mini-str mini-var mini-lit))
   (:verify (ast ctx)
     (declare (ignore ctx))
