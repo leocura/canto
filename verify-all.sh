@@ -1067,10 +1067,14 @@ EOF
                              (and (search "parse_packet_" nm) (search "ritornello_" nm))))
                          stanzas))
            (pos (and rit (search (format nil "; Stanza ~A" (canto.stage1::pir-stanza-name rit)) pir)))
-           (imm-pos (and pos (search ", 1" pir :start2 pos)))
-           (tampered (if imm-pos
-                         (concatenate 'string (subseq pir 0 imm-pos) ", 200" (subseq pir (+ imm-pos 3)))
-                         (error "Could not locate ', 1' in Ritornello stanza for tamper test"))))
+           (end-pos (or (and pos (search "; Stanza " pir :start2 (+ pos 9))) (length pir)))
+           (match-pair (loop for tok in '(", 4294967295" ", -1" ", 1")
+                             for p = (and pos (search tok pir :start2 pos :end2 end-pos))
+                             when p do (return (cons p (length tok)))))
+           (tampered (if match-pair
+                         (concatenate 'string (subseq pir 0 (car match-pair)) ", 200"
+                                      (subseq pir (+ (car match-pair) (cdr match-pair))))
+                         (error "Could not locate immediate constant in Ritornello stanza for tamper test"))))
       (multiple-value-bind (tok _d2 _s2)
           (canto.stage5:compile-pir-to-midi tampered mid-path :expected-seals seals :quiet t)
         (declare (ignore _d2 _s2))

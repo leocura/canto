@@ -1298,17 +1298,27 @@ uint32_t udiv_runtime(uint32_t a, uint32_t b) {
     return a / b;
 }
 
+int32_t sar_runtime(int32_t a, int32_t s) {
+    return a >> s;
+}
+
+uint32_t shr_runtime(uint32_t a, int32_t s) {
+    return a >> s;
+}
+
 int test_unsigned_vs_signed(void) {
     int32_t neg = -16;
     uint32_t uneg = (uint32_t)neg;
-    int32_t sar_res = neg >> 2;         /* -4 (arithmetic sarl) */
-    uint32_t shr_res = uneg >> 2;       /* 0x3FFFFFFC (logical shrl) */
+    int32_t sar_res = neg >> 2;         /* -4 (const-folded arithmetic shift) */
+    uint32_t shr_res = uneg >> 2;       /* 0x3FFFFFFC (const-folded logical shift) */
+    int32_t sar_rt  = sar_runtime(neg, 2);  /* -4 (runtime sarl) */
+    uint32_t shr_rt = shr_runtime(uneg, 2); /* 0x3FFFFFFC (runtime shrl) */
     uint32_t udiv_res = uneg / 2u;      /* 0x7FFFFFF8 (const-folded unsigned div) */
     uint32_t udiv_rt  = udiv_runtime(uneg, 2u); /* 0x7FFFFFF8 (runtime divl) */
     int cmp_signed = (neg < 0) ? 1 : 0; /* 1 */
     int cmp_unsigned = (uneg > 100u) ? 1 : 0; /* 1 */
-    if (sar_res != -4) return 1;
-    if (shr_res != 0x3FFFFFFCu) return 2;
+    if (sar_res != -4 || sar_rt != -4) return 1;
+    if (shr_res != 0x3FFFFFFCu || shr_rt != 0x3FFFFFFCu) return 2;
     if (udiv_res != 0x7FFFFFF8u || udiv_rt != 0x7FFFFFF8u) return 3;
     if (!cmp_signed || !cmp_unsigned) return 4;
     return 0;
