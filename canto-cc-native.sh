@@ -338,7 +338,7 @@ maybe_link_polyphony_runtime() {
     local need=0
     local obj
     for obj in "$@"; do
-        if [ -f "$obj" ] && nm -u "$obj" 2>/dev/null | grep -Eq '(^|[[:space:]])(__canto_canon_run|__canto_fugue_run)$'; then
+        if [ -f "$obj" ] && nm -u "$obj" 2>/dev/null | grep -Eq '(^|[[:space:]])(__canto_canon_run|__canto_fugue_run|__canto_dswp_run)$'; then
             need=1
             break
         fi

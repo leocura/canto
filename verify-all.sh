@@ -1137,6 +1137,178 @@ EOF
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/ifconv_test.c" -o "$TMP_DIR/ifconv_test.s" >/dev/null 2>&1
     grep -q "cmovneq" "$TMP_DIR/ifconv_test.s" || { echo "FAIL: Expected cmovneq in ifconv_test.s"; exit 1; }
     echo "PASS: CFG If-Conversion (:select -> cmovneq + trapping-div guard: $IC_S)"
+
+    # Soundness regressions: if-conversion store-only temp live-out + canon outer-write/break fallback
+    cat << 'EOF' > "$TMP_DIR/soundness_reg.c"
+#include <stdio.h>
+#include <stdint.h>
+
+static int32_t store_only_diamond(int32_t cond, int32_t a, int32_t b, int32_t *out1, int32_t *out2) {
+    int32_t y = 0;
+    *out1 = cond ? (y = 11, a + 3) : (y = 22, b + 5);
+    *out2 = cond ? (a ^ 7) : (b ^ 9);
+    return y;
+}
+
+static int64_t canon_outer_write_fallback(int n) {
+    int64_t sum = 0;
+    int32_t hit = 0;
+#pragma canto canon
+    for (int i = 0; i < n; i++) {
+        sum += (int64_t)(i * 3 + 1);
+        if (i == 17) {
+            hit = 1;
+            break;
+        }
+    }
+    return sum * 10 + hit;
+}
+
+int main(void) {
+    int32_t a1 = 0, a2 = 0, b1 = 0, b2 = 0;
+    int32_t y1 = store_only_diamond(1, 10, 20, &a1, &a2);
+    int32_t y0 = store_only_diamond(0, 10, 20, &b1, &b2);
+    int64_t cw = canon_outer_write_fallback(100);
+    printf("y=%d,%d out=%d,%d,%d,%d cw=%ld\n", y1, y0, a1, a2, b1, b2, (long)cw);
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/soundness_reg.c" -o "$TMP_DIR/soundness_strict" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/soundness_reg.c" -o "$TMP_DIR/soundness_soft" >/dev/null 2>&1
+    gcc -O2 "$TMP_DIR/soundness_reg.c" -o "$TMP_DIR/soundness_gcc"
+    SR_S="$(CANTO_VOICES=4 "$TMP_DIR/soundness_strict")"
+    SR_F="$(CANTO_VOICES=4 "$TMP_DIR/soundness_soft")"
+    SR_G="$("$TMP_DIR/soundness_gcc")"
+    if [ "$SR_S" != "$SR_G" ] || [ "$SR_F" != "$SR_G" ]; then
+        echo "FAIL: Soundness regression mismatch (strict='$SR_S', soft='$SR_F', gcc='$SR_G')" >&2
+        exit 1
+    fi
+    echo "PASS: Soundness Regressions (if-conv store live-out + canon outer-write/break fallback: $SR_S)"
+
+    # Automatic DSWP / PS-DSWP (zero pragmas): pointer-chasing while + break + reduction,
+    # 2-stage non-associative consumer, and negative cyclic/read-acc soundness guards
+    cat << 'EOF' > "$TMP_DIR/auto_dswp_test.c"
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+struct DNode {
+    struct DNode *next;
+    int64_t val;
+    int64_t out;
+    int64_t tag;
+};
+
+static int64_t dswp_ps_list(struct DNode *head, int64_t stop_tag, int64_t rounds) {
+    struct DNode *p = head;
+    int64_t total = 0;
+    while (p != NULL) {
+        if (p->tag == stop_tag) break;
+        int64_t x = p->val;
+        int64_t r = 0;
+        while (r < rounds) {
+            x = (x * 6364136223846793005LL + 1442695040888963407LL);
+            x ^= (x >> 17);
+            r++;
+        }
+        p->out = x;
+        total += (x & 0xFFFFLL);
+        p = p->next;
+    }
+    return total;
+}
+
+static int64_t dswp_2stage(struct DNode *head, int64_t rounds) {
+    struct DNode *p = head;
+    int64_t acc = 17;
+    while (p != NULL) {
+        int64_t x = p->val;
+        int64_t r = 0;
+        while (r < rounds) {
+            x = (x * 1103515245LL + 12345LL) ^ (x >> 11);
+            r++;
+        }
+        acc = (acc * 31LL) ^ (x & 0xFFFFLL);
+        p = p->next;
+    }
+    return acc;
+}
+
+static int64_t guard_cyclic_next(struct DNode *head) {
+    struct DNode *p = head;
+    int64_t sum = 0;
+    int64_t steps = 0;
+    while (p != NULL) {
+        sum += p->val;
+        if (steps == 3) p->next = NULL;
+        steps++;
+        p = p->next;
+    }
+    return sum;
+}
+
+static int64_t guard_read_acc(struct DNode *head) {
+    struct DNode *p = head;
+    int64_t total = 0;
+    while (p != NULL) {
+        int64_t x = p->val + (total & 7LL);
+        total += x;
+        p = p->next;
+    }
+    return total;
+}
+
+int main(void) {
+    int n = 2000;
+    struct DNode *nodes = (struct DNode *)malloc((size_t)n * sizeof(struct DNode));
+    for (int i = 0; i < n; i++) {
+        nodes[i].next = (i + 1 < n) ? &nodes[i + 1] : NULL;
+        nodes[i].val = (int64_t)(i * 13 + 7);
+        nodes[i].out = 0;
+        nodes[i].tag = (i == n - 37) ? 999999 : i;
+    }
+    int64_t rA = dswp_ps_list(nodes, 999999, 40);
+    int64_t rB = dswp_2stage(nodes, 8);
+    int64_t rD = guard_read_acc(nodes);
+    struct DNode small[8];
+    for (int i = 0; i < 8; i++) {
+        small[i].next = (i + 1 < 8) ? &small[i + 1] : NULL;
+        small[i].val = i + 1;
+        small[i].out = 0;
+        small[i].tag = i;
+    }
+    int64_t rC = guard_cyclic_next(small);
+    int64_t out_xor = 0;
+    for (int i = 0; i < n; i++) out_xor ^= nodes[i].out;
+    printf("A=%lld X=%lld B=%lld C=%lld D=%lld\n",
+           (long long)rA, (long long)out_xor, (long long)rB, (long long)rC, (long long)rD);
+    free(nodes);
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_test.s" >/dev/null 2>&1
+    grep -q "^__canto_dswp_dswp_ps_list_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected auto-DSWP Producer for dswp_ps_list"; exit 1; }
+    grep -q "^__canto_dswp_dswp_ps_list_.*_v1:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected auto-DSWP Consumer for dswp_ps_list"; exit 1; }
+    grep -q "^__canto_dswp_dswp_2stage_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected auto-DSWP Producer for dswp_2stage"; exit 1; }
+    if grep -q "^__canto_dswp_guard_" "$TMP_DIR/auto_dswp_test.s"; then
+        echo "FAIL: Guarded cyclic/read-acc loop must NOT be DSWP-split" >&2
+        exit 1
+    fi
+    DS_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/auto_dswp_test.s.pir" -o "$TMP_DIR/auto_dswp_s5.mid" 2>&1)"
+    echo "$DS_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Auto-DSWP Stage 5 Q.E.D. failed"; exit 1; }
+    echo "$DS_S5" | grep -q "4 fugue voice(s)" || { echo "FAIL: Auto-DSWP Stage 5 polyphony metadata missing"; exit 1; }
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_strict" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_soft" >/dev/null 2>&1
+    gcc -O2 "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_gcc"
+    DS_S1="$(CANTO_VOICES=1 "$TMP_DIR/auto_dswp_strict")"
+    DS_S4="$(CANTO_VOICES=4 "$TMP_DIR/auto_dswp_strict")"
+    DS_F4="$(CANTO_VOICES=4 "$TMP_DIR/auto_dswp_soft")"
+    DS_G="$("$TMP_DIR/auto_dswp_gcc")"
+    if [ "$DS_S1" != "$DS_G" ] || [ "$DS_S4" != "$DS_G" ] || [ "$DS_F4" != "$DS_G" ]; then
+        echo "FAIL: Auto-DSWP output mismatch (s1='$DS_S1', s4='$DS_S4', f4='$DS_F4', gcc='$DS_G')" >&2
+        exit 1
+    fi
+    echo "PASS: Automatic DSWP / PS-DSWP (zero-pragma pointer-chasing + break + reduction + 2-stage + cyclic guards: $DS_S4)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

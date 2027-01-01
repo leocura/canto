@@ -50,6 +50,13 @@
   "Per-function map of alpha-renamed local/parameter variable names -> MiniSurface types.")
 (defvar *fn-used-names* nil
   "Per-function alpha-renaming set so GNU statement expressions inside expressions rename locals cleanly.")
+(defvar *auto-dswp-enabled*
+  (not (equal #+sbcl (sb-ext:posix-getenv "CANTO_AUTO_DSWP")
+              #+ecl (ext:getenv "CANTO_AUTO_DSWP")
+              #+clisp (ext:getenv "CANTO_AUTO_DSWP")
+              #-(or sbcl ecl clisp) nil
+              "0"))
+  "When non-NIL, automatically apply PDG/Tarjan-SCC Decoupled Software Pipelining (DSWP/PS-DSWP) to profitable loops.")
 
 (defun emit-anon-static-global (prefix mty minit)
   "Emit a fresh anonymous static mini-global and return its symbol name."
@@ -640,11 +647,16 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
                       (lower-c-stmts (fourth st) env-stack used-names cstate)))
                  out))
           (:while
-           (push `(canto.mini::mini-while
-                   ,(lower-c-expr (second st) env-stack cstate)
-                   ,(lower-c-stmts (third st) env-stack used-names cstate)
-                   ,@(when (fourth st) (list (fourth st))))
-                 out))
+           (let* ((mcond (lower-c-expr (second st) env-stack cstate))
+                  (mbody (lower-c-stmts (third st) env-stack used-names cstate))
+                  (hint  (fourth st))
+                  (dswp  (when (and *auto-dswp-enabled* (null hint))
+                           (outline-auto-dswp nil mcond nil mbody))))
+             (if dswp
+                 (push dswp out)
+                 (push `(canto.mini::mini-while ,mcond ,mbody
+                                                ,@(when hint (list hint)))
+                       out))))
           (:do-while
            (push `(canto.mini::mini-do-while
                    ,(lower-c-stmts (second st) env-stack used-names cstate)
@@ -674,23 +686,35 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
                        (push `(canto.mini::mini-let ,final-name ,mty ,minit) init-out))
                      (dolist (s (lower-c-stmts (list ist) env-stack used-names cstate))
                        (push s init-out))))
-               (let* ((mcond (when (third st) (lower-c-expr (third st) env-stack cstate)))
-                      (mstep (lower-c-stmts (fourth st) env-stack used-names cstate))
-                      (mbody (lower-c-stmts (fifth st) env-stack used-names cstate))
-                      (hints (nthcdr 5 st))
+               (let* ((hints (nthcdr 5 st))
                       (canon-p (member :canon hints :test #'eq))
                       (chord-p (member :chord hints :test #'eq))
+                      (mcond (when (third st) (lower-c-expr (third st) env-stack cstate)))
+                      (mstep (lower-c-stmts (fourth st) env-stack used-names cstate))
+                      (mbody (let ((*auto-dswp-enabled* (and *auto-dswp-enabled* (not canon-p))))
+                               (lower-c-stmts (fifth st) env-stack used-names cstate)))
                       (init-rev (nreverse init-out)))
                  (pop env-stack)
-                 (let ((outlined (when canon-p
-                                   (outline-canto-canon init-rev mcond mstep mbody))))
-                   (if outlined
-                       (push outlined out)
-                       (push `(canto.mini::mini-for ,init-rev ,mcond ,mstep ,mbody
-                                                    ,@(when chord-p (list :chord)))
-                             out)))))))
+                 (multiple-value-bind (canon-outlined canon-reason)
+                     (when canon-p
+                       (outline-canto-canon init-rev mcond mstep mbody))
+                   (let ((outlined (or canon-outlined
+                                       (when (and *auto-dswp-enabled* (not chord-p))
+                                         (outline-auto-dswp init-rev mcond mstep mbody)))))
+                     (if outlined
+                         (push outlined out)
+                         (progn
+                           (when canon-p
+                             (format *error-output*
+                                     "[WARN] #pragma canto canon in ~A: falling back to sequential (~A)~%"
+                                     (or *cur-fn-name* "<unknown>")
+                                     (or canon-reason "unsupported loop form")))
+                           (push `(canto.mini::mini-for ,init-rev ,mcond ,mstep ,mbody
+                                                        ,@(when chord-p (list :chord)))
+                                 out)))))))))
           (:canto-fugue
-           (push (outline-canto-fugue (second st) env-stack used-names cstate) out))
+           (let ((*auto-dswp-enabled* nil))
+             (push (outline-canto-fugue (second st) env-stack used-names cstate) out)))
           (:canto-voice
            (let ((inner (second st)))
              (dolist (s (lower-c-stmts (if (and (consp inner) (eq (car inner) :block))
@@ -738,6 +762,21 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
                 (("fns" (:ptr (:ptr (:void))))
                  ("env" (:ptr (:void)))
                  ("count" (:i64)))
+                (:void) nil)
+             *extra-externs*))
+      ((string= name "__canto_dswp_push")
+       (push `(canto.mini::mini-extern "__canto_dswp_push"
+                (("q" (:ptr (:void)))
+                 ("item" (:ptr (:void))))
+                (:void) nil)
+             *extra-externs*))
+      ((string= name "__canto_dswp_run")
+       (push `(canto.mini::mini-extern "__canto_dswp_run"
+                (("prod_fn" (:ptr (:void)))
+                 ("cons_fn" (:ptr (:void)))
+                 ("env" (:ptr (:void)))
+                 ("item_size" (:i64))
+                 ("parallel_consumer" (:i64)))
                 (:void) nil)
              *extra-externs*)))))
 
@@ -881,16 +920,19 @@ Returns a replacement MiniSurface statement, or NIL to fall back to sequential e
              init-expr (third (second (first init-out)))
              iv-is-outer t)))
     (unless (and iv iv-ty (mini-lit-val-p init-expr 0))
-      (return-from outline-canto-canon nil))
+      (return-from outline-canto-canon
+        (values nil "loop init must start at 0")))
     (unless (and (consp mcond)
                  (eq (car mcond) 'canto.mini::mini-binop)
                  (member (second mcond) '(:lt :le))
                  (consp (third mcond))
                  (eq (car (third mcond)) 'canto.mini::mini-var)
                  (string= (second (third mcond)) iv))
-      (return-from outline-canto-canon nil))
+      (return-from outline-canto-canon
+        (values nil "loop condition must be iv < bound or iv <= bound")))
     (unless (mini-unit-inc-step-p mstep iv)
-      (return-from outline-canto-canon nil))
+      (return-from outline-canto-canon
+        (values nil "loop step must be unit increment")))
     (let* ((cmp-op (second mcond))
            (bound-expr (fourth mcond))
            (defs-ht (make-hash-table :test #'equal))
@@ -898,8 +940,25 @@ Returns a replacement MiniSurface statement, or NIL to fall back to sequential e
            (writes-ht (make-hash-table :test #'equal))
            (addrs-ht (make-hash-table :test #'equal)))
       (mini-collect-inner-defs mbody defs-ht)
-      (when (mini-collect-free-uses mbody defs-ht refs-ht writes-ht addrs-ht)
-        (return-from outline-canto-canon nil))
+      (let ((has-escape (mini-collect-free-uses mbody defs-ht refs-ht writes-ht addrs-ht))
+            (has-top-break
+              (labels ((top-break-p (node)
+                         (when (consp node)
+                           (case (car node)
+                             (canto.mini::mini-break t)
+                             ((canto.mini::mini-for canto.mini::mini-while
+                               canto.mini::mini-do-while canto.mini::mini-switch)
+                              nil)
+                             (otherwise (some #'top-break-p node))))))
+                (top-break-p mbody)))
+            (reasons '()))
+        (when has-escape (push "control-flow escape in loop body" reasons))
+        (when (> (hash-table-count writes-ht) 0) (push "writes outer variable" reasons))
+        (when (> (hash-table-count addrs-ht) 0) (push "takes address of outer variable" reasons))
+        (when has-top-break (push "contains break" reasons))
+        (when reasons
+          (return-from outline-canto-canon
+            (values nil (format nil "~{~A~^, ~}" (nreverse reasons))))))
       (let* ((cap-names '()))
         (maphash (lambda (nm _)
                    (declare (ignore _))
@@ -1114,6 +1173,739 @@ static voice functions dispatched through `__canto_fugue_run`."
                     (canto.mini::mini-cast (:ptr (:void))
                                            (canto.mini::mini-addr (canto.mini::mini-var ,parent-env-var)))
                     (canto.mini::mini-lit ,nvoices (:i64)))))))))))))
+
+;;; ===========================================================================
+;;; 2c. 100% Automatic Decoupled Software Pipelining (DSWP / PS-DSWP)
+;;;     PDG Construction -> Tarjan SCC -> Topological Stage Partition -> Outlining
+;;; ===========================================================================
+
+(defstruct dswp-sinfo
+  stmt
+  (reads '())
+  (writes '())
+  (let-defs '())
+  (addrs '())
+  (mem-reads '())    ; list of (:field ptr field) | (:mem root) | (:global name) | (:any)
+  (mem-writes '())
+  (has-break nil)
+  (has-continue nil)
+  (has-escape nil)
+  (has-call nil)
+  (has-global-write nil)
+  (has-loop nil)
+  (ast-weight 0)
+  (red-cand nil))    ; nil or (var-name bop rhs-expr) for associative integer reduction
+
+(defun dswp-scalar-type-p (mty)
+  "True if MTY is a scalar or pointer type safe to pass in a DSWP payload struct."
+  (and (consp mty)
+       (member (car mty) '(:i8 :u8 :i16 :u16 :i32 :u32 :i64 :u64 :f32 :f64 :ptr :bool) :test #'eq)))
+
+(defun dswp-int-type-p (mty)
+  "True if MTY is an integer type supporting exact associative reductions."
+  (and (consp mty)
+       (member (car mty) '(:i8 :u8 :i16 :u16 :i32 :u32 :i64 :u64) :test #'eq)))
+
+(defun dswp-struct-ptr-type-p (mty)
+  "True if MTY is (:ptr (:struct <name>)) (disjoint fields, never a union)."
+  (and (consp mty) (eq (car mty) :ptr)
+       (consp (second mty)) (eq (car (second mty)) :struct)))
+
+(defun dswp-reduction-identity (bop)
+  (case bop
+    ((:add :xor :or) 0)
+    (:mul 1)
+    (:and -1)
+    (otherwise 0)))
+
+(defun dswp-mem-tag (lhs)
+  "Classify a memory lvalue/rvalue expression for field-sensitive alias checking."
+  (cond
+    ((not (consp lhs)) nil)
+    ((eq (car lhs) 'canto.mini::mini-field-ptr)
+     (let ((base (second lhs))
+           (fld  (third lhs)))
+       (if (and (consp base) (eq (car base) 'canto.mini::mini-var))
+           (list :field (second base) fld)
+           '(:any))))
+    ((eq (car lhs) 'canto.mini::mini-index)
+     (let ((base (second lhs)))
+       (if (and (consp base) (eq (car base) 'canto.mini::mini-var))
+           (list :mem (second base))
+           '(:any))))
+    ((eq (car lhs) 'canto.mini::mini-deref)
+     (let ((base (second lhs)))
+       (if (and (consp base) (eq (car base) 'canto.mini::mini-var))
+           (list :mem (second base))
+           '(:any))))
+    ((eq (car lhs) 'canto.mini::mini-field-val)
+     (dswp-mem-tag (second lhs)))
+    (t nil)))
+
+(defun dswp-analyze-stmt (stmt loop-defs)
+  "Analyze a single top-level loop statement (or condition expression) into a DSWP-SINFO."
+  (let ((info (make-dswp-sinfo :stmt stmt))
+        (inner-defs (make-hash-table :test #'equal)))
+    (labels ((add-u (val lst) (if (member val lst :test #'equal) lst (cons val lst)))
+             (walk (node in-loop)
+               (when (consp node)
+                 (unless (symbolp (car node))
+                   (dolist (el node) (walk el in-loop))
+                   (return-from walk nil))
+                 (incf (dswp-sinfo-ast-weight info))
+                 (case (car node)
+                   ((canto.mini::mini-return canto.mini::mini-c-goto canto.mini::mini-label
+                     canto.mini::mini-va-start canto.mini::mini-va-copy canto.mini::mini-va-arg
+                     canto.mini::mini-alloca)
+                    (setf (dswp-sinfo-has-escape info) t)
+                    (dolist (el (cdr node)) (walk el in-loop)))
+                   ((canto.mini::mini-call canto.mini::mini-call-indirect)
+                    (setf (dswp-sinfo-has-call info) t)
+                    (dolist (el (cdr node)) (walk el in-loop)))
+                   (canto.mini::mini-break
+                    (unless in-loop (setf (dswp-sinfo-has-break info) t)))
+                   (canto.mini::mini-continue
+                    (unless in-loop (setf (dswp-sinfo-has-continue info) t)))
+                   ((canto.mini::mini-for canto.mini::mini-while canto.mini::mini-do-while)
+                    (setf (dswp-sinfo-has-loop info) t)
+                    (dolist (el (cdr node)) (walk el t)))
+                   (canto.mini::mini-switch
+                    (dolist (el (cdr node)) (walk el t)))
+                   (canto.mini::mini-let
+                    (let ((nm (second node)))
+                      (if in-loop
+                          (setf (gethash nm inner-defs) t)
+                          (progn
+                            (setf (dswp-sinfo-let-defs info) (add-u nm (dswp-sinfo-let-defs info)))
+                            (setf (dswp-sinfo-writes info) (add-u nm (dswp-sinfo-writes info)))))
+                      (walk (fourth node) in-loop)))
+                   (canto.mini::mini-var
+                    (let ((nm (second node)))
+                      (unless (gethash nm inner-defs)
+                        (if (and *fn-var-types* (gethash nm *fn-var-types*))
+                            (setf (dswp-sinfo-reads info) (add-u nm (dswp-sinfo-reads info)))
+                            (setf (dswp-sinfo-mem-reads info)
+                                  (add-u (list :global nm) (dswp-sinfo-mem-reads info)))))))
+                   (canto.mini::mini-addr
+                    (let ((rv (mini-lvalue-root-var (second node))))
+                      (when (and rv (not (gethash rv inner-defs)))
+                        (if (and *fn-var-types* (gethash rv *fn-var-types*))
+                            (progn
+                              (setf (dswp-sinfo-addrs info) (add-u rv (dswp-sinfo-addrs info)))
+                              (setf (dswp-sinfo-writes info) (add-u rv (dswp-sinfo-writes info))))
+                            (setf (dswp-sinfo-has-global-write info) t))))
+                    (walk (second node) in-loop))
+                   ((canto.mini::mini-assign canto.mini::mini-compound-assign)
+                    (let* ((is-comp (eq (car node) 'canto.mini::mini-compound-assign))
+                           (lhs (if is-comp (third node) (second node)))
+                           (rhs (if is-comp (fourth node) (third node)))
+                           (rv  (mini-lvalue-root-var lhs))
+                           (mtag (dswp-mem-tag lhs)))
+                      (cond
+                        (rv
+                         (unless (gethash rv inner-defs)
+                           (if (and *fn-var-types* (gethash rv *fn-var-types*))
+                               (progn
+                                 (setf (dswp-sinfo-writes info) (add-u rv (dswp-sinfo-writes info)))
+                                 (when is-comp
+                                   (setf (dswp-sinfo-reads info) (add-u rv (dswp-sinfo-reads info)))))
+                               (setf (dswp-sinfo-has-global-write info) t))))
+                        (mtag
+                         (setf (dswp-sinfo-mem-writes info) (add-u mtag (dswp-sinfo-mem-writes info)))
+                         (when is-comp
+                           (setf (dswp-sinfo-mem-reads info) (add-u mtag (dswp-sinfo-mem-reads info))))
+                         (case (car lhs)
+                           (canto.mini::mini-field-ptr (walk (second lhs) in-loop))
+                           (canto.mini::mini-index (walk (second lhs) in-loop) (walk (third lhs) in-loop))
+                           (canto.mini::mini-deref (walk (second lhs) in-loop))
+                           (otherwise (walk lhs in-loop))))
+                        (t
+                         (setf (dswp-sinfo-mem-writes info) (add-u '(:any) (dswp-sinfo-mem-writes info)))
+                         (walk lhs in-loop)))
+                      (walk rhs in-loop)))
+                   ((canto.mini::mini-pre-inc canto.mini::mini-post-inc)
+                    (let* ((lhs (third node))
+                           (rv  (mini-lvalue-root-var lhs))
+                           (mtag (dswp-mem-tag lhs)))
+                      (cond
+                        (rv
+                         (unless (gethash rv inner-defs)
+                           (if (and *fn-var-types* (gethash rv *fn-var-types*))
+                               (progn
+                                 (setf (dswp-sinfo-writes info) (add-u rv (dswp-sinfo-writes info)))
+                                 (setf (dswp-sinfo-reads info) (add-u rv (dswp-sinfo-reads info))))
+                               (setf (dswp-sinfo-has-global-write info) t))))
+                        (mtag
+                         (setf (dswp-sinfo-mem-writes info) (add-u mtag (dswp-sinfo-mem-writes info)))
+                         (setf (dswp-sinfo-mem-reads info) (add-u mtag (dswp-sinfo-mem-reads info)))
+                         (walk lhs in-loop))
+                        (t
+                         (setf (dswp-sinfo-mem-writes info) (add-u '(:any) (dswp-sinfo-mem-writes info)))
+                         (walk lhs in-loop)))))
+                   (canto.mini::mini-field-ptr
+                    (let ((mtag (dswp-mem-tag node)))
+                      (when mtag
+                        (setf (dswp-sinfo-mem-reads info) (add-u mtag (dswp-sinfo-mem-reads info)))))
+                    (walk (second node) in-loop))
+                   ((canto.mini::mini-index canto.mini::mini-deref)
+                    (let ((mtag (dswp-mem-tag node)))
+                      (when mtag
+                        (setf (dswp-sinfo-mem-reads info) (add-u mtag (dswp-sinfo-mem-reads info)))))
+                    (dolist (el (cdr node)) (walk el in-loop)))
+                   (otherwise
+                    (dolist (el (cdr node)) (walk el in-loop)))))))
+      (walk stmt nil)
+      ;; Detect standalone associative integer reduction: `outer <op>= rhs;`
+      (when (and (consp stmt)
+                 (eq (car stmt) 'canto.mini::mini-expr-stmt)
+                 (consp (second stmt))
+                 (eq (car (second stmt)) 'canto.mini::mini-compound-assign))
+        (let* ((ca  (second stmt))
+               (bop (second ca))
+               (lhs (third ca))
+               (rhs (fourth ca)))
+          (when (and (member bop '(:add :mul :and :or :xor) :test #'eq)
+                     (consp lhs)
+                     (eq (car lhs) 'canto.mini::mini-var))
+            (let* ((vnm (second lhs))
+                   (vty (and *fn-var-types* (gethash vnm *fn-var-types*))))
+              (when (and vty
+                         (dswp-int-type-p vty)
+                         (not (gethash vnm loop-defs))
+                         (let ((rhs-reads-v nil))
+                           (labels ((chk (n)
+                                      (when (consp n)
+                                        (cond
+                                          ((not (symbolp (car n)))
+                                           (dolist (e n) (chk e)))
+                                          ((and (eq (car n) 'canto.mini::mini-var)
+                                                (string= (second n) vnm))
+                                           (setf rhs-reads-v t))
+                                          (t (dolist (e (cdr n)) (chk e)))))))
+                             (chk rhs)
+                             (not rhs-reads-v))))
+                (setf (dswp-sinfo-red-cand info) (list vnm bop rhs)))))))
+      info)))
+
+(defun dswp-mem-tags-conflict-p (t1 t2)
+  "Field-sensitive, union-safe alias check between two memory access tags."
+  (cond
+    ((or (eq (car t1) :any) (eq (car t2) :any)) t)
+    ((and (eq (car t1) :global) (eq (car t2) :global))
+     (string= (second t1) (second t2)))
+    ((and (eq (car t1) :field) (eq (car t2) :field))
+     (let ((p1 (second t1)) (f1 (third t1))
+           (p2 (second t2)) (f2 (third t2)))
+       (if (and (string= p1 p2)
+                (not (string= f1 f2))
+                *fn-var-types*
+                (dswp-struct-ptr-type-p (gethash p1 *fn-var-types*)))
+           nil
+           t)))
+    (t t)))
+
+(defun dswp-stmts-mem-conflict-p (s1 s2)
+  "Return T if S1 and S2 have a potential RAW, WAR, or WAW memory dependence."
+  (or (some (lambda (w) (some (lambda (r) (dswp-mem-tags-conflict-p w r)) (dswp-sinfo-mem-reads s2)))
+            (dswp-sinfo-mem-writes s1))
+      (some (lambda (w) (some (lambda (r) (dswp-mem-tags-conflict-p w r)) (dswp-sinfo-mem-reads s1)))
+            (dswp-sinfo-mem-writes s2))
+      (some (lambda (w1) (some (lambda (w2) (dswp-mem-tags-conflict-p w1 w2)) (dswp-sinfo-mem-writes s2)))
+            (dswp-sinfo-mem-writes s1))))
+
+(defun dswp-tarjan-scc (n adj)
+  "Tarjan's Strongly Connected Components over vertices 0..N-1.
+Returns (values scc-id-vec num-sccs) where SCCs are numbered in reverse topological order."
+  (let ((index-vec (make-array n :initial-element -1))
+        (low-vec   (make-array n :initial-element 0))
+        (on-stk    (make-array n :initial-element nil))
+        (scc-id    (make-array n :initial-element -1))
+        (cur-idx   0)
+        (cur-scc   0)
+        (stk       '()))
+    (labels ((strongconnect (v)
+               (setf (aref index-vec v) cur-idx
+                     (aref low-vec v) cur-idx
+                     (aref on-stk v) t)
+               (incf cur-idx)
+               (push v stk)
+               (dolist (w (aref adj v))
+                 (cond
+                   ((= (aref index-vec w) -1)
+                    (strongconnect w)
+                    (setf (aref low-vec v) (min (aref low-vec v) (aref low-vec w))))
+                   ((aref on-stk w)
+                    (setf (aref low-vec v) (min (aref low-vec v) (aref index-vec w))))))
+               (when (= (aref low-vec v) (aref index-vec v))
+                 (loop for w = (pop stk)
+                       do (setf (aref on-stk w) nil
+                                (aref scc-id w) cur-scc)
+                       until (= w v))
+                 (incf cur-scc))))
+      (dotimes (v n)
+        (when (= (aref index-vec v) -1)
+          (strongconnect v))))
+    (values scc-id cur-scc)))
+
+(defun dswp-unwrap-body (stmts)
+  "Unwrap a single top-level mini-block wrapper around a loop body."
+  (if (and (= (length stmts) 1)
+           (consp (first stmts))
+           (eq (caar stmts) 'canto.mini::mini-block))
+      (second (first stmts))
+      stmts))
+
+(defun outline-auto-dswp (init-out mcond mstep mbody)
+  "100% Automatic Decoupled Software Pipelining (DSWP / PS-DSWP) pass on MiniSurface loops.
+Builds a field-sensitive Program Dependence Graph (PDG), runs Tarjan's SCC algorithm,
+partitions the Producer spine SCC closure from downstream Consumer SCCs, verifies
+soundness & profitability, and outlines Producer + Consumer workers dispatched through
+the batched ring-buffer runtime `__canto_dswp_run`."
+  (when (or (null mcond) (null *fn-var-types*))
+    (return-from outline-auto-dswp nil))
+  (let* ((unwrapped (dswp-unwrap-body mbody))
+         (body-stmts (append unwrapped mstep))
+         (m (length body-stmts)))
+    (when (< m 2)
+      (return-from outline-auto-dswp nil))
+    (let ((loop-defs (make-hash-table :test #'equal)))
+      (dolist (st body-stmts)
+        (when (and (consp st) (eq (car st) 'canto.mini::mini-let))
+          (setf (gethash (second st) loop-defs) t)))
+      (let* ((n (1+ m))
+             (infos (make-array n))
+             (cond-idx m))
+        (dotimes (i m)
+          (setf (aref infos i) (dswp-analyze-stmt (nth i body-stmts) loop-defs)))
+        (setf (aref infos cond-idx) (dswp-analyze-stmt mcond loop-defs))
+        ;; Quick bailout on calls, non-local escapes, top-level continues, or global writes
+        (dotimes (i n)
+          (let ((inf (aref infos i)))
+            (when (or (dswp-sinfo-has-escape inf)
+                      (dswp-sinfo-has-call inf)
+                      (dswp-sinfo-has-continue inf)
+                      (dswp-sinfo-has-global-write inf))
+              (return-from outline-auto-dswp nil))))
+        ;; Validate pure associative reductions
+        (let ((red-map (make-hash-table :test #'equal)))
+          (dotimes (i m)
+            (let ((rc (dswp-sinfo-red-cand (aref infos i))))
+              (when rc
+                (let* ((vnm (first rc))
+                       (valid t))
+                  (dotimes (j n)
+                    (unless (= j i)
+                      (let ((inf (aref infos j)))
+                        (when (or (member vnm (dswp-sinfo-reads inf) :test #'string=)
+                                  (member vnm (dswp-sinfo-writes inf) :test #'string=)
+                                  (member vnm (dswp-sinfo-addrs inf) :test #'string=))
+                          (setf valid nil)))))
+                  (when (and valid (not (member vnm (dswp-sinfo-addrs (aref infos i)) :test #'string=)))
+                    (setf (gethash vnm red-map) (list i (second rc) (third rc))))))))
+          ;; Build PDG adjacency list (u -> v means v depends on u)
+          (let ((adj (make-array n :initial-element nil)))
+            (flet ((add-edge (u v)
+                     (unless (or (= u v) (member v (aref adj u)))
+                       (push v (aref adj u)))))
+              ;; 1. Control dependences
+              (dotimes (i m)
+                (add-edge cond-idx i)
+                (when (dswp-sinfo-has-break (aref infos i))
+                  (add-edge i cond-idx)
+                  (dotimes (j m)
+                    (cond
+                      ((< j i) (add-edge j i))
+                      ((> j i) (add-edge i j))))))
+              ;; 2. Data dependences (RAW / WAR / WAW) & memory dependences
+              (dotimes (i n)
+                (let ((si (aref infos i)))
+                  (dotimes (j n)
+                    (unless (= i j)
+                      (let ((sj (aref infos j)))
+                        (dolist (w (dswp-sinfo-writes si))
+                          (unless (gethash w red-map)
+                            (let ((is-loop-local (gethash w loop-defs)))
+                              (when (member w (dswp-sinfo-reads sj) :test #'string=)
+                                (when (or (not is-loop-local) (< i j))
+                                  (add-edge i j)))
+                              (when (and (not is-loop-local)
+                                         (member w (dswp-sinfo-writes sj) :test #'string=))
+                                (add-edge i j)
+                                (add-edge j i))
+                              (when (and is-loop-local (< j i)
+                                         (member w (dswp-sinfo-reads sj) :test #'string=))
+                                (add-edge j i)))))
+                        (dolist (av (dswp-sinfo-addrs si))
+                          (when (or (member av (dswp-sinfo-reads sj) :test #'string=)
+                                    (member av (dswp-sinfo-writes sj) :test #'string=)
+                                    (member av (dswp-sinfo-addrs sj) :test #'string=))
+                            (add-edge i j)
+                            (add-edge j i)))
+                        (when (dswp-stmts-mem-conflict-p si sj)
+                          (add-edge i j)
+                          (add-edge j i)))))))
+              ;; 3. Run Tarjan's SCC & compute Producer = backward closure of COND's SCC
+              (multiple-value-bind (scc-id num-sccs) (dswp-tarjan-scc n adj)
+                (let ((rev-scc-adj (make-array num-sccs :initial-element nil))
+                      (prod-scc    (make-array num-sccs :initial-element nil)))
+                  (dotimes (u n)
+                    (let ((su (aref scc-id u)))
+                      (dolist (v (aref adj u))
+                        (let ((sv (aref scc-id v)))
+                          (unless (= su sv)
+                            (pushnew su (aref rev-scc-adj sv)))))))
+                  (let ((q (list (aref scc-id cond-idx))))
+                    (setf (aref prod-scc (aref scc-id cond-idx)) t)
+                    (loop while q
+                          do (let ((cur (pop q)))
+                               (dolist (pr (aref rev-scc-adj cur))
+                                 (unless (aref prod-scc pr)
+                                   (setf (aref prod-scc pr) t)
+                                   (push pr q))))))
+                  (let ((prod-idxs '())
+                        (cons-idxs '()))
+                    (dotimes (i m)
+                      (if (aref prod-scc (aref scc-id i))
+                          (push i prod-idxs)
+                          (push i cons-idxs)))
+                    (setf prod-idxs (nreverse prod-idxs)
+                          cons-idxs (nreverse cons-idxs))
+                    (when (or (null prod-idxs) (null cons-idxs))
+                      (return-from outline-auto-dswp nil))
+                    ;; Profitability gate: Consumer must contain an inner loop or >= 96 AST nodes
+                    (let ((cons-has-loop (some (lambda (i) (dswp-sinfo-has-loop (aref infos i))) cons-idxs))
+                          (cons-weight   (loop for i in cons-idxs sum (dswp-sinfo-ast-weight (aref infos i)))))
+                      (unless (or cons-has-loop (>= cons-weight 96))
+                        (return-from outline-auto-dswp nil)))
+                    (let ((first-cons (first cons-idxs))
+                          (prod-pre '())
+                          (prod-post '()))
+                      (dolist (pidx prod-idxs)
+                        (if (< pidx first-cons)
+                            (push pidx prod-pre)
+                            (push pidx prod-post)))
+                      (setf prod-pre (nreverse prod-pre)
+                            prod-post (nreverse prod-post))
+                      ;; Guard against interleaved Producer write -> later Consumer read
+                      (dolist (pidx prod-post)
+                        (dolist (ci cons-idxs)
+                          (when (< pidx ci)
+                            (dolist (w (dswp-sinfo-writes (aref infos pidx)))
+                              (when (member w (dswp-sinfo-reads (aref infos ci)) :test #'string=)
+                                (return-from outline-auto-dswp nil))))))
+                      (let ((prod-writes (make-hash-table :test #'equal))
+                            (prod-reads  (make-hash-table :test #'equal))
+                            (prod-let-defs (make-hash-table :test #'equal))
+                            (cons-writes (make-hash-table :test #'equal))
+                            (cons-reads  (make-hash-table :test #'equal))
+                            (cons-let-defs (make-hash-table :test #'equal))
+                            (crossing-vars '())
+                            (cons-red-vars '())
+                            (cons-outer-writes '())
+                            (cons-mem-writes '()))
+                        (dolist (pidx (cons cond-idx prod-idxs))
+                          (dolist (d (dswp-sinfo-let-defs (aref infos pidx))) (setf (gethash d prod-let-defs) t))
+                          (dolist (w (dswp-sinfo-writes (aref infos pidx))) (setf (gethash w prod-writes) t))
+                          (dolist (r (dswp-sinfo-reads  (aref infos pidx))) (setf (gethash r prod-reads) t)))
+                        (dolist (ci cons-idxs)
+                          (dolist (d (dswp-sinfo-let-defs (aref infos ci))) (setf (gethash d cons-let-defs) t))
+                          (dolist (w (dswp-sinfo-writes (aref infos ci))) (setf (gethash w cons-writes) t))
+                          (dolist (r (dswp-sinfo-reads  (aref infos ci))) (setf (gethash r cons-reads) t))
+                          (dolist (mw (dswp-sinfo-mem-writes (aref infos ci))) (pushnew mw cons-mem-writes :test #'equal)))
+                        (maphash (lambda (v _)
+                                   (declare (ignore _))
+                                   (when (and (not (gethash v cons-let-defs))
+                                              (gethash v prod-writes))
+                                     (push v crossing-vars)))
+                                 cons-reads)
+                        (setf crossing-vars (sort crossing-vars #'string<))
+                        (when (null crossing-vars)
+                          (return-from outline-auto-dswp nil))
+                        (dolist (cv crossing-vars)
+                          (unless (dswp-scalar-type-p (gethash cv *fn-var-types*))
+                            (return-from outline-auto-dswp nil)))
+                        (maphash (lambda (v _)
+                                   (declare (ignore _))
+                                   (unless (gethash v cons-let-defs)
+                                     (let ((rm (gethash v red-map)))
+                                       (if rm
+                                           (push (list v (second rm) (gethash v *fn-var-types*)) cons-red-vars)
+                                           (push v cons-outer-writes)))))
+                                 cons-writes)
+                        (setf cons-red-vars (sort cons-red-vars #'string< :key #'first)
+                              cons-outer-writes (sort cons-outer-writes #'string<))
+                        (let ((ps-dswp-p
+                                (and (null cons-outer-writes)
+                                     (every (lambda (mw)
+                                              (and (eq (car mw) :field)
+                                                   (member (second mw) crossing-vars :test #'string=)
+                                                   (dswp-struct-ptr-type-p (gethash (second mw) *fn-var-types*))))
+                                            cons-mem-writes))))
+                          ;; 2-stage FIFO DSWP is only profitable when the Producer performs memory/pointer chasing
+                          (unless (or ps-dswp-p
+                                      (some (lambda (pidx) (dswp-sinfo-mem-reads (aref infos pidx)))
+                                            (cons cond-idx prod-idxs)))
+                            (return-from outline-auto-dswp nil))
+                          (let ((outer-by-ptr (make-hash-table :test #'equal))
+                                (outer-by-val (make-hash-table :test #'equal))
+                                (red-name-set (make-hash-table :test #'equal)))
+                            (dolist (rv cons-red-vars) (setf (gethash (first rv) red-name-set) t))
+                            (maphash (lambda (v _)
+                                       (declare (ignore _))
+                                       (when (and (not (gethash v loop-defs))
+                                                  (not (gethash v prod-let-defs))
+                                                  (not (gethash v cons-let-defs))
+                                                  (not (gethash v red-name-set)))
+                                         (setf (gethash v outer-by-ptr) t)))
+                                     prod-writes)
+                            (dolist (v cons-outer-writes)
+                              (setf (gethash v outer-by-ptr) t))
+                            (dolist (ht (list prod-reads cons-reads))
+                              (maphash (lambda (v _)
+                                         (declare (ignore _))
+                                         (when (and (not (gethash v loop-defs))
+                                                    (not (gethash v prod-let-defs))
+                                                    (not (gethash v cons-let-defs))
+                                                    (not (gethash v outer-by-ptr))
+                                                    (not (gethash v red-name-set)))
+                                           (setf (gethash v outer-by-val) t)))
+                                       ht))
+                            (let* ((id (incf *polyphony-idx*))
+                                   (item-struct-name (format nil "__canto_dswp_item_~D" id))
+                                   (env-struct-name  (format nil "__canto_dswp_env_~D" id))
+                                   (prod-fn-name     (format nil "__canto_dswp_~A_~D_v0" (or *cur-fn-name* "fn") id))
+                                   (cons-fn-name     (format nil "__canto_dswp_~A_~D_v1" (or *cur-fn-name* "fn") id))
+                                   (parent-env-var   (format nil "__canto_denv_~D" id))
+                                   (item-fields      (mapcar (lambda (cv) (list cv (gethash cv *fn-var-types*))) crossing-vars))
+                                   (by-ptr-names     (sort (loop for k being the hash-keys of outer-by-ptr collect k) #'string<))
+                                   (by-val-names     (sort (loop for k being the hash-keys of outer-by-val collect k) #'string<))
+                                   (env-fields
+                                     (append
+                                      (mapcar (lambda (nm)
+                                                (let ((mty (gethash nm *fn-var-types*)))
+                                                  (if (and (consp mty) (eq (car mty) :array))
+                                                      (list nm `(:ptr ,(second mty)))
+                                                      (list nm `(:ptr ,mty)))))
+                                              by-ptr-names)
+                                      (mapcar (lambda (nm)
+                                                (let ((mty (gethash nm *fn-var-types*)))
+                                                  (if (and (consp mty) (eq (car mty) :array))
+                                                      (list nm `(:ptr ,(second mty)))
+                                                      (list nm mty))))
+                                              by-val-names)
+                                      (mapcar (lambda (rv)
+                                                (list (format nil "__red_~A" (first rv))
+                                                      `(:array ,(third rv) 64)))
+                                              cons-red-vars)))
+                                   (env-fields-nonempty (or env-fields (list (list "_dummy" '(:i32))))))
+                              (push `(canto.mini::mini-struct ,item-struct-name ,item-fields nil) *extra-structs*)
+                              (push `(canto.mini::mini-struct ,env-struct-name ,env-fields-nonempty nil) *extra-structs*)
+                              ;; --- Build Producer Worker ---
+                              (let* ((prod-ptr-vars (remove-if-not (lambda (nm)
+                                                                     (or (gethash nm prod-reads) (gethash nm prod-writes)))
+                                                                   by-ptr-names))
+                                     (prod-val-vars (remove-if-not (lambda (nm) (gethash nm prod-reads)) by-val-names))
+                                     (prod-unpack
+                                       (append
+                                        (mapcar (lambda (nm)
+                                                  (let ((mty (gethash nm *fn-var-types*)))
+                                                    `(canto.mini::mini-let ,nm ,mty
+                                                       (canto.mini::mini-deref
+                                                         (canto.mini::mini-field-ptr (canto.mini::mini-var "__env") ,nm)))))
+                                                prod-ptr-vars)
+                                        (mapcar (lambda (nm)
+                                                  (let* ((mty (gethash nm *fn-var-types*))
+                                                         (fty (if (and (consp mty) (eq (car mty) :array))
+                                                                  `(:ptr ,(second mty))
+                                                                  mty)))
+                                                    `(canto.mini::mini-let ,nm ,fty
+                                                       (canto.mini::mini-field-ptr (canto.mini::mini-var "__env") ,nm))))
+                                                prod-val-vars)))
+                                     (prod-writeback
+                                       (mapcar (lambda (nm)
+                                                 `(canto.mini::mini-expr-stmt
+                                                    (canto.mini::mini-assign
+                                                      (canto.mini::mini-deref
+                                                        (canto.mini::mini-field-ptr (canto.mini::mini-var "__env") ,nm))
+                                                      (canto.mini::mini-var ,nm))))
+                                               prod-ptr-vars))
+                                     (push-stmts
+                                       `((canto.mini::mini-let "__item" (:struct ,item-struct-name) nil)
+                                         ,@(mapcar (lambda (cv)
+                                                     `(canto.mini::mini-expr-stmt
+                                                        (canto.mini::mini-assign
+                                                          (canto.mini::mini-field-val (canto.mini::mini-var "__item") ,cv)
+                                                          (canto.mini::mini-var ,cv))))
+                                                   crossing-vars)
+                                         (canto.mini::mini-expr-stmt
+                                           (canto.mini::mini-call "__canto_dswp_push"
+                                             ((canto.mini::mini-var "__q")
+                                              (canto.mini::mini-cast (:ptr (:void))
+                                                                     (canto.mini::mini-addr (canto.mini::mini-var "__item"))))))))
+                                     (prod-loop-body
+                                       (append
+                                        (mapcar (lambda (i) (nth i body-stmts)) prod-pre)
+                                        push-stmts
+                                        (mapcar (lambda (i) (nth i body-stmts)) prod-post)))
+                                     (prod-body
+                                       `((canto.mini::mini-let "__env" (:ptr (:struct ,env-struct-name))
+                                           (canto.mini::mini-cast (:ptr (:struct ,env-struct-name))
+                                                                  (canto.mini::mini-var "__env_raw")))
+                                         ,@prod-unpack
+                                         (canto.mini::mini-while ,mcond ,prod-loop-body)
+                                         ,@prod-writeback)))
+                                (push `(canto.mini::mini-fn ,prod-fn-name
+                                         (("__env_raw" (:ptr (:void))) ("__q" (:ptr (:void))))
+                                         (:void)
+                                         ,prod-body
+                                         t nil)
+                                      *extra-fns*))
+                              ;; --- Build Consumer Worker ---
+                              (let* ((cons-val-vars (remove-if-not (lambda (nm)
+                                                                     (and (gethash nm cons-reads)
+                                                                          (not (member nm crossing-vars :test #'string=))))
+                                                                   by-val-names))
+                                     (cons-ptr-map (make-hash-table :test #'equal))
+                                     (cons-ptr-unpack
+                                       (mapcar (lambda (nm)
+                                                 (let* ((mty (gethash nm *fn-var-types*))
+                                                        (pnm (format nil "__ptr_~A" nm)))
+                                                   (setf (gethash nm cons-ptr-map) pnm)
+                                                   `(canto.mini::mini-let ,pnm (:ptr ,mty)
+                                                      (canto.mini::mini-field-ptr (canto.mini::mini-var "__env") ,nm))))
+                                               cons-outer-writes))
+                                     (cons-val-unpack
+                                       (mapcar (lambda (nm)
+                                                 (let* ((mty (gethash nm *fn-var-types*))
+                                                        (fty (if (and (consp mty) (eq (car mty) :array))
+                                                                 `(:ptr ,(second mty))
+                                                                 mty)))
+                                                   `(canto.mini::mini-let ,nm ,fty
+                                                      (canto.mini::mini-field-ptr (canto.mini::mini-var "__env") ,nm))))
+                                               cons-val-vars))
+                                     (cons-red-load
+                                       (mapcar (lambda (rv)
+                                                 (destructuring-bind (nm bop mty) rv
+                                                   (declare (ignore bop))
+                                                   `(canto.mini::mini-let ,nm ,mty
+                                                      (canto.mini::mini-index
+                                                        (canto.mini::mini-field-ptr (canto.mini::mini-var "__env")
+                                                                                    ,(format nil "__red_~A" nm))
+                                                        (canto.mini::mini-var "__vid")))))
+                                               cons-red-vars))
+                                     (cons-red-store
+                                       (mapcar (lambda (rv)
+                                                 (let ((nm (first rv)))
+                                                   `(canto.mini::mini-expr-stmt
+                                                      (canto.mini::mini-assign
+                                                        (canto.mini::mini-index
+                                                          (canto.mini::mini-field-ptr (canto.mini::mini-var "__env")
+                                                                                      ,(format nil "__red_~A" nm))
+                                                          (canto.mini::mini-var "__vid"))
+                                                        (canto.mini::mini-var ,nm)))))
+                                               cons-red-vars))
+                                     (cons-item-unpack
+                                       (mapcar (lambda (cv)
+                                                 `(canto.mini::mini-let ,cv ,(gethash cv *fn-var-types*)
+                                                    (canto.mini::mini-field-ptr (canto.mini::mini-var "__cur") ,cv)))
+                                               crossing-vars))
+                                     (raw-cons-stmts (mapcar (lambda (i) (nth i body-stmts)) cons-idxs))
+                                     (rewritten-cons (if (> (hash-table-count cons-ptr-map) 0)
+                                                         (mini-rewrite-ptr-vars raw-cons-stmts cons-ptr-map)
+                                                         raw-cons-stmts))
+                                     (cons-body
+                                       `((canto.mini::mini-let "__env" (:ptr (:struct ,env-struct-name))
+                                           (canto.mini::mini-cast (:ptr (:struct ,env-struct-name))
+                                                                  (canto.mini::mini-var "__env_raw")))
+                                         (canto.mini::mini-let "__items" (:ptr (:struct ,item-struct-name))
+                                           (canto.mini::mini-cast (:ptr (:struct ,item-struct-name))
+                                                                  (canto.mini::mini-var "__items_raw")))
+                                         ,@cons-ptr-unpack
+                                         ,@cons-val-unpack
+                                         ,@cons-red-load
+                                         (canto.mini::mini-for
+                                           ((canto.mini::mini-let "__bi" (:i64) (canto.mini::mini-lit 0 (:i64))))
+                                           (canto.mini::mini-binop :lt (canto.mini::mini-var "__bi") (canto.mini::mini-var "__count"))
+                                           ((canto.mini::mini-expr-stmt (canto.mini::mini-post-inc :inc (canto.mini::mini-var "__bi"))))
+                                           ((canto.mini::mini-let "__cur" (:ptr (:struct ,item-struct-name))
+                                              (canto.mini::mini-addr
+                                                (canto.mini::mini-index (canto.mini::mini-var "__items")
+                                                                        (canto.mini::mini-var "__bi"))))
+                                            ,@cons-item-unpack
+                                            ,@rewritten-cons))
+                                         ,@cons-red-store)))
+                                (push `(canto.mini::mini-fn ,cons-fn-name
+                                         (("__env_raw" (:ptr (:void)))
+                                          ("__items_raw" (:ptr (:void)))
+                                          ("__count" (:i64))
+                                          ("__vid" (:i64)))
+                                         (:void)
+                                         ,cons-body
+                                         t nil)
+                                      *extra-fns*))
+                              ;; --- Build Parent Dispatch Block ---
+                              (ensure-polyphony-extern "__canto_dswp_push")
+                              (ensure-polyphony-extern "__canto_dswp_run")
+                              (let ((pack-stmts
+                                      (append
+                                       (mapcar (lambda (nm)
+                                                 `(canto.mini::mini-expr-stmt
+                                                    (canto.mini::mini-assign
+                                                      (canto.mini::mini-field-val (canto.mini::mini-var ,parent-env-var) ,nm)
+                                                      (canto.mini::mini-addr (canto.mini::mini-var ,nm)))))
+                                               by-ptr-names)
+                                       (mapcar (lambda (nm)
+                                                 `(canto.mini::mini-expr-stmt
+                                                    (canto.mini::mini-assign
+                                                      (canto.mini::mini-field-val (canto.mini::mini-var ,parent-env-var) ,nm)
+                                                      (canto.mini::mini-var ,nm))))
+                                               by-val-names)
+                                       (when cons-red-vars
+                                         `((canto.mini::mini-for
+                                             ((canto.mini::mini-let ,(format nil "__rk_~D" id) (:i64) (canto.mini::mini-lit 0 (:i64))))
+                                             (canto.mini::mini-binop :lt (canto.mini::mini-var ,(format nil "__rk_~D" id)) (canto.mini::mini-lit 64 (:i64)))
+                                             ((canto.mini::mini-expr-stmt (canto.mini::mini-post-inc :inc (canto.mini::mini-var ,(format nil "__rk_~D" id)))))
+                                             ,(mapcar (lambda (rv)
+                                                        (destructuring-bind (nm bop mty) rv
+                                                          `(canto.mini::mini-expr-stmt
+                                                             (canto.mini::mini-assign
+                                                               (canto.mini::mini-index
+                                                                 (canto.mini::mini-field-val (canto.mini::mini-var ,parent-env-var)
+                                                                                             ,(format nil "__red_~A" nm))
+                                                                 (canto.mini::mini-var ,(format nil "__rk_~D" id)))
+                                                               (canto.mini::mini-cast ,mty
+                                                                 (canto.mini::mini-lit ,(dswp-reduction-identity bop) (:i64)))))))
+                                                      cons-red-vars))))))
+                                    (reduce-stmts
+                                      (when cons-red-vars
+                                        `((canto.mini::mini-for
+                                            ((canto.mini::mini-let ,(format nil "__rc_~D" id) (:i64) (canto.mini::mini-lit 0 (:i64))))
+                                            (canto.mini::mini-binop :lt (canto.mini::mini-var ,(format nil "__rc_~D" id)) (canto.mini::mini-lit 64 (:i64)))
+                                            ((canto.mini::mini-expr-stmt (canto.mini::mini-post-inc :inc (canto.mini::mini-var ,(format nil "__rc_~D" id)))))
+                                            ,(mapcar (lambda (rv)
+                                                       (destructuring-bind (nm bop mty) rv
+                                                         (declare (ignore mty))
+                                                         `(canto.mini::mini-expr-stmt
+                                                            (canto.mini::mini-compound-assign ,bop
+                                                              (canto.mini::mini-var ,nm)
+                                                              (canto.mini::mini-index
+                                                                (canto.mini::mini-field-val (canto.mini::mini-var ,parent-env-var)
+                                                                                            ,(format nil "__red_~A" nm))
+                                                                (canto.mini::mini-var ,(format nil "__rc_~D" id)))))))
+                                                     cons-red-vars))))))
+                                `(canto.mini::mini-block
+                                  (,@init-out
+                                   (canto.mini::mini-let ,parent-env-var (:struct ,env-struct-name) nil)
+                                   ,@pack-stmts
+                                   (canto.mini::mini-expr-stmt
+                                     (canto.mini::mini-call "__canto_dswp_run"
+                                       ((canto.mini::mini-cast (:ptr (:void)) (canto.mini::mini-var ,prod-fn-name))
+                                        (canto.mini::mini-cast (:ptr (:void)) (canto.mini::mini-var ,cons-fn-name))
+                                        (canto.mini::mini-cast (:ptr (:void))
+                                                               (canto.mini::mini-addr (canto.mini::mini-var ,parent-env-var)))
+                                        (canto.mini::mini-sizeof (:struct ,item-struct-name))
+                                        (canto.mini::mini-lit ,(if ps-dswp-p 1 0) (:i64)))))
+                                   ,@reduce-stmts))))))))))))))))))
 
 ;;; ===========================================================================
 ;;; 3. Translation Unit Lowering (Vacietis Unit -> CANTO MiniSurface Module)

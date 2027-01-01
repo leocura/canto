@@ -751,6 +751,7 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
   (cond
     ((and (>= (length fn-group) 14) (string= (subseq fn-group 0 14) "__canto_canon_")) :canon)
     ((and (>= (length fn-group) 14) (string= (subseq fn-group 0 14) "__canto_fugue_")) :fugue)
+    ((and (>= (length fn-group) 13) (string= (subseq fn-group 0 13) "__canto_dswp_")) :fugue)
     (t nil)))
 
 (defun fugue-voice-shift (fn-group)
