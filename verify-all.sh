@@ -1069,7 +1069,7 @@ EOF
            (pos (and rit (search (format nil "; Stanza ~A" (canto.stage1::pir-stanza-name rit)) pir)))
            (imm-pos (and pos (search ", 1" pir :start2 pos)))
            (tampered (if imm-pos
-                         (concatenate 'string (subseq pir 0 imm-pos) ", 42" (subseq pir (+ imm-pos 3)))
+                         (concatenate 'string (subseq pir 0 imm-pos) ", 200" (subseq pir (+ imm-pos 3)))
                          (error "Could not locate ', 1' in Ritornello stanza for tamper test"))))
       (multiple-value-bind (tok _d2 _s2)
           (canto.stage5:compile-pir-to-midi tampered mid-path :expected-seals seals :quiet t)
@@ -1077,6 +1077,58 @@ EOF
         (assert (null tok) () "Expected Ritornello tamper to break D12 attestation (dc != 0)")))))
 LISP_EOF
     echo "PASS: Ritornello CFG Deduplication + Home-Rhyme Pinning + Stage 5 Tutti & Tamper Canary ($RIT_S)"
+
+    # CFG If-Conversion (:select -> cmovneq): full diamond, half diamond, multi-out, and trapping-op safety
+    cat << 'EOF' > "$TMP_DIR/ifconv_test.c"
+#include <stdio.h>
+#include <stdint.h>
+
+static int32_t branch_mix(int32_t n) {
+    uint32_t x = 0x12345678u;
+    int32_t acc = 0;
+    for (int32_t i = 0; i < n; i++) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        if (x & 1u) {
+            acc += (int32_t)(x >> 1) ^ 0x5A5A;
+        } else {
+            acc -= (int32_t)(x >> 1) + 0x1234;
+        }
+        if (x & 2u) {
+            acc ^= 0x3333;
+        }
+    }
+    return acc;
+}
+
+static int32_t safe_div_guard(int32_t a, int32_t b) {
+    int32_t r = 7;
+    if (b != 0) {
+        r = a / b;
+    }
+    return r;
+}
+
+int main(void) {
+    int32_t m = branch_mix(2000);
+    int32_t d1 = safe_div_guard(42, 6);
+    int32_t d0 = safe_div_guard(42, 0);
+    printf("mix=%d d1=%d d0=%d\n", m, d1, d0);
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/ifconv_test.c" -o "$TMP_DIR/ifconv_strict" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/ifconv_test.c" -o "$TMP_DIR/ifconv_soft" >/dev/null 2>&1
+    gcc -O2 "$TMP_DIR/ifconv_test.c" -o "$TMP_DIR/ifconv_gcc"
+    IC_S="$("$TMP_DIR/ifconv_strict")"
+    IC_F="$("$TMP_DIR/ifconv_soft")"
+    IC_G="$("$TMP_DIR/ifconv_gcc")"
+    if [ "$IC_S" != "$IC_G" ] || [ "$IC_F" != "$IC_G" ]; then
+        echo "FAIL: If-conversion runtime mismatch (strict='$IC_S', soft='$IC_F', gcc='$IC_G')" >&2
+        exit 1
+    fi
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/ifconv_test.c" -o "$TMP_DIR/ifconv_test.s" >/dev/null 2>&1
+    grep -q "cmovneq" "$TMP_DIR/ifconv_test.s" || { echo "FAIL: Expected cmovneq in ifconv_test.s"; exit 1; }
+    echo "PASS: CFG If-Conversion (:select -> cmovneq + trapping-div guard: $IC_S)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

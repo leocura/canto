@@ -992,7 +992,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
 (defun op-stress (kind)
   "Map CFG op keyword to prosodic stress: 0 (unstressed ALU) or 1 (stressed MEM/MUL/CALL/CTRL)."
   (ecase kind
-    ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt :neg :fneg :bitnot :bswap64
+    ((:mov :select :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt :neg :fneg :bitnot :bswap64
       :add :sub :fadd :fsub :and :or :xor :shl :shr :rol :cmp :fcmp :pad-alu
       :vbroadcast-f64 :vadd-f64 :vsub-f64) 0)
     ((:load-idx :store-idx :load-off :store-off :load-global :store-global :load-f80 :store-f80 :memcpy :memzero
@@ -1001,7 +1001,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
 
 (defun op-pir-mnemonic (kind)
   (ecase kind
-    ((:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt) "mov")
+    ((:mov :select :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt) "mov")
     ((:neg :fneg :bitnot :bswap64) "xor")
     ((:add :fadd) "add") ((:sub :fsub) "sub") ((:mul :fmul) "mul") ((:div :fdiv) "div") (:mod "mod")
     (:vbroadcast-f64 "vmov") (:vadd-f64 "vadd") (:vsub-f64 "vsub") (:vmul-f64 "vmul")
@@ -3190,6 +3190,7 @@ Returns (values case-list case-ht def-lbl)."
          (:pad-mem-mid   "mul %pad, %pad, %pad")
          (:pad-mem-rhyme (format nil "mul %pad, %pad, ~A" (second args)))
          (:mov           (format nil "mov ~A, ~A" dst (first args)))
+         (:select        (format nil "mov ~A, ~A" dst (second args)))
          ((:cast :fcvt)  (format nil "mov ~A, ~A" dst (first args)))
          (:add-off       (format nil "mov ~A, ~A" dst (first args)))
          (:lea-local     (format nil "mov ~A, ~A" dst (first args)))
@@ -4560,6 +4561,31 @@ used-list is a list of (vreg reg64 reg32)."
                                          (t
                                           (format out "    movq ~A, %rax~%" sr)
                                           (format out "    movq %rax, ~A~%" dr))))))))
+                               (:select
+                                (let ((cnd (first args))
+                                      (tv  (second args))
+                                      (fv  (third args)))
+                                  (if (and (gethash dst reg-alloc)
+                                           (not (equal dst cnd))
+                                           (not (equal dst tv)))
+                                      (let ((dreg (slot-ref dst))
+                                            (treg (if (gethash tv reg-alloc)
+                                                      (slot-ref tv)
+                                                      (progn (emit-load-64 tv "%rcx") "%rcx"))))
+                                        (unless (equal dst fv)
+                                          (emit-load-64 fv dreg))
+                                        (if (gethash cnd reg-alloc)
+                                            (format out "    testq ~A, ~A~%" (slot-ref cnd) (slot-ref cnd))
+                                            (progn
+                                              (emit-load-64 cnd "%rax")
+                                              (format out "    testq %rax, %rax~%")))
+                                        (format out "    cmovneq ~A, ~A~%" treg dreg))
+                                      (progn
+                                        (emit-load-64 fv "%rax")
+                                        (emit-load-64 tv "%rcx")
+                                        (emit-load-64 cnd "%rdx")
+                                        (format out "    testq %rdx, %rdx~%    cmovneq %rcx, %rax~%    movq %rax, ~A~%"
+                                                (slot-ref dst))))))
                                (:cast
                                 (let ((src (first args))
                                       (sw  (second args))
@@ -6522,6 +6548,152 @@ and live-in temps retain their exact names."
                       ,(or (gethash (fourth term) remap) (fourth term))))
     (otherwise term)))
 
+(defun ifconv-safe-op-p (op addr-taken fp-regs)
+  "Return T if OP is a pure, non-trapping integer/pointer ALU op safe for speculative cmov if-conversion."
+  (let ((kind (second op))
+        (dst  (third op))
+        (args (cdddr op)))
+    (and (member kind '(:mov :add :sub :mul :and :or :xor :shl :shr :rol
+                        :neg :bitnot :cast :cmp :add-off :lea-local :lea-global
+                        :lea-str :lea-fn :bswap64) :test #'eq)
+         (not (gethash dst addr-taken))
+         (not (gethash dst fp-regs))
+         (not (some (lambda (r) (gethash r fp-regs)) (collect-regs-in-list args))))))
+
+(defun apply-if-conversion-cfg (blocks regions locals)
+  "CFG If-Conversion pass: lowers small pure-ALU full/half diamonds (if (c) x=a; else x=b;)
+into branchless (:select dst cond t-val f-val) -> x86-64 cmovneq, eliminating branch mispredictions
+while preserving exact CFG semantics, Stage 1 meter/rhymes, and Stage 5 D12 attestation.
+Returns (values new-blocks new-locals)."
+  (when (< (length blocks) 3)
+    (return-from apply-if-conversion-cfg (values blocks locals)))
+  (let ((addr-taken (make-hash-table :test #'equal))
+        (fp-regs    (make-hash-table :test #'equal))
+        (extra-locals '())
+        (ic-idx 0)
+        (changed t))
+    (dolist (r regions) (setf (gethash (car r) addr-taken) t))
+    (dolist (b blocks)
+      (dolist (op (third b))
+        (let ((kind (second op))
+              (dst  (third op))
+              (args (cdddr op)))
+          (when (eq kind :lea-local)
+            (setf (gethash (first args) addr-taken) t))
+          (when (member kind '(:fadd :fsub :fmul :fdiv :fneg :fcmp :fcvt
+                               :vbroadcast-f64 :vadd-f64 :vsub-f64 :vmul-f64
+                               :vload-idx-f64 :vstore-idx-f64 :load-f80 :store-f80) :test #'eq)
+            (when (reg-operand-p dst) (setf (gethash dst fp-regs) t))
+            (dolist (r (collect-regs-in-list args)) (setf (gethash r fp-regs) t))))))
+    (labels ((sub-regs (x map)
+               (cond
+                 ((reg-operand-p x) (or (gethash x map) x))
+                 ((consp x) (cons (sub-regs (car x) map) (sub-regs (cdr x) map)))
+                 (t x)))
+             (rewrite-arm (ops suffix)
+               (let ((rmap (make-hash-table :test #'equal))
+                     (out-ops '())
+                     (order '()))
+                 (dolist (op ops)
+                   (let* ((kind (second op))
+                          (dst  (third op))
+                          (args (sub-regs (cdddr op) rmap))
+                          (fresh (format nil "%__ic_~A_~D" suffix (incf ic-idx))))
+                     (push fresh extra-locals)
+                     (unless (gethash dst rmap) (push dst order))
+                     (setf (gethash dst rmap) fresh)
+                     (push `(cfg-op ,kind ,fresh ,@args) out-ops)))
+                 (values (nreverse out-ops) rmap (nreverse order)))))
+      (loop while changed
+            do (setf changed nil)
+               (let ((blk-map (make-hash-table :test #'equal))
+                     (preds   (make-hash-table :test #'equal)))
+                 (dolist (b blocks) (setf (gethash (second b) blk-map) b))
+                 (dolist (b blocks)
+                   (let ((lbl (second b)) (term (fourth b)))
+                     (case (car term)
+                       (cfg-jmp (pushnew lbl (gethash (second term) preds) :test #'string=))
+                       (cfg-br  (pushnew lbl (gethash (third term) preds) :test #'string=)
+                                (pushnew lbl (gethash (fourth term) preds) :test #'string=)))))
+                 (block one-conv
+                   (dolist (b blocks)
+                     (let ((blbl (second b)) (bops (third b)) (bterm (fourth b)))
+                       (when (eq (car bterm) 'cfg-br)
+                         (let* ((cond-reg (second bterm))
+                                (tlbl (third bterm))
+                                (elbl (fourth bterm))
+                                (tblk (gethash tlbl blk-map))
+                                (eblk (gethash elbl blk-map)))
+                           (when (and tblk eblk
+                                      (not (string= tlbl elbl))
+                                      (not (string= tlbl blbl))
+                                      (not (string= elbl blbl))
+                                      (not (gethash cond-reg fp-regs)))
+                             (let* ((tpreds (gethash tlbl preds))
+                                    (epreds (gethash elbl preds))
+                                    (tterm  (fourth tblk))
+                                    (eterm  (fourth eblk))
+                                    (tops   (third tblk))
+                                    (eops   (third eblk))
+                                    ;; Full diamond: T -> M, E -> M
+                                    (full-p (and (= (length tpreds) 1) (string= (first tpreds) blbl)
+                                                 (= (length epreds) 1) (string= (first epreds) blbl)
+                                                 (eq (car tterm) 'cfg-jmp)
+                                                 (eq (car eterm) 'cfg-jmp)
+                                                 (string= (second tterm) (second eterm))
+                                                 (>= (length tops) 1) (<= (length tops) 4)
+                                                 (>= (length eops) 1) (<= (length eops) 4)
+                                                 (every (lambda (op) (ifconv-safe-op-p op addr-taken fp-regs)) tops)
+                                                 (every (lambda (op) (ifconv-safe-op-p op addr-taken fp-regs)) eops)))
+                                    ;; Half diamond: T -> E
+                                    (half-p (and (not full-p)
+                                                 (= (length tpreds) 1) (string= (first tpreds) blbl)
+                                                 (eq (car tterm) 'cfg-jmp)
+                                                 (string= (second tterm) elbl)
+                                                 (>= (length tops) 1) (<= (length tops) 3)
+                                                 (every (lambda (op) (ifconv-safe-op-p op addr-taken fp-regs)) tops))))
+                               (when (or full-p half-p)
+                                 (let ((mlbl (if full-p (second tterm) elbl))
+                                       (drop-lbls (if full-p (list tlbl elbl) (list tlbl)))
+                                       (ext-reads (make-hash-table :test #'equal)))
+                                   (dolist (ob blocks)
+                                     (unless (member (second ob) drop-lbls :test #'string=)
+                                       (dolist (op (third ob))
+                                         (dolist (r (collect-regs-in-list (cdddr op)))
+                                           (setf (gethash r ext-reads) t)))
+                                       (let ((ot (fourth ob)))
+                                         (when (and (member (car ot) '(cfg-br cfg-ret) :test #'eq)
+                                                    (reg-operand-p (second ot)))
+                                           (setf (gethash (second ot) ext-reads) t)))))
+                                   (multiple-value-bind (new-tops tmap tord) (rewrite-arm tops "t")
+                                     (multiple-value-bind (new-eops emap eord)
+                                         (if full-p (rewrite-arm eops "e") (values nil (make-hash-table :test #'equal) nil))
+                                       (let ((live-outs '()))
+                                         (dolist (v (append tord eord))
+                                           (when (and (not (member v live-outs :test #'string=))
+                                                      (or (not (temp-reg-p v)) (gethash v ext-reads)))
+                                             (push v live-outs)))
+                                         (setf live-outs (nreverse live-outs))
+                                         (when (and (>= (length live-outs) 1) (<= (length live-outs) 2))
+                                           (let ((sel-ops
+                                                   (mapcar (lambda (v)
+                                                             `(cfg-op :select ,v ,cond-reg
+                                                                      ,(or (gethash v tmap) v)
+                                                                      ,(or (gethash v emap) v)))
+                                                           live-outs)))
+                                             (setf blocks
+                                                   (loop for ob in blocks
+                                                         for olbl = (second ob)
+                                                         unless (member olbl drop-lbls :test #'string=)
+                                                           collect (if (string= olbl blbl)
+                                                                       `(cfg-block ,blbl
+                                                                                   ,(append bops new-tops new-eops sel-ops)
+                                                                                   (cfg-jmp ,mlbl))
+                                                                       ob)))
+                                             (setf changed t)
+                                             (return-from one-conv)))))))))))))))))
+      (values blocks (if extra-locals (append locals (nreverse extra-locals)) locals)))))
+
 (defun apply-ritornello-cfg (blocks regions locals)
   "Baroque Ritornello CFG deduplication pass (zero hot-loop overhead):
   1A. Merge alpha-equivalent duplicate non-entry full blocks into a single ritornello_N block
@@ -6756,10 +6928,16 @@ Returns (values new-blocks new-locals)."
                                        (multiple-value-bind (ch-blocks ch-locals)
                                            (apply-chord-vectorization licm-blocks regions locals)
                                          (setf locals ch-locals)
-                                         (multiple-value-bind (rit-blocks rit-locals)
-                                             (apply-ritornello-cfg ch-blocks regions locals)
-                                           (setf locals rit-locals)
-                                           rit-blocks))))
+                                         (multiple-value-bind (ic-blocks ic-locals)
+                                             (apply-if-conversion-cfg ch-blocks regions locals)
+                                           (setf locals ic-locals)
+                                           (let ((ic-opt (if (eq ic-blocks ch-blocks)
+                                                             ic-blocks
+                                                             (optimize-cfg-blocks ic-blocks regions))))
+                                             (multiple-value-bind (rit-blocks rit-locals)
+                                                 (apply-ritornello-cfg ic-opt regions locals)
+                                               (setf locals rit-locals)
+                                               rit-blocks))))))
                     for static-p = (seventh cfn)
                     collect
                     (multiple-value-bind (all-stanzas r d p)
