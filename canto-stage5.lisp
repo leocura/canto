@@ -607,6 +607,27 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
       (add-note t3-bass bar2-tick (- bar 20) 2 final-bass 84)
       (values (+ bar2-tick bar) final-voiced final-bass final-mel cadence-vg))))
 
+(defun emit-half-cadence (t1-melody t2-chords t3-bass cur-tick bar
+                          tonic prev-voiced prev-bass last-melody)
+  "Emit a 1-bar baroque half-cadence resting on Dominant (V) at loop-exit boundaries,
+preserving forward harmonic momentum toward the function's final authentic cadence.
+Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
+  (let* ((half (truncate bar 2))
+         (dom-root (mod (+ (triad-root tonic) 7) 12))
+         (dom-triad (make-triad :root dom-root :mode :major))
+         (dom-voiced (voice-triad-parsimonious dom-triad prev-voiced))
+         (dom-bass (choose-walking-bass dom-triad prev-bass 0))
+         (dom-mel (nearest-midi-pitch last-melody (triad-pitch-classes dom-triad)
+                                      :min-p 62 :max-p 79))
+         (cadence-vg (vertical-gradus (cons dom-bass (cons dom-mel dom-voiced)))))
+    (dolist (p dom-voiced)
+      (add-note t2-chords cur-tick (max 20 (- bar 20)) 1 p 54))
+    (add-note t3-bass cur-tick (max 20 (- half 15)) 2 dom-bass 78)
+    (add-note t3-bass (+ cur-tick half) (max 20 (- half 15)) 2
+              (nearest-midi-pitch dom-bass (list dom-root) :min-p 36 :max-p 48) 72)
+    (add-note t1-melody cur-tick (max 20 (- bar 25)) 0 dom-mel 82)
+    (values (+ cur-tick bar) dom-voiced dom-bass dom-mel cadence-vg)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 4. Standard MIDI File (SMF Format 1) Binary Encoder (Zero Dependencies)
 ;;; ---------------------------------------------------------------------------
@@ -792,6 +813,23 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
   (let ((d (canto.stage1:pir-stanza-meta-get stanza "depth")))
     (if d (or (parse-integer d :junk-allowed t) 0) 0)))
 
+(defun stanza-resolved-calls (stanza)
+  (let ((c (canto.stage1:pir-stanza-meta-get stanza "calls")))
+    (if c (or (parse-integer c :junk-allowed t) 0) 0)))
+
+(defun stanza-raw-role (stanza)
+  (canto.stage1:pir-stanza-meta-get stanza "role"))
+
+(defun calls-orchestration-tier (call-cnt)
+  "Classify function call-graph weight into Baroque orchestration texture:
+  0      -> :chamber    (intimate leaf kernel: Slow Strings + Cello)
+  1..2   -> :concertino (small ensemble: String Ensemble + Cello)
+  >= 3   -> :tutti      (concerto grosso dispatcher: String Ensemble + Contrabass)."
+  (cond
+    ((>= call-cnt 3) :tutti)
+    ((>= call-cnt 1) :concertino)
+    (t :chamber)))
+
 (defun fugue-voice-shift (fn-group)
   "Derive a contrapuntal transposition interval (in semitones) from a fugue voice suffix _vK."
   (let* ((pos (search "_v" fn-group :from-end t))
@@ -829,6 +867,8 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
            (cur-ts-num nil)
            (cur-ts-den nil)
            (cur-mel-prog 6)
+           (cur-chord-prog 48)
+           (cur-bass-prog 42)
            (last-melody 69)
            (prev-bass 40)
            (prev-voiced nil)
@@ -842,6 +882,13 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
            (total-ritornellos 0)
            (total-ritornello-tutti 0)
            (total-poly-notes 0)
+           (total-ostinato-bars 0)
+           (total-diminution-notes 0)
+           (total-half-cadences 0)
+           (cnt-chamber 0)
+           (cnt-concertino 0)
+           (cnt-tutti 0)
+           (has-cfg-meta-p nil)
            (poly-canon-groups (make-hash-table :test #'equal))
            (poly-fugue-groups (make-hash-table :test #'equal))
            (poly-dswp-2s-groups (make-hash-table :test #'equal))
@@ -881,7 +928,14 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                 n)
               for motif = (derive-function-motif fn-group)
               for role = (stanza-resolved-role stanza)
+              for raw-role = (stanza-raw-role stanza)
               for is-ritornello = (eq role :ritornello)
+              for is-entry = (and raw-role (string= raw-role "entry"))
+              for loop-depth = (stanza-resolved-loop-depth stanza)
+              for next-loop-depth = (if next-stanza (stanza-resolved-loop-depth next-stanza) 0)
+              for is-loop-exit = (and (not is-last-in-fn) (> loop-depth 0) (< next-loop-depth loop-depth))
+              for call-cnt = (stanza-resolved-calls stanza)
+              for orch-tier = (calls-orchestration-tier call-cnt)
               for lines = (canto.stage1::pir-stanza-lines stanza)
               for meter-kind = (stanza-meter-kind lines)
               for has-6op = (eq meter-kind :anapestic-6-8)
@@ -891,6 +945,22 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
               for want-prog = (meter-kind-program meter-kind)
               for has-seal = (and expected-seals (< s-idx (length expected-seals)))
               do (when is-ritornello (incf total-ritornellos))
+                 (when (canto.stage1:pir-stanza-meta stanza)
+                   (setf has-cfg-meta-p t)
+                   (ecase orch-tier
+                     (:chamber    (incf cnt-chamber))
+                     (:concertino (incf cnt-concertino))
+                     (:tutti      (incf cnt-tutti)))
+                   (let ((want-chord-prog (if (eq orch-tier :chamber) 49 48))
+                         (want-bass-prog  (if (eq orch-tier :tutti) 43 42)))
+                     (when (/= want-chord-prog cur-chord-prog)
+                       (push (make-midi-ev :tick cur-tick :order 1 :bytes (ev-program-change 1 want-chord-prog))
+                             (car t2-chords))
+                       (setf cur-chord-prog want-chord-prog))
+                     (when (/= want-bass-prog cur-bass-prog)
+                       (push (make-midi-ev :tick cur-tick :order 1 :bytes (ev-program-change 2 want-bass-prog))
+                             (car t3-bass))
+                       (setf cur-bass-prog want-bass-prog))))
                  (ecase meter-kind
                    (:iambic-4-4     (incf cnt-iambic))
                    (:choriambic-4-4 (incf cnt-choriamb))
@@ -964,21 +1034,30 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                            (line-euclid-n (if soft-p
                                                               (if has-6op n-ops (* n-ops 2))
                                                               euclid-n))
-                                           (line-euclid (if (and soft-p (/= line-euclid-n euclid-n))
-                                                            (euclidean-rhythm (min reg-k line-euclid-n) line-euclid-n)
-                                                            euclid)))
+                                           (eff-reg-k (min line-euclid-n (+ reg-k (min loop-depth 2))))
+                                           (line-euclid (if (or (> loop-depth 0)
+                                                                (and soft-p (/= line-euclid-n euclid-n)))
+                                                            (euclidean-rhythm eff-reg-k line-euclid-n)
+                                                            euclid))
+                                           (chord-vel (+ (case orch-tier
+                                                           (:chamber    48)
+                                                           (:concertino 54)
+                                                           (:tutti      60))
+                                                         (if is-ritornello 10 0)
+                                                         (if (and is-entry (zerop l-idx)) 4 0))))
                                       (incf (gethash (cons ts-num (ash 1 ts-den)) ts-counts 0))
                                       (ensure-time-sig ts-num ts-den)
+                                      (when (> loop-depth 0) (incf total-ostinato-bars))
                                       (when prev-voiced
                                         (incf total-vl-move
                                               (loop for a in prev-voiced for b in voiced sum (abs (- a b))))
                                         (incf vl-transitions))
-                                      ;; Track 2: Parsimonious Tonnetz String Ensemble (firmer tutti on Ritornello)
+                                      ;; Track 2: Parsimonious Tonnetz String Ensemble (textured by call-graph & role)
                                       (dolist (p voiced)
-                                        (add-note t2-chords bar-start (max 15 (- line-bar 15)) 1 p
-                                                  (if is-ritornello 64 52)))
-                                      ;; Track 3: Stepwise Walking Continuo Cello on Bjorklund E(k, n)
-                                      (let ((walk-p bar-bass))
+                                        (add-note t2-chords bar-start (max 15 (- line-bar 15)) 1 p chord-vel))
+                                      ;; Track 3: Stepwise Walking Continuo Cello / Ostinato (intensified by loop-depth)
+                                      (let ((walk-p bar-bass)
+                                            (sub-eighth (truncate eighth 2)))
                                         (loop for slot in line-euclid
                                               for e-idx from 0
                                               when (= slot 1)
@@ -990,11 +1069,28 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                                                      local-scale :min-p 36 :max-p 52)
                                                                  (next-scale-neighbor walk-p local-scale
                                                                                       :dir dir :min-p 36 :max-p 52)))))
-                                                   (add-note t3-bass (+ bar-start (* e-idx eighth))
-                                                             (- eighth 12) 2 walk-p
-                                                             (if (or (zerop e-idx) (and has-6op (= e-idx 3)))
-                                                                 (if is-ritornello 88 82)
-                                                                 68))))
+                                                   (let* ((slot-tick (+ bar-start (* e-idx eighth)))
+                                                          (strong-p (or (zerop e-idx) (and has-6op (= e-idx 3))))
+                                                          (base-bvel (+ (if strong-p
+                                                                            (if is-ritornello 88 82)
+                                                                            68)
+                                                                        (if (> loop-depth 0) 4 0))))
+                                                     (if (and (>= loop-depth 2) (>= sub-eighth 30))
+                                                         ;; Nested hot loop (depth >= 2): Baroque rhythmic diminution ostinato
+                                                         (let ((sub-dur (max 12 (- sub-eighth 6)))
+                                                               (upper-p (nearest-midi-pitch (+ walk-p 7) chord-pcs
+                                                                                            :min-p 40 :max-p 58)))
+                                                           (add-note t3-bass slot-tick sub-dur 2 walk-p base-bvel)
+                                                           (add-note t3-bass (+ slot-tick sub-eighth) sub-dur 2
+                                                                     upper-p (max 52 (- base-bvel 10)))
+                                                           (incf total-diminution-notes))
+                                                         (add-note t3-bass slot-tick
+                                                                   (if (> loop-depth 0) (- eighth 16) (- eighth 12))
+                                                                   2 walk-p base-bvel))
+                                                     ;; Tutti orchestration (calls >= 3): contrabass octave anchor on downbeat
+                                                     (when (and (eq orch-tier :tutti) (zerop e-idx))
+                                                       (add-note t3-bass slot-tick (max 20 (- eighth 14)) 2
+                                                                 (max 28 (- walk-p 12)) 66)))))
                                       ;; Track 1: Cantus Firmus (Harpsichord / Positiv Organ / Baroque Lute by meter)
                                       (loop for op in ops
                                             for b-idx from 0
@@ -1028,14 +1124,24 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                      (incf beat-samples)
                                                      (setf peak-gradus (max peak-gradus vg)))
                                                    (let* ((orn-p (and (= stress 0) (not is-pad) is-accent))
+                                                          (dim-p (and (>= loop-depth 2) (= stress 1) (not is-pad)
+                                                                      (not orn-p) (>= op-step 240)))
                                                           (base-v (if (= stress 1) 92 70))
                                                           (vel (phi-velocity base-v global-beat total-beats))
                                                           (note-tick (+ bar-start (* b-idx op-step)))
                                                           (dur (cond
-                                                                 (orn-p (max 15 (- half-step 10)))
+                                                                 ((or orn-p dim-p) (max 15 (- half-step 10)))
                                                                  (is-pad (max 20 (- op-step 6)))
                                                                  (t (max 20 (- op-step 18))))))
                                                      (add-note t1-melody note-tick dur 0 pitch vel)
+                                                     ;; Nested hot loop (depth >= 2): consonant harmonic diminution in 2nd half-beat
+                                                     (when dim-p
+                                                       (let ((dim-pitch (nearest-midi-pitch (+ pitch (if (>= mel-trend 0) 3 -3))
+                                                                                            chord-pcs :min-p 62 :max-p 83)))
+                                                         (incf total-diminution-notes)
+                                                         (add-note t1-melody (+ note-tick half-step)
+                                                                   (max 15 (- half-step 12)) 0 dim-pitch
+                                                                   (max 46 (- vel 12)))))
                                                      ;; Ritornello Baroque tutti refrain gesture: emphatic octave/unison doubling on stressed non-pad beats
                                                      (when (and is-ritornello (not is-pad) (= stress 1))
                                                        (let ((tutti-p (if (>= (- pitch 12) 55) (- pitch 12) pitch)))
@@ -1101,6 +1207,23 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                       (setf prev-voiced voiced
                                             prev-bass bar-bass)
                                       (incf cur-tick line-bar))))
+                       ;; Structural Half-Cadence (Dominant V) when exiting a loop into outer code
+                       (when (and closed-p is-loop-exit)
+                         (ensure-time-sig (if has-6op 6 4) (if has-6op 3 2))
+                         (multiple-value-bind (new-tick new-voiced new-bass new-mel cadence-vg)
+                             (emit-half-cadence t1-melody t2-chords t3-bass cur-tick stanza-bar
+                                                tonic prev-voiced prev-bass last-melody)
+                           (incf total-half-cadences)
+                           (incf stanza-gradus-sum cadence-vg)
+                           (incf stanza-gradus-cnt)
+                           (setf stanza-gradus-max (max stanza-gradus-max cadence-vg))
+                           (incf total-gradus cadence-vg)
+                           (incf beat-samples)
+                           (setf peak-gradus (max peak-gradus cadence-vg))
+                           (setf cur-tick new-tick
+                                 prev-voiced new-voiced
+                                 prev-bass new-bass
+                                 last-melody new-mel)))
                        ;; Authentic Baroque Cadence (V7 with 4-3 suspension -> I) at function boundaries
                        ;; (or whenever tampering breaks dc != 0, so the clash is always audible!)
                        (when (or is-last-in-fn (not closed-p))
@@ -1172,6 +1295,10 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                     (hash-table-count poly-dswp-2s-groups)
                     (hash-table-count poly-ps-dswp-groups)
                     total-poly-notes))
+          (when has-cfg-meta-p
+            (format t "  CFG Form       : ~D ostinato bar(s) (~D diminution notes), ~D half-cadence(s) | Texture: ~D chamber, ~D concertino, ~D tutti~%"
+                    total-ostinato-bars total-diminution-notes total-half-cadences
+                    cnt-chamber cnt-concertino cnt-tutti))
           (format t "  Meter Mode     : ~A~%"
                   (if soft-p
                       (format nil "soft (honest spliced/odd-meter, ~D pads elided, ~D empty bars skipped)"
@@ -1364,7 +1491,30 @@ sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
           (compile-pir-to-midi meta-pir "/tmp/canto_stage5_meta_test.mid" :quiet t)
         (declare (ignore _diags))
         (assert (and path (= (length seals) 3)) () "Failed to compile @meta DSWP P-IR to MIDI")
-        (format t "PASS: @meta P-IR parsing & differentiated DSWP/PS-DSWP Track-4 counterpoint verified~%"))))))
+        (format t "PASS: @meta P-IR parsing & differentiated DSWP/PS-DSWP Track-4 counterpoint verified~%")))
+    ;; Test 12: CFG-guided large-scale form (ostinato/diminution by depth, orchestration by calls, loop-exit half-cadence)
+    (let* ((form-pir (format nil "; Stanza main_entry:~%~
+; @meta fn=main depth=0 role=entry calls=4~%~
+add %a, %b, 1 | load %x, [%ptr], 0, 8 | xor %a, %a, 1 | br %x, label %rate~%~
+sub %a, %a, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | jmp label %gate~%~%~
+; Stanza main_inner_loop:~%~
+; @meta fn=main depth=2 role=loop calls=4~%~
+add %r, %r, 1 | load %y, [%ptr], 8, 8 | xor %r, %r, %y | br %y, label %cap~%~
+sub %r, %r, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | jmp label %trap~%~%~
+; Stanza main_exit:~%~
+; @meta fn=main depth=0 role=epilogue calls=4~%~
+add %k, %k, 1 | load %z, [%ptr], 8, 8 | xor %k, %k, %z | br %z, label %flow~%~
+sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
+           (out-str (with-output-to-string (*standard-output*)
+                      (multiple-value-bind (path _diags seals)
+                          (compile-pir-to-midi form-pir "/tmp/canto_stage5_form_test.mid")
+                        (declare (ignore _diags))
+                        (assert (and path (= (length seals) 3)) () "Failed to compile CFG-form P-IR")))))
+      (assert (search "CFG Form       : 2 ostinato bar(s)" out-str) () "Missing ostinato bars in CFG Form: ~A" out-str)
+      (assert (search "1 half-cadence(s)" out-str) () "Missing loop-exit half-cadence in CFG Form: ~A" out-str)
+      (assert (search "0 chamber, 0 concertino, 3 tutti" out-str) () "Missing tutti orchestration in CFG Form: ~A" out-str)
+      (assert (search "Q.E.D. (VERIFIED)" out-str) () "CFG Form test broke D12 Q.E.D. attestation")
+      (format t "PASS: CFG-guided form (depth ostinato/diminution, calls orchestration, loop-exit half-cadence) verified~%")))))
 
 (defun main ()
   (let ((input-file nil) (output-file "canto-proof.mid") (pir-mode nil)

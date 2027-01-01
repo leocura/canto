@@ -1299,6 +1299,7 @@ EOF
     DS_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/auto_dswp_test.s.pir" -o "$TMP_DIR/auto_dswp_s5.mid" 2>&1)"
     echo "$DS_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Auto-DSWP Stage 5 Q.E.D. failed"; exit 1; }
     echo "$DS_S5" | grep -q "1 2-stage DSWP, 1 PS-DSWP voice(s)" || { echo "FAIL: Auto-DSWP Stage 5 polyphony metadata missing ($DS_S5)"; exit 1; }
+    echo "$DS_S5" | grep -q "CFG Form       : .*ostinato bar(s).*Texture:" || { echo "FAIL: Auto-DSWP Stage 5 CFG Form metadata missing ($DS_S5)"; exit 1; }
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_strict" >/dev/null 2>&1
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_soft" >/dev/null 2>&1
     gcc -O2 "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_gcc"
