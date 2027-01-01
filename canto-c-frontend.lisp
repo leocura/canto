@@ -605,7 +605,8 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
           (:while
            (push `(canto.mini::mini-while
                    ,(lower-c-expr (second st) env-stack cstate)
-                   ,(lower-c-stmts (third st) env-stack used-names cstate))
+                   ,(lower-c-stmts (third st) env-stack used-names cstate)
+                   ,@(when (fourth st) (list (fourth st))))
                  out))
           (:do-while
            (push `(canto.mini::mini-do-while
@@ -636,9 +637,12 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
                        (push s init-out))))
                (let ((mcond (when (third st) (lower-c-expr (third st) env-stack cstate)))
                      (mstep (lower-c-stmts (fourth st) env-stack used-names cstate))
-                     (mbody (lower-c-stmts (fifth st) env-stack used-names cstate)))
+                     (mbody (lower-c-stmts (fifth st) env-stack used-names cstate))
+                     (mhint (sixth st)))
                  (pop env-stack)
-                 (push `(canto.mini::mini-for ,(nreverse init-out) ,mcond ,mstep ,mbody) out)))))
+                 (push `(canto.mini::mini-for ,(nreverse init-out) ,mcond ,mstep ,mbody
+                                              ,@(when mhint (list mhint)))
+                       out)))))
           (:switch
            (push `(canto.mini::mini-switch
                    ,(lower-c-expr (second st) env-stack cstate)

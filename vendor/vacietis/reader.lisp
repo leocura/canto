@@ -379,6 +379,15 @@
                   (q2 (when q1 (position #\" rest :start (1+ q1)))))
              (when (and q1 q2)
                (setf *c-file* (subseq rest (1+ q1) q2)))))
+          ((string= dir "pragma")
+           (let* ((pstr (string-trim '(#\Space #\Tab #\Return) rest))
+                  (sp2  (position-if (lambda (c) (member c '(#\Space #\Tab))) pstr))
+                  (p1   (if sp2 (subseq pstr 0 sp2) pstr))
+                  (p2   (if sp2 (string-trim '(#\Space #\Tab) (subseq pstr sp2)) "")))
+             (when (and (string-equal p1 "canto")
+                        (string-equal p2 "chord"))
+               (return-from read-c-macro
+                 (make-ctok :kind :canto-pragma :val :chord :line *line-number*)))))
           ((digit-char-p (char dir 0))
            (let ((n (parse-integer dir :junk-allowed t)))
              (when n (setf *line-number* n)))
@@ -403,7 +412,8 @@
            ;; Line continuation outside string
            (when (eql (c-peek-char) #\Newline) (c-read-char)))
           ((char= ch #\#)
-           (read-c-macro))
+           (let ((ptok (read-c-macro)))
+             (when (ctok-p ptok) (push ptok raw-toks))))
           ((and (char= ch #\/) (skip-c-comment)) nil)
           ;; Wide char/string prefix L"..." or L'...'
           ((and (char= ch #\L) (eql (c-peek-char) #\"))
@@ -1742,6 +1752,12 @@ Returns remaining ITEMS."
 
 (defun parse-statement (cp)
   (cond
+    ((and (not (cp-eof-p cp)) (eq (ctok-kind (cp-peek cp)) :canto-pragma))
+     (let* ((pval (ctok-val (cp-next cp)))
+            (st   (parse-statement cp)))
+       (if (and (consp st) (member (car st) '(:while :for) :test #'eq))
+           (append st (list pval))
+           st)))
     ((cp-eat-op cp ";") nil)
     ((cp-eat-op cp "{")
      `(:block ,(parse-block-stmts cp)))

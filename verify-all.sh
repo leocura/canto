@@ -790,6 +790,48 @@ int main(void) {
 EOF
     bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/c11_gnu_f80_conformance.c" -o "$TMP_DIR/c11_gnu_f80_conformance" >/dev/null 2>&1
     "$TMP_DIR/c11_gnu_f80_conformance"
+
+    cat << 'EOF' > "$TMP_DIR/phase_a_chords.c"
+#include <stdio.h>
+#include <stdint.h>
+
+static void daxpy_chord(double *C, double *B, double aik, int32_t i, int32_t k, int32_t n) {
+    int32_t j = 0;
+    #pragma canto chord
+    while (j < n) {
+        C[i * n + j] = C[i * n + j] + aik * B[k * n + j];
+        j = j + 1;
+    }
+}
+
+static void vsub_for(double *out, double *a, double *b, int32_t n) {
+    #pragma canto chord
+    for (int32_t j = 0; j < n; j = j + 1) {
+        out[j] = a[j] - b[j];
+    }
+}
+
+int main(void) {
+    double C[7] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0};
+    double B[7] = {0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5};
+    double out[7] = {0};
+    daxpy_chord(C, B, 2.0, 0, 0, 7);
+    vsub_for(out, C, B, 7);
+    double s1 = 0.0, s2 = 0.0;
+    for (int i = 0; i < 7; i++) { s1 += C[i]; s2 += out[i]; }
+    if (s1 != 77.0 || s2 != 52.5) return 1;
+    printf("PASS: Phase A SIMD Chords (#pragma canto chord while/for + odd epilogue, s1=%.1f s2=%.1f)\n", s1, s2);
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft --midi=omit -S "$TMP_DIR/phase_a_chords.c" -o "$TMP_DIR/phase_a_chords.s" >/dev/null 2>&1
+    grep -q "unpcklpd" "$TMP_DIR/phase_a_chords.s" && grep -q "movupd" "$TMP_DIR/phase_a_chords.s" && \
+    grep -q "mulpd" "$TMP_DIR/phase_a_chords.s" && grep -q "addpd" "$TMP_DIR/phase_a_chords.s" && \
+    grep -q "subpd" "$TMP_DIR/phase_a_chords.s" || { echo "FAIL: Phase A chord SSE2 instructions missing"; exit 1; }
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/phase_a_chords.c" -o "$TMP_DIR/phase_a_chords_strict" >/dev/null 2>&1
+    "$TMP_DIR/phase_a_chords_strict"
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/phase_a_chords.c" -o "$TMP_DIR/phase_a_chords_soft" >/dev/null 2>&1
+    "$TMP_DIR/phase_a_chords_soft" >/dev/null
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

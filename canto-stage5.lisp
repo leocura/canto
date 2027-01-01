@@ -738,6 +738,10 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                       (format nil "~D/~D=~D" (caar entry) (cdar entry) (cdr entry)))
                     pairs))))
 
+(defun pir-op-is-chord-p (mnem)
+  "Return T if P-IR opcode MNEM is a 2-wide SIMD chord (double-stop) instruction."
+  (member mnem '("vmov" "vadd" "vsub" "vmul" "vload" "vstore") :test #'string=))
+
 (defun compile-pir-to-midi (pir-text output-path &key (bpm 108) (allow-slant-coercion nil) (expected-seals nil) (isa :fixed32) (meter-mode :strict) (quiet nil))
   (multiple-value-bind (ok diags)
       (canto.stage1:verify-pir pir-text :allow-slant-coercion allow-slant-coercion :isa isa)
@@ -773,6 +777,7 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
            (total-vl-move 0)
            (vl-transitions 0)
            (total-ornaments 0)
+           (total-chords 0)
            (total-mel-beats 0)
            (cnt-iambic 0)
            (cnt-choriamb 0)
@@ -957,6 +962,13 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                                  (is-pad (max 20 (- op-step 6)))
                                                                  (t (max 20 (- op-step 18))))))
                                                      (add-note t1-melody note-tick dur 0 pitch vel)
+                                                     ;; Intra-core SIMD Chord: voice 2-wide packed ops as Baroque double stops
+                                                     (when (and (not is-pad) (pir-op-is-chord-p mnem))
+                                                       (let ((ds-pitch (nearest-midi-pitch (- pitch 4) chord-pcs
+                                                                                           :min-p 55 :max-p (max 55 (- pitch 3)))))
+                                                         (when (/= ds-pitch pitch)
+                                                           (incf total-chords)
+                                                           (add-note t1-melody note-tick dur 0 ds-pitch (max 42 (- vel 12))))))
                                                      (when orn-p
                                                        (incf total-ornaments)
                                                        (emit-nonoverlapping-ornament
@@ -1006,11 +1018,14 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
           (push (make-midi-ev :tick 0 :order 1 :bytes (meta-time-sig-4-4)) (car t0-meta)))
         (setf all-seals (nreverse all-seals))
         (unless quiet
-          (format t "  Overall Gradus : ~,2F mean / ~D peak (pure triad = 9.00) | Avg VL L1: ~,2F st | Ornaments: ~,1F%~%"
+          (format t "  Overall Gradus : ~,2F mean / ~D peak (pure triad = 9.00) | Avg VL L1: ~,2F st | Ornaments: ~,1F%~A~%"
                   (if (> beat-samples 0) (/ total-gradus beat-samples) 0.0)
                   peak-gradus
                   (if (> vl-transitions 0) (/ total-vl-move vl-transitions) 0.0)
-                  (if (> total-mel-beats 0) (* 100.0 (/ total-ornaments total-mel-beats)) 0.0))
+                  (if (> total-mel-beats 0) (* 100.0 (/ total-ornaments total-mel-beats)) 0.0)
+                  (if (> total-chords 0)
+                      (format nil " | Chords: ~D (SSE2 double stops)" total-chords)
+                      ""))
           (format t "  Meter Mode     : ~A~%"
                   (if soft-p
                       (format nil "soft (honest spliced/odd-meter, ~D pads elided, ~D empty bars skipped)"
