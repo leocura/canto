@@ -88,6 +88,14 @@
     (dolist (sfn (second sched-ast))
       (dolist (stz (sixth sfn))
         (format out "; Stanza ~A:~%" (second stz))
+        (let ((meta (and *last-stanza-meta* (gethash (second stz) *last-stanza-meta*))))
+          (when meta
+            (format out "; @meta fn=~A depth=~D role=~A calls=~D~@[ poly=~A~]~%"
+                    (getf meta :fn)
+                    (or (getf meta :depth) 0)
+                    (or (getf meta :role) "body")
+                    (or (getf meta :calls) 0)
+                    (getf meta :poly))))
         (dolist (ln (third stz))
           (let ((ops (cddr ln)))
             (format out "  ~{~A~^ | ~}~%" (mapcar #'format-pir-op ops))))

@@ -918,7 +918,7 @@ EOF
     fi
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/phase_b_polyphony.c" -o "$TMP_DIR/phase_b_polyphony.s" >/dev/null 2>&1
     PB_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/phase_b_polyphony.s.pir" -o "$TMP_DIR/phase_b_polyphony_s5.mid" 2>&1)"
-    echo "$PB_S5" | grep -q "Polyphony      : 1 canon voice(s), 3 fugue voice(s)" || { echo "FAIL: Phase B Stage 5 polyphony metadata missing"; exit 1; }
+    echo "$PB_S5" | grep -q "Polyphony      : 1 canon, 3 fugue, 0 2-stage DSWP, 0 PS-DSWP voice(s)" || { echo "FAIL: Phase B Stage 5 polyphony metadata missing"; exit 1; }
     echo "$PB_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Phase B Stage 5 Q.E.D. failed"; exit 1; }
     # Verify non-polyphony binary does NOT pull in __canto_canon_run
     if nm -u "$TMP_DIR/phase_a_chords_soft" 2>/dev/null | grep -q "__canto_canon_run"; then
@@ -1287,16 +1287,18 @@ int main(void) {
 }
 EOF
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_test.s" >/dev/null 2>&1
-    grep -q "^__canto_dswp_dswp_ps_list_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected auto-DSWP Producer for dswp_ps_list"; exit 1; }
-    grep -q "^__canto_dswp_dswp_ps_list_.*_v1:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected auto-DSWP Consumer for dswp_ps_list"; exit 1; }
-    grep -q "^__canto_dswp_dswp_2stage_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected auto-DSWP Producer for dswp_2stage"; exit 1; }
-    if grep -q "^__canto_dswp_guard_" "$TMP_DIR/auto_dswp_test.s"; then
+    grep -q "^__canto_dswp_ps_dswp_ps_list_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected PS-DSWP Producer for dswp_ps_list"; exit 1; }
+    grep -q "^__canto_dswp_ps_dswp_ps_list_.*_v1:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected PS-DSWP Consumer for dswp_ps_list"; exit 1; }
+    grep -q "^__canto_dswp_2s_dswp_2stage_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected 2-stage DSWP Producer for dswp_2stage"; exit 1; }
+    grep -q "; @meta .*poly=ps-dswp-cons" "$TMP_DIR/auto_dswp_test.s.pir" || { echo "FAIL: Missing @meta poly=ps-dswp-cons in P-IR"; exit 1; }
+    grep -q "; @meta .*poly=dswp-2stage-cons" "$TMP_DIR/auto_dswp_test.s.pir" || { echo "FAIL: Missing @meta poly=dswp-2stage-cons in P-IR"; exit 1; }
+    if grep -q "^__canto_dswp_.*guard_" "$TMP_DIR/auto_dswp_test.s"; then
         echo "FAIL: Guarded cyclic/read-acc loop must NOT be DSWP-split" >&2
         exit 1
     fi
     DS_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/auto_dswp_test.s.pir" -o "$TMP_DIR/auto_dswp_s5.mid" 2>&1)"
     echo "$DS_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Auto-DSWP Stage 5 Q.E.D. failed"; exit 1; }
-    echo "$DS_S5" | grep -q "4 fugue voice(s)" || { echo "FAIL: Auto-DSWP Stage 5 polyphony metadata missing"; exit 1; }
+    echo "$DS_S5" | grep -q "1 2-stage DSWP, 1 PS-DSWP voice(s)" || { echo "FAIL: Auto-DSWP Stage 5 polyphony metadata missing ($DS_S5)"; exit 1; }
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_strict" >/dev/null 2>&1
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_soft" >/dev/null 2>&1
     gcc -O2 "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_gcc"

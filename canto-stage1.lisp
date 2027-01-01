@@ -11,6 +11,8 @@
   (:export #:verify-pir
            #:verify-stanza
            #:parse-pir
+           #:pir-stanza-meta
+           #:pir-stanza-meta-get
            #:load-rhyme-dict-json
            #:*rhyme-dict*
            #:*valid-meters*
@@ -181,7 +183,31 @@
 
 (defstruct pir-op     opcode raw tokens)
 (defstruct pir-line   line-no ops terminal-token)
-(defstruct pir-stanza name start-line lines)
+(defstruct pir-stanza name start-line lines (meta nil))
+
+(defun parse-pir-meta-line (raw-line)
+  "Parse a '; @meta k1=v1 k2=v2 ...' comment line into an alist of (key . val) strings, or NIL."
+  (let ((trimmed (trim-ws raw-line)))
+    (when (and (>= (length trimmed) 7)
+               (char= (char trimmed 0) #\;))
+      (let ((rest (trim-ws (subseq trimmed 1))))
+        (when (and (>= (length rest) 6)
+                   (string-equal (subseq rest 0 5) "@meta")
+                   (member (char rest 5) '(#\Space #\Tab)))
+          (let ((pairs '()))
+            (dolist (tok (remove-if (lambda (s) (zerop (length s)))
+                                    (mapcar #'trim-ws (split-char (subseq rest 6) #\Space))))
+              (let ((eqpos (position #\= tok)))
+                (when (and eqpos (> eqpos 0) (< (1+ eqpos) (length tok)))
+                  (push (cons (string-downcase (subseq tok 0 eqpos))
+                              (subseq tok (1+ eqpos)))
+                        pairs))))
+            (nreverse pairs)))))))
+
+(defun pir-stanza-meta-get (stanza key &optional default)
+  "Look up KEY (case-insensitive string) in STANZA's @meta alist, returning DEFAULT if absent."
+  (let ((pair (assoc (string-downcase key) (pir-stanza-meta stanza) :test #'string=)))
+    (if pair (cdr pair) default)))
 
 (defun tokenize-op (op-str)
   "Split an instruction into whitespace/comma-separated tokens."
@@ -233,6 +259,7 @@ headerless blocks split on blank lines."
         (cur-name nil)
         (cur-start nil)
         (cur-lines '())
+        (cur-meta '())
         (stanza-idx 0))
     (labels ((flush-stanza ()
                (when cur-lines
@@ -240,17 +267,21 @@ headerless blocks split on blank lines."
                  (push (make-pir-stanza
                         :name (or cur-name (format nil "Stanza_~D" stanza-idx))
                         :start-line cur-start
-                        :lines (nreverse cur-lines))
+                        :lines (nreverse cur-lines)
+                        :meta (nreverse cur-meta))
                        stanzas)
-                 (setf cur-name nil cur-start nil cur-lines '()))))
+                 (setf cur-name nil cur-start nil cur-lines '() cur-meta '()))))
       (loop for raw-line in (split-char text #\Newline)
             for line-no from 1
             for maybe-name = (extract-stanza-name raw-line)
+            for maybe-meta = (unless maybe-name (parse-pir-meta-line raw-line))
             for code = (strip-comment raw-line)
             do (cond
                  (maybe-name
                   (flush-stanza)
                   (setf cur-name maybe-name cur-start line-no))
+                 (maybe-meta
+                  (dolist (kv maybe-meta) (push kv cur-meta)))
                  ((zerop (length code))
                   (when (and (null cur-name) (zerop (length (trim-ws raw-line))))
                     (flush-stanza)))

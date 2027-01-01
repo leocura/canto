@@ -862,6 +862,44 @@ Returns (values idom-ht dom-children-ht) keyed by block label."
             (return nil))
           (setf cur parent))))))
 
+(defun compute-cfg-loop-depths (blocks)
+  "Compute natural-loop nesting depth for every block in BLOCKS using dominators.
+Returns a hash-table mapping block-label -> non-negative integer depth."
+  (let ((depths (make-hash-table :test #'equal)))
+    (dolist (b blocks) (setf (gethash (second b) depths) 0))
+    (when (< (length blocks) 2)
+      (return-from compute-cfg-loop-depths depths))
+    (let ((preds (make-hash-table :test #'equal)))
+      (dolist (b blocks)
+        (let ((lbl (second b)) (term (fourth b)))
+          (case (car term)
+            (cfg-jmp (pushnew lbl (gethash (second term) preds) :test #'string=))
+            (cfg-br  (pushnew lbl (gethash (third term) preds) :test #'string=)
+                     (pushnew lbl (gethash (fourth term) preds) :test #'string=)))))
+      (multiple-value-bind (idom dom-children) (compute-cfg-dominators blocks)
+        (declare (ignore dom-children))
+        (dolist (b blocks)
+          (let* ((h-lbl (second b))
+                 (back-preds (remove-if-not (lambda (pl) (cfg-dominates-p idom h-lbl pl))
+                                            (gethash h-lbl preds))))
+            (when back-preds
+              (let ((body (make-hash-table :test #'equal))
+                    (q (copy-list back-preds)))
+                (setf (gethash h-lbl body) t)
+                (dolist (p back-preds) (setf (gethash p body) t))
+                (loop while q
+                      do (let ((cur (pop q)))
+                           (unless (string= cur h-lbl)
+                             (dolist (pr (gethash cur preds))
+                               (unless (gethash pr body)
+                                 (setf (gethash pr body) t)
+                                 (push pr q))))))
+                (maphash (lambda (bl v)
+                           (declare (ignore v))
+                           (incf (gethash bl depths 0)))
+                         body)))))))
+    depths))
+
 (defun dominator-gvn-cfg (blocks regions &optional params)
   "Wave 6A MiniCFG pass: dominator-tree scoped value numbering, constant/copy propagation,
 ubound bit-width propagation, nested :add-off folding, and constant-branch folding

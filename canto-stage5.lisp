@@ -746,13 +746,51 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
   "Return T if P-IR opcode MNEM is a 2-wide SIMD chord (double-stop) instruction."
   (member mnem '("vmov" "vadd" "vsub" "vmul" "vload" "vstore") :test #'string=))
 
+(defun meta-poly-kind (poly-str)
+  "Map @meta poly=... tag string to a Stage 5 polyphony keyword."
+  (when (and (stringp poly-str) (> (length poly-str) 0))
+    (cond
+      ((string= poly-str "canon")            :canon)
+      ((string= poly-str "fugue")            :fugue)
+      ((string= poly-str "dswp-prod")        :dswp-prod)
+      ((string= poly-str "dswp-2stage-cons") :dswp-2stage-cons)
+      ((string= poly-str "ps-dswp-cons")     :ps-dswp-cons)
+      (t nil))))
+
 (defun fn-group-polyphony-kind (fn-group)
-  "Return :CANON or :FUGUE if FN-GROUP is an outlined multi-core polyphony worker, else NIL."
+  "Return polyphony keyword if FN-GROUP is an outlined multi-core worker, else NIL."
   (cond
     ((and (>= (length fn-group) 14) (string= (subseq fn-group 0 14) "__canto_canon_")) :canon)
     ((and (>= (length fn-group) 14) (string= (subseq fn-group 0 14) "__canto_fugue_")) :fugue)
+    ((and (>= (length fn-group) 16) (string= (subseq fn-group 0 16) "__canto_dswp_ps_"))
+     (if (and (>= (length fn-group) 3) (string= (subseq fn-group (- (length fn-group) 3)) "_v0"))
+         :dswp-prod :ps-dswp-cons))
+    ((and (>= (length fn-group) 16) (string= (subseq fn-group 0 16) "__canto_dswp_2s_"))
+     (if (and (>= (length fn-group) 3) (string= (subseq fn-group (- (length fn-group) 3)) "_v0"))
+         :dswp-prod :dswp-2stage-cons))
     ((and (>= (length fn-group) 13) (string= (subseq fn-group 0 13) "__canto_dswp_")) :fugue)
     (t nil)))
+
+(defun stanza-resolved-fn-group (stanza)
+  (or (canto.stage1:pir-stanza-meta-get stanza "fn")
+      (stanza-function-group (canto.stage1::pir-stanza-name stanza))))
+
+(defun stanza-resolved-poly-kind (stanza fn-group)
+  (or (meta-poly-kind (canto.stage1:pir-stanza-meta-get stanza "poly"))
+      (fn-group-polyphony-kind fn-group)))
+
+(defun stanza-resolved-role (stanza)
+  (let ((mr (canto.stage1:pir-stanza-meta-get stanza "role")))
+    (cond
+      ((and mr (string= mr "ritornello")) :ritornello)
+      ((and mr (string= mr "loop"))       :retrograde)
+      ((and mr (string= mr "branch"))     :inverted)
+      ((and mr (string= mr "epilogue"))   :prime)
+      (t (stanza-role-kind (canto.stage1::pir-stanza-name stanza))))))
+
+(defun stanza-resolved-loop-depth (stanza)
+  (let ((d (canto.stage1:pir-stanza-meta-get stanza "depth")))
+    (if d (or (parse-integer d :junk-allowed t) 0) 0)))
 
 (defun fugue-voice-shift (fn-group)
   "Derive a contrapuntal transposition interval (in semitones) from a fugue voice suffix _vK."
@@ -806,6 +844,8 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
            (total-poly-notes 0)
            (poly-canon-groups (make-hash-table :test #'equal))
            (poly-fugue-groups (make-hash-table :test #'equal))
+           (poly-dswp-2s-groups (make-hash-table :test #'equal))
+           (poly-ps-dswp-groups (make-hash-table :test #'equal))
            (total-mel-beats 0)
            (cnt-iambic 0)
            (cnt-choriamb 0)
@@ -832,15 +872,15 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
               for next-stanza = (cadr rest-stz)
               for s-idx from 0
               for sname = (canto.stage1::pir-stanza-name stanza)
-              for fn-group = (stanza-function-group sname)
-              for poly-kind = (fn-group-polyphony-kind fn-group)
-              for next-fn-group = (when next-stanza (stanza-function-group (canto.stage1::pir-stanza-name next-stanza)))
+              for fn-group = (stanza-resolved-fn-group stanza)
+              for poly-kind = (stanza-resolved-poly-kind stanza fn-group)
+              for next-fn-group = (when next-stanza (stanza-resolved-fn-group next-stanza))
               for is-last-in-fn = (or (null next-stanza) (not (string= fn-group next-fn-group)))
               for fn-offset = (let ((n (gethash fn-group fn-stanza-idx 0)))
                                 (setf (gethash fn-group fn-stanza-idx) (1+ n))
                                 n)
               for motif = (derive-function-motif fn-group)
-              for role = (stanza-role-kind sname)
+              for role = (stanza-resolved-role stanza)
               for is-ritornello = (eq role :ritornello)
               for lines = (canto.stage1::pir-stanza-lines stanza)
               for meter-kind = (stanza-meter-kind lines)
@@ -1010,18 +1050,49 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                            (add-note t1-melody note-tick dur 0 ds-pitch (max 42 (- vel 12))))))
                                                      ;; Multi-core Polyphony: staggered contrapuntal Answer on Track 4 (Ch 3)
                                                      (when (and poly-kind (not is-pad))
-                                                       (if (eq poly-kind :canon)
-                                                           (setf (gethash fn-group poly-canon-groups) t)
-                                                           (setf (gethash fn-group poly-fugue-groups) t))
-                                                       (let* ((shift (if (eq poly-kind :canon) 7 (fugue-voice-shift fn-group)))
-                                                              (delay (if (eq poly-kind :canon)
-                                                                         line-bar
-                                                                         (truncate line-bar 2)))
-                                                              (ans-pitch (nearest-midi-pitch (+ pitch shift) local-scale
-                                                                                             :min-p 60 :max-p 86)))
-                                                         (incf total-poly-notes)
-                                                         (add-note t4-poly (+ note-tick delay) dur 3 ans-pitch
-                                                                   (max 46 (- vel 10)))))
+                                                       (case poly-kind
+                                                         (:canon
+                                                          (setf (gethash fn-group poly-canon-groups) t)
+                                                          (let ((ans-pitch (nearest-midi-pitch (+ pitch 7) local-scale
+                                                                                               :min-p 60 :max-p 86)))
+                                                            (incf total-poly-notes)
+                                                            (add-note t4-poly (+ note-tick line-bar) dur 3 ans-pitch
+                                                                      (max 46 (- vel 10)))))
+                                                         (:fugue
+                                                          (setf (gethash fn-group poly-fugue-groups) t)
+                                                          (let ((ans-pitch (nearest-midi-pitch (+ pitch (fugue-voice-shift fn-group)) local-scale
+                                                                                               :min-p 60 :max-p 86)))
+                                                            (incf total-poly-notes)
+                                                            (add-note t4-poly (+ note-tick (truncate line-bar 2)) dur 3 ans-pitch
+                                                                      (max 46 (- vel 10)))))
+                                                         (:dswp-prod
+                                                          ;; Producer cantus firmus: subtle batch-push cue on beat 0 of each bar
+                                                          (when (zerop b-idx)
+                                                            (let ((cue-pitch (nearest-midi-pitch (+ 60 (triad-root chord)) chord-pcs
+                                                                                                 :min-p 55 :max-p 72)))
+                                                              (incf total-poly-notes)
+                                                              (add-note t4-poly note-tick (max 20 (- half-step 8)) 3 cue-pitch 56))))
+                                                         (:dswp-2stage-cons
+                                                          ;; 2-stage FIFO DSWP: 1-bar staggered canon duet in contrary/5th imitation
+                                                          (setf (gethash fn-group poly-dswp-2s-groups) t)
+                                                          (let* ((shift (if (> mel-trend 0) -5 7))
+                                                                 (ans-pitch (nearest-midi-pitch (+ pitch shift) local-scale
+                                                                                                :min-p 60 :max-p 86)))
+                                                            (incf total-poly-notes)
+                                                            (add-note t4-poly (+ note-tick line-bar) dur 3 ans-pitch
+                                                                      (max 48 (- vel 8)))))
+                                                         (:ps-dswp-cons
+                                                          ;; PS-DSWP multi-core consumer: 2-voice parallel stretto / tutti choir
+                                                          (setf (gethash fn-group poly-ps-dswp-groups) t)
+                                                          (let ((v1-pitch (nearest-midi-pitch (+ pitch 7) local-scale
+                                                                                              :min-p 60 :max-p 86))
+                                                                (v2-pitch (nearest-midi-pitch (+ pitch 12) chord-pcs
+                                                                                              :min-p 64 :max-p 88)))
+                                                            (incf total-poly-notes 2)
+                                                            (add-note t4-poly (+ note-tick (truncate beat 2)) dur 3 v1-pitch
+                                                                      (max 50 (- vel 8)))
+                                                            (add-note t4-poly (+ note-tick beat) dur 3 v2-pitch
+                                                                      (max 46 (- vel 12)))))))
                                                      (when orn-p
                                                        (incf total-ornaments)
                                                        (emit-nonoverlapping-ornament
@@ -1049,7 +1120,12 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                                   :min-p 64 :max-p 84)))
                                (add-note t4-poly (+ cur-tick (truncate stanza-bar 2))
                                          (max 30 (- (truncate stanza-bar 2) 15))
-                                         3 cad-pitch 74)))
+                                         3 cad-pitch 74)
+                               ;; PS-DSWP associative reduction convergence: double closing tonic at the octave
+                               (when (eq poly-kind :ps-dswp-cons)
+                                 (add-note t4-poly (+ cur-tick (truncate stanza-bar 2))
+                                           (max 30 (- (truncate stanza-bar 2) 15))
+                                           3 (max 60 (- cad-pitch 12)) 70))))
                            (setf cur-tick new-tick
                                  prev-voiced new-voiced
                                  prev-bass new-bass
@@ -1090,9 +1166,11 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
             (format t "  Ritornello     : ~D refrain stanza(s) in home key (~D tutti accents)~%"
                     total-ritornellos total-ritornello-tutti))
           (when (> total-poly-notes 0)
-            (format t "  Polyphony      : ~D canon voice(s), ~D fugue voice(s) (~D contrapuntal Track-4 notes)~%"
+            (format t "  Polyphony      : ~D canon, ~D fugue, ~D 2-stage DSWP, ~D PS-DSWP voice(s) (~D contrapuntal Track-4 notes)~%"
                     (hash-table-count poly-canon-groups)
                     (hash-table-count poly-fugue-groups)
+                    (hash-table-count poly-dswp-2s-groups)
+                    (hash-table-count poly-ps-dswp-groups)
                     total-poly-notes))
           (format t "  Meter Mode     : ~A~%"
                   (if soft-p
@@ -1262,7 +1340,31 @@ add %r, %r, 1 | fadd %f, %g, %h | sub %r, %r, 1 | ret %gate~%")))))
                 (build-stanza-chords (first (second mut)) nil :expected-seal clean-seal)
               (declare (ignore _c2 _w2 _t2 _f2 _s2))
               (assert (not ok2) () "Expected ~A tamper to break D12 seal" (first mut))))
-          (format t "PASS: Semantic tamper canary (cmp pred, cmov false-arm, load offset) broke D12 seal (dc != 0)~%"))))))
+          (format t "PASS: Semantic tamper canary (cmp pred, cmov false-arm, load offset) broke D12 seal (dc != 0)~%")))
+    ;; Test 11: @meta P-IR parsing & differentiated DSWP (2-stage duet vs PS-DSWP choir)
+    (let* ((meta-pir (format nil "; Stanza __canto_dswp_ps_work_1_v0_L0:~%~
+; @meta fn=__canto_dswp_ps_work_1_v0 depth=1 role=loop calls=0 poly=dswp-prod~%~
+add %a, %b, 1 | load %x, [%ptr], 0, 8 | xor %a, %a, 1 | br %x, label %rate~%~
+sub %a, %a, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | jmp label %gate~%~%~
+; Stanza __canto_dswp_ps_work_1_v1_L1:~%~
+; @meta fn=__canto_dswp_ps_work_1_v1 depth=2 role=loop calls=0 poly=ps-dswp-cons~%~
+add %r, %r, 1 | load %y, [%ptr], 8, 8 | xor %r, %r, %y | br %y, label %cap~%~
+sub %r, %r, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %trap~%~%~
+; Stanza __canto_dswp_2s_seq_2_v1_L2:~%~
+; @meta fn=__canto_dswp_2s_seq_2_v1 depth=1 role=loop calls=0 poly=dswp-2stage-cons~%~
+add %k, %k, 1 | load %z, [%ptr], 8, 8 | xor %k, %k, %z | br %z, label %flow~%~
+sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
+           (parsed (canto.stage1:parse-pir meta-pir)))
+      (assert (= (length parsed) 3))
+      (assert (= (stanza-resolved-loop-depth (second parsed)) 2))
+      (assert (eq (stanza-resolved-poly-kind (first parsed) (stanza-resolved-fn-group (first parsed))) :dswp-prod))
+      (assert (eq (stanza-resolved-poly-kind (second parsed) (stanza-resolved-fn-group (second parsed))) :ps-dswp-cons))
+      (assert (eq (stanza-resolved-poly-kind (third parsed) (stanza-resolved-fn-group (third parsed))) :dswp-2stage-cons))
+      (multiple-value-bind (path _diags seals)
+          (compile-pir-to-midi meta-pir "/tmp/canto_stage5_meta_test.mid" :quiet t)
+        (declare (ignore _diags))
+        (assert (and path (= (length seals) 3)) () "Failed to compile @meta DSWP P-IR to MIDI")
+        (format t "PASS: @meta P-IR parsing & differentiated DSWP/PS-DSWP Track-4 counterpoint verified~%"))))))
 
 (defun main ()
   (let ((input-file nil) (output-file "canto-proof.mid") (pir-mode nil)

@@ -73,6 +73,7 @@
 
 (defparameter *last-sched-stats* nil)
 (defparameter *last-mod-env* nil)
+(defparameter *last-stanza-meta* nil)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (let ((base (or *load-truename* *default-pathname-defaults*)))
