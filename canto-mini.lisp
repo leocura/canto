@@ -1124,10 +1124,17 @@ Returns (values real-count total-pads total-ops)."
               (setf best-prefix '(0 0 1 0 0)))))
         best-prefix))))
 
-(defun schedule-block-to-stanzas (fn-name block-label ops term stanza-counter-cell)
+(defun ritornello-block-label-p (blk-label)
+  "Return T if BLK-LABEL is a Ritornello refrain block (deduplicated tail or shared epilogue)."
+  (and (stringp blk-label)
+       (not (null (search "ritornello" blk-label :test #'char-equal)))))
+
+(defun schedule-block-to-stanzas (fn-name block-label ops term stanza-counter-cell &key pinned-quartet-idx)
   "Adaptive multi-meter DAG scheduler: packs OPS + TERM into Stage-1-verified
 4/4 Iambic (0 1 0 1), 4/4 Choriambic (1 0 0 1), or 6/8 Anapestic (0 0 1 0 0 1)
-stanzas (couplets <= 48B or quatrains <= 64B) with exact AABB/AA CMU rhymes."
+stanzas (couplets <= 48B or quatrains <= 64B) with exact AABB/AA CMU rhymes.
+When PINNED-QUARTET-IDX is non-nil (Ritornello refrain), pins the stanza's
+end-rhyme quartet to the function's home refrain rhyme."
   (let ((pending (copy-list ops))
         (stanzas '())
         (cur-lines '())
@@ -1138,8 +1145,11 @@ stanzas (couplets <= 48B or quatrains <= 64B) with exact AABB/AA CMU rhymes."
         (pad-count 0))
     (labels ((ensure-quartet ()
                (unless cur-quartet
-                 (setf cur-quartet (select-mini-quartet (car stanza-counter-cell)))
-                 (incf (car stanza-counter-cell))))
+                 (if pinned-quartet-idx
+                     (setf cur-quartet (select-mini-quartet pinned-quartet-idx))
+                     (progn
+                       (setf cur-quartet (select-mini-quartet (car stanza-counter-cell)))
+                       (incf (car stanza-counter-cell))))))
              (line-rhyme-word (line-idx)
                (nth (mod line-idx 4) cur-quartet))
              (take-op (stress)
@@ -1279,31 +1289,93 @@ Returns (values sched-line real-cnt reord-cnt pad-cnt line-ops-len) or NIL if >=
 (defun schedule-fn-blocks-to-stanzas (fn-name blocks stanza-counter-cell)
   "Stichomythia cross-block couplet scheduler: pairs consecutive 1-line-eligible basic blocks
 (e.g. loop header + body, then + else) into shared AA rhyming couplets (<= 12 ops, 1 cache line)
-while preserving exact CFG block order, per-line assembly labels, and Stage-1/5 verification."
+while preserving exact CFG block order, per-line assembly labels, Ritornello refrain rhyme pinning,
+and Stage-1/5 verification."
   (let ((all-stanzas '())
         (total-real 0)
         (total-reord 0)
         (total-pad 0)
+        (fn-home-qidx (car stanza-counter-cell))
         (n (length blocks))
         (blk-vec (coerce blocks 'vector))
         (one-line-p (make-array (length blocks) :initial-element nil)))
-    ;; Pre-classify which blocks fit cleanly into a single metered line
+    ;; Pre-classify which blocks fit cleanly into a single metered line.
+    ;; Ritornello blocks participate in Stichomythia pairing to avoid 7-pad empty couplets,
+    ;; while pinning any stanza containing a Ritornello block to the function's home rhyme.
     (dotimes (i n)
       (let ((blk (aref blk-vec i)))
         (when (try-schedule-single-line-block (third blk) (fourth blk) "flow" :allow-6op-p t)
           (setf (aref one-line-p i) t))))
+    ;; If the final block is a 1-line ritornello_epilogue (0-op cfg-ret, no fallthrough)
+    ;; and would be emitted solo, relocate it right after an earlier unmatched solo 1-line
+    ;; block whose terminator does not target the next block.
+    (when (and (>= n 3)
+               (aref one-line-p (1- n))
+               (let ((last-b (aref blk-vec (1- n))))
+                 (and (ritornello-block-label-p (second last-b))
+                      (null (third last-b))
+                      (eq (car (fourth last-b)) 'cfg-ret))))
+      (let ((tail-run 0))
+        (loop for idx from (1- n) downto 0
+              while (aref one-line-p idx)
+              do (incf tail-run))
+        (when (oddp tail-run)
+          (let ((target-k nil)
+                (limit (- n tail-run))
+                (idx 0))
+            (loop while (< idx limit)
+                  do (if (not (aref one-line-p idx))
+                         (incf idx)
+                         (let ((j idx))
+                           (loop while (and (< j limit) (aref one-line-p j)) do (incf j))
+                           (let ((rlen (- j idx)))
+                             (when (oddp rlen)
+                               (let* ((cand (1- j))
+                                      (cb (aref blk-vec cand))
+                                      (cterm (fourth cb))
+                                      (next-lbl (second (aref blk-vec (1+ cand))))
+                                      (falls-to-next
+                                        (case (car cterm)
+                                          (cfg-jmp (string= (second cterm) next-lbl))
+                                          (cfg-br  (or (string= (third cterm) next-lbl)
+                                                       (string= (fourth cterm) next-lbl)))
+                                          (otherwise nil))))
+                                 (when (and (>= cand 1) (not falls-to-next))
+                                   (setf target-k cand)))))
+                           (setf idx j))))
+            (when target-k
+              (let* ((ep-blk (aref blk-vec (1- n)))
+                     (new-list (loop for idx from 0 below (1- n)
+                                     collect (aref blk-vec idx)
+                                     when (= idx target-k)
+                                       collect ep-blk)))
+                (setf blk-vec (coerce new-list 'vector))
+                (dotimes (idx n)
+                  (let ((blk (aref blk-vec idx)))
+                    (setf (aref one-line-p idx)
+                          (not (null (try-schedule-single-line-block
+                                      (third blk) (fourth blk) "flow" :allow-6op-p t))))))))))))
     (labels ((emit-solo (blk)
                (multiple-value-bind (stzs r d p)
-                   (schedule-block-to-stanzas fn-name (second blk) (third blk) (fourth blk) stanza-counter-cell)
+                   (schedule-block-to-stanzas fn-name (second blk) (third blk) (fourth blk)
+                                              stanza-counter-cell
+                                              :pinned-quartet-idx
+                                              (when (ritornello-block-label-p (second blk))
+                                                fn-home-qidx))
                  (dolist (s stzs) (push s all-stanzas))
                  (incf total-real r)
                  (incf total-reord d)
                  (incf total-pad p)))
              (emit-pair (b1 b2)
-               (let* ((quartet (select-mini-quartet (car stanza-counter-cell)))
+               (let* ((is-rit (or (ritornello-block-label-p (second b1))
+                                  (ritornello-block-label-p (second b2))))
+                      (quartet (if is-rit
+                                   (select-mini-quartet fn-home-qidx)
+                                   (select-mini-quartet (car stanza-counter-cell))))
                       (rw1 (first quartet))
                       (rw2 (second quartet)))
-                 (incf (car stanza-counter-cell))
+                 (unless is-rit
+                   (incf (car stanza-counter-cell)))
                  (multiple-value-bind (ln1 r1 d1 p1 len1)
                      (try-schedule-single-line-block (third b1) (fourth b1) rw1 :allow-6op-p t)
                    (declare (ignore len1))
@@ -3689,8 +3761,156 @@ used-list is a list of (vreg reg64 reg32)."
               (push (list v (car gpr) (cdr gpr)) used)))))
       (nreverse used))))
 
+(defun x86-invert-jcc (mnem)
+  "Return the exact inverse x86-64 conditional jump mnemonic, or NIL."
+  (cdr (assoc mnem '(("je"  . "jne") ("jne" . "je")
+                     ("jl"  . "jge") ("jge" . "jl")
+                     ("jle" . "jg")  ("jg"  . "jle")
+                     ("jb"  . "jae") ("jae" . "jb")
+                     ("jbe" . "ja")  ("ja"  . "jbe")
+                     ("js"  . "jns") ("jns" . "js"))
+              :test #'string=)))
+
+(defun peephole-optimize-x86-64 (asm-str)
+  "Zero-risk local x86-64 assembly peephole pass (runs after Stage 1 & Stage 5 verification):
+  1. Fallthrough jmp elision: delete 'jmp .L' immediately before '.L:'.
+  2. Conditional branch inversion: 'jCC .L_t; jmp .L_f; .L_t:' -> 'j!CC .L_f; .L_t:'.
+  3. Redundant move & store-to-load forwarding stall elimination (movq %rax, slot; movq/movl/movslq slot, ...)."
+  (let* ((lines (coerce
+                 (loop for start = 0 then (1+ nl)
+                       for nl = (position #\Newline asm-str :start start)
+                       collect (subseq asm-str start (or nl (length asm-str)))
+                       while nl)
+                 'vector))
+         (n (length lines))
+         (out '()))
+    (labels ((trim-ws (s) (string-trim '(#\Space #\Tab #\Return) s))
+             (meta-line-p (s)
+               (let ((tr (trim-ws s)))
+                 (or (zerop (length tr))
+                     (char= (char tr 0) #\#)
+                     (and (>= (length tr) 8) (string= tr ".p2align" :end1 8)))))
+             (next-code-idx (idx)
+               (loop while (and (< idx n) (meta-line-p (aref lines idx))) do (incf idx))
+               (when (< idx n) idx))
+             (label-def-p (s lbl)
+               (let ((tr (trim-ws s))
+                     (llen (length lbl)))
+                 (and (= (length tr) (1+ llen))
+                      (char= (char tr llen) #\:)
+                      (string= tr lbl :end1 llen))))
+             (parse-branch (s)
+               (let* ((tr (trim-ws s))
+                      (sp (position #\Space tr)))
+                 (when sp
+                   (let ((mn (subseq tr 0 sp))
+                         (tgt (trim-ws (subseq tr (1+ sp)))))
+                     (when (and (>= (length tgt) 3) (string= tgt ".L_" :end1 3))
+                       (cons mn tgt))))))
+             (parse-two-op (s)
+               (let* ((tr (trim-ws s))
+                      (sp (position #\Space tr)))
+                 (when sp
+                   (let* ((mn (subseq tr 0 sp))
+                          (rest (trim-ws (subseq tr (1+ sp))))
+                          (cm (position #\, rest)))
+                     (when cm
+                       (list mn
+                             (trim-ws (subseq rest 0 cm))
+                             (trim-ws (subseq rest (1+ cm))))))))))
+      (let ((i 0))
+        (loop while (< i n)
+              do (let* ((cur (aref lines i))
+                        (br1 (parse-branch cur))
+                        (op1 (and (null br1) (parse-two-op cur))))
+                   (cond
+                     ;; Rule 0: drop self-move 'movq X, X'
+                     ((and op1
+                           (string= (first op1) "movq")
+                           (string= (second op1) (third op1)))
+                      (incf i))
+                     ;; Rule 1: fallthrough 'jmp .L_x' -> '.L_x:'
+                     ((and br1 (string= (car br1) "jmp")
+                           (let ((ni (next-code-idx (1+ i))))
+                             (and ni (label-def-p (aref lines ni) (cdr br1)))))
+                      (incf i))
+                     ;; Rule 2: 'jCC .L_t; jmp .L_f; [meta*] .L_t:' -> 'j!CC .L_f'
+                     ((and br1
+                           (x86-invert-jcc (car br1))
+                           (< (1+ i) n)
+                           (let ((br2 (parse-branch (aref lines (1+ i)))))
+                             (and br2 (string= (car br2) "jmp")
+                                  (let ((ni (next-code-idx (+ i 2))))
+                                    (and ni (label-def-p (aref lines ni) (cdr br1)))))))
+                      (let ((br2 (parse-branch (aref lines (1+ i)))))
+                        (push (format nil "    ~A ~A" (x86-invert-jcc (car br1)) (cdr br2)) out)
+                        (incf i 2)))
+                     ;; Rule 3: 'movq %rax, SLOT; movq SLOT, %rax' -> keep only first
+                     ((and op1
+                           (string= (first op1) "movq")
+                           (string= (second op1) "%rax")
+                           (< (1+ i) n)
+                           (let ((op2 (parse-two-op (aref lines (1+ i)))))
+                             (and op2
+                                  (string= (first op2) "movq")
+                                  (string= (second op2) (third op1))
+                                  (string= (third op2) "%rax"))))
+                      (push cur out)
+                      (incf i 2))
+                     ;; Rule 4: 'movq %rax, -K(%rbp); movl -K(%rbp), %eax' -> break store-load stall
+                     ((and op1
+                           (string= (first op1) "movq")
+                           (string= (second op1) "%rax")
+                           (search "(%rbp)" (third op1))
+                           (< (1+ i) n)
+                           (let ((op2 (parse-two-op (aref lines (1+ i)))))
+                             (and op2
+                                  (string= (first op2) "movl")
+                                  (string= (second op2) (third op1))
+                                  (string= (third op2) "%eax"))))
+                      (push cur out)
+                      (push "    movl %eax, %eax" out)
+                      (incf i 2))
+                     ;; Rule 5: 'movq %rax, -K(%rbp); movslq -K(%rbp), %rcx' -> break store-load stall
+                     ((and op1
+                           (string= (first op1) "movq")
+                           (string= (second op1) "%rax")
+                           (search "(%rbp)" (third op1))
+                           (< (1+ i) n)
+                           (let ((op2 (parse-two-op (aref lines (1+ i)))))
+                             (and op2
+                                  (string= (first op2) "movslq")
+                                  (string= (second op2) (third op1)))))
+                      (let ((op2 (parse-two-op (aref lines (1+ i)))))
+                        (push cur out)
+                        (push (format nil "    movslq %eax, ~A" (third op2)) out)
+                        (incf i 2)))
+                     ;; Rule 6: 'movq $IMM, -K(%rbp); movq -K(%rbp), %rax' -> load %rax first, then store
+                     ((and op1
+                           (string= (first op1) "movq")
+                           (> (length (second op1)) 1)
+                           (char= (char (second op1) 0) #\$)
+                           (search "(%rbp)" (third op1))
+                           (< (1+ i) n)
+                           (let ((op2 (parse-two-op (aref lines (1+ i)))))
+                             (and op2
+                                  (string= (first op2) "movq")
+                                  (string= (second op2) (third op1))
+                                  (string= (third op2) "%rax"))))
+                      (push (format nil "    movq ~A, %rax" (second op1)) out)
+                      (push (format nil "    movq %rax, ~A" (third op1)) out)
+                      (incf i 2))
+                     (t
+                      (push cur out)
+                      (incf i)))))))
+    (with-output-to-string (s)
+      (loop for tail on (nreverse out)
+            do (write-string (car tail) s)
+               (when (cdr tail) (write-char #\Newline s))))))
+
 (defun emit-x86-64-module (sched-ast me)
   "Emit standalone PIE-safe SysV AMD64 AT&T x86-64 assembly with .rodata/.data/.bss and .p2align 6 stanzas."
+  (peephole-optimize-x86-64
   ;; Pre-render .data globals into a buffer FIRST so any string literals inside
   ;; global initializers (e.g. char *sprnames[] = {\"TROO\", ...}) are interned
   ;; into (mod-env-strings me) BEFORE .rodata is emitted!
@@ -3906,6 +4126,12 @@ used-list is a list of (vreg reg64 reg32)."
                                   (format out "    ~A $~D, ~A~%" mnem64 a (slot-ref dst)))
                                  ((and comm-p (equal dst b) (gethash dst reg-alloc) (reg-operand-p a))
                                   (format out "    ~A ~A, ~A~%" mnem64 (slot-ref a) (slot-ref dst)))
+                                 ((and (gethash dst reg-alloc) (not (equal dst b)) (imm32-p b))
+                                  (emit-load-64 a (slot-ref dst))
+                                  (format out "    ~A $~D, ~A~%" mnem64 b (slot-ref dst)))
+                                 ((and (gethash dst reg-alloc) (not (equal dst b)) (reg-operand-p b))
+                                  (emit-load-64 a (slot-ref dst))
+                                  (format out "    ~A ~A, ~A~%" mnem64 (slot-ref b) (slot-ref dst)))
                                  ((imm32-p b)
                                   (emit-load-64 a "%rax")
                                   (format out "    ~A $~D, %rax~%    movq %rax, ~A~%" mnem64 b (slot-ref dst)))
@@ -3925,6 +4151,12 @@ used-list is a list of (vreg reg64 reg32)."
                                   (format out "    ~A $0x~X, ~A~%" mnem32 (logand a #xFFFFFFFF) (slot-ref-32 dst)))
                                  ((and comm-p (equal dst b) (gethash dst reg-alloc) (reg-operand-p a))
                                   (format out "    ~A ~A, ~A~%" mnem32 (slot-ref-32 a) (slot-ref-32 dst)))
+                                 ((and (gethash dst reg-alloc) (not (equal dst b)) (integerp b))
+                                  (emit-load-32 a (slot-ref-32 dst))
+                                  (format out "    ~A $0x~X, ~A~%" mnem32 (logand b #xFFFFFFFF) (slot-ref-32 dst)))
+                                 ((and (gethash dst reg-alloc) (not (equal dst b)) (reg-operand-p b))
+                                  (emit-load-32 a (slot-ref-32 dst))
+                                  (format out "    ~A ~A, ~A~%" mnem32 (slot-ref-32 b) (slot-ref-32 dst)))
                                  ((integerp b)
                                   (emit-load-32 a "%eax")
                                   (format out "    ~A $0x~X, %eax~%    movq %rax, ~A~%" mnem32 (logand b #xFFFFFFFF) (slot-ref dst)))
@@ -4362,13 +4594,21 @@ used-list is a list of (vreg reg64 reg32)."
                                         (format out "    movl %eax, %eax~%")))))
                                   (format out "    movq %rax, ~A~%" (slot-ref dst))))
                                (:add-off
-                                (format out "    movq ~A, %rax~%    addq $~D, %rax~%    movq %rax, ~A~%"
-                                        (slot-ref (first args)) (second args) (slot-ref dst)))
+                                (if (and (gethash dst reg-alloc)
+                                         (gethash (first args) reg-alloc)
+                                         (imm32-p (second args)))
+                                    (format out "    leaq ~D(~A), ~A~%"
+                                            (second args) (slot-ref (first args)) (slot-ref dst))
+                                    (format out "    movq ~A, %rax~%    addq $~D, %rax~%    movq %rax, ~A~%"
+                                            (slot-ref (first args)) (second args) (slot-ref dst))))
                                (:lea-local
                                 (let ((reg-off (or (gethash (first args) reg-offs)
                                                    (gethash (first args) slots))))
-                                  (format out "    leaq ~D(%rbp), %rax~%" reg-off)
-                                  (format out "    movq %rax, ~A~%" (slot-ref dst))))
+                                  (if (gethash dst reg-alloc)
+                                      (format out "    leaq ~D(%rbp), ~A~%" reg-off (slot-ref dst))
+                                      (progn
+                                        (format out "    leaq ~D(%rbp), %rax~%" reg-off)
+                                        (format out "    movq %rax, ~A~%" (slot-ref dst))))))
                                (:lea-global
                                 (if (pic-got-sym-p (first args))
                                     (format out "    movq ~A@GOTPCREL(%rip), %rax~%" (first args))
@@ -4583,15 +4823,40 @@ used-list is a list of (vreg reg64 reg32)."
                                (:sub
                                 (emit-alu-binop "subl" "subq" nil dst (first args) (second args) (third args)))
                                (:mul
-                                (if (eql (third args) 8)
-                                    (progn
-                                      (emit-load-64 (first args) "%rax")
-                                      (emit-load-64 (second args) "%rcx")
-                                      (format out "    imulq %rcx, %rax~%    movq %rax, ~A~%" (slot-ref dst)))
-                                    (progn
-                                      (emit-load-32 (first args) "%eax")
-                                      (emit-load-32 (second args) "%ecx")
-                                      (format out "    imull %ecx, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))
+                                (let ((a (first args)) (b (second args)) (w (third args)))
+                                  (if (eql w 8)
+                                      (cond
+                                        ((and (gethash dst reg-alloc) (reg-operand-p a) (imm32-p b))
+                                         (format out "    imulq $~D, ~A, ~A~%" b (slot-ref a) (slot-ref dst)))
+                                        ((and (gethash dst reg-alloc) (reg-operand-p b) (imm32-p a))
+                                         (format out "    imulq $~D, ~A, ~A~%" a (slot-ref b) (slot-ref dst)))
+                                        ((and (gethash dst reg-alloc) (equal dst a) (reg-operand-p b))
+                                         (format out "    imulq ~A, ~A~%" (slot-ref b) (slot-ref dst)))
+                                        ((and (gethash dst reg-alloc) (not (equal dst b)) (reg-operand-p b))
+                                         (emit-load-64 a (slot-ref dst))
+                                         (format out "    imulq ~A, ~A~%" (slot-ref b) (slot-ref dst)))
+                                        (t
+                                         (emit-load-64 a "%rax")
+                                         (emit-load-64 b "%rcx")
+                                         (format out "    imulq %rcx, %rax~%    movq %rax, ~A~%" (slot-ref dst))))
+                                      (cond
+                                        ((and (gethash dst reg-alloc) (reg-operand-p a) (integerp b))
+                                         (let* ((u (logand b #xFFFFFFFF))
+                                                (sb (if (>= u #x80000000) (- u #x100000000) u)))
+                                           (format out "    imull $~D, ~A, ~A~%" sb (slot-ref-32 a) (slot-ref-32 dst))))
+                                        ((and (gethash dst reg-alloc) (reg-operand-p b) (integerp a))
+                                         (let* ((u (logand a #xFFFFFFFF))
+                                                (sa (if (>= u #x80000000) (- u #x100000000) u)))
+                                           (format out "    imull $~D, ~A, ~A~%" sa (slot-ref-32 b) (slot-ref-32 dst))))
+                                        ((and (gethash dst reg-alloc) (equal dst a) (reg-operand-p b))
+                                         (format out "    imull ~A, ~A~%" (slot-ref-32 b) (slot-ref-32 dst)))
+                                        ((and (gethash dst reg-alloc) (not (equal dst b)) (reg-operand-p b))
+                                         (emit-load-32 a (slot-ref-32 dst))
+                                         (format out "    imull ~A, ~A~%" (slot-ref-32 b) (slot-ref-32 dst)))
+                                        (t
+                                         (emit-load-32 a "%eax")
+                                         (emit-load-32 b "%ecx")
+                                         (format out "    imull %ecx, %eax~%    movq %rax, ~A~%" (slot-ref dst)))))))
                                (:div
                                 (let ((w   (or (third args) 4))
                                       (sgn (if (fourth args) (fourth args) 1)))
@@ -4639,24 +4904,32 @@ used-list is a list of (vreg reg64 reg32)."
                                   (if (= w 8)
                                       (if (integerp b)
                                           (let ((cnt (logand b 63)))
-                                            (if (and (equal dst a) (gethash dst reg-alloc))
-                                                (unless (zerop cnt) (format out "    shlq $~D, ~A~%" cnt (slot-ref dst)))
-                                                (progn
-                                                  (emit-load-64 a "%rax")
-                                                  (unless (zerop cnt) (format out "    shlq $~D, %rax~%" cnt))
-                                                  (format out "    movq %rax, ~A~%" (slot-ref dst)))))
+                                            (cond
+                                              ((and (equal dst a) (gethash dst reg-alloc))
+                                               (unless (zerop cnt) (format out "    shlq $~D, ~A~%" cnt (slot-ref dst))))
+                                              ((gethash dst reg-alloc)
+                                               (emit-load-64 a (slot-ref dst))
+                                               (unless (zerop cnt) (format out "    shlq $~D, ~A~%" cnt (slot-ref dst))))
+                                              (t
+                                               (emit-load-64 a "%rax")
+                                               (unless (zerop cnt) (format out "    shlq $~D, %rax~%" cnt))
+                                               (format out "    movq %rax, ~A~%" (slot-ref dst)))))
                                           (progn
                                             (emit-load-64 a "%rax")
                                             (emit-load-32 b "%ecx")
                                             (format out "    shlq %cl, %rax~%    movq %rax, ~A~%" (slot-ref dst))))
                                       (if (integerp b)
                                           (let ((cnt (logand b 31)))
-                                            (if (and (equal dst a) (gethash dst reg-alloc) (> cnt 0))
-                                                (format out "    shll $~D, ~A~%" cnt (slot-ref-32 dst))
-                                                (progn
-                                                  (emit-load-32 a "%eax")
-                                                  (unless (zerop cnt) (format out "    shll $~D, %eax~%" cnt))
-                                                  (format out "    movq %rax, ~A~%" (slot-ref dst)))))
+                                            (cond
+                                              ((and (equal dst a) (gethash dst reg-alloc) (> cnt 0))
+                                               (format out "    shll $~D, ~A~%" cnt (slot-ref-32 dst)))
+                                              ((gethash dst reg-alloc)
+                                               (emit-load-32 a (slot-ref-32 dst))
+                                               (unless (zerop cnt) (format out "    shll $~D, ~A~%" cnt (slot-ref-32 dst))))
+                                              (t
+                                               (emit-load-32 a "%eax")
+                                               (unless (zerop cnt) (format out "    shll $~D, %eax~%" cnt))
+                                               (format out "    movq %rax, ~A~%" (slot-ref dst)))))
                                           (progn
                                             (emit-load-32 a "%eax")
                                             (emit-load-32 b "%ecx")
@@ -4669,12 +4942,16 @@ used-list is a list of (vreg reg64 reg32)."
                                       (let ((mnem (if (= sgn 1) "sarq" "shrq")))
                                         (if (integerp b)
                                             (let ((cnt (logand b 63)))
-                                              (if (and (equal dst a) (gethash dst reg-alloc))
-                                                  (unless (zerop cnt) (format out "    ~A $~D, ~A~%" mnem cnt (slot-ref dst)))
-                                                  (progn
-                                                    (emit-load-64 a "%rax")
-                                                    (unless (zerop cnt) (format out "    ~A $~D, %rax~%" mnem cnt))
-                                                    (format out "    movq %rax, ~A~%" (slot-ref dst)))))
+                                              (cond
+                                                ((and (equal dst a) (gethash dst reg-alloc))
+                                                 (unless (zerop cnt) (format out "    ~A $~D, ~A~%" mnem cnt (slot-ref dst))))
+                                                ((gethash dst reg-alloc)
+                                                 (emit-load-64 a (slot-ref dst))
+                                                 (unless (zerop cnt) (format out "    ~A $~D, ~A~%" mnem cnt (slot-ref dst))))
+                                                (t
+                                                 (emit-load-64 a "%rax")
+                                                 (unless (zerop cnt) (format out "    ~A $~D, %rax~%" mnem cnt))
+                                                 (format out "    movq %rax, ~A~%" (slot-ref dst)))))
                                             (progn
                                               (emit-load-64 a "%rax")
                                               (emit-load-32 b "%ecx")
@@ -4682,12 +4959,16 @@ used-list is a list of (vreg reg64 reg32)."
                                       (let ((mnem (if (= sgn 1) "sarl" "shrl")))
                                         (if (integerp b)
                                             (let ((cnt (logand b 31)))
-                                              (if (and (equal dst a) (gethash dst reg-alloc) (> cnt 0))
-                                                  (format out "    ~A $~D, ~A~%" mnem cnt (slot-ref-32 dst))
-                                                  (progn
-                                                    (emit-load-32 a "%eax")
-                                                    (unless (zerop cnt) (format out "    ~A $~D, %eax~%" mnem cnt))
-                                                    (format out "    movq %rax, ~A~%" (slot-ref dst)))))
+                                              (cond
+                                                ((and (equal dst a) (gethash dst reg-alloc) (> cnt 0))
+                                                 (format out "    ~A $~D, ~A~%" mnem cnt (slot-ref-32 dst)))
+                                                ((gethash dst reg-alloc)
+                                                 (emit-load-32 a (slot-ref-32 dst))
+                                                 (unless (zerop cnt) (format out "    ~A $~D, ~A~%" mnem cnt (slot-ref-32 dst))))
+                                                (t
+                                                 (emit-load-32 a "%eax")
+                                                 (unless (zerop cnt) (format out "    ~A $~D, %eax~%" mnem cnt))
+                                                 (format out "    movq %rax, ~A~%" (slot-ref dst)))))
                                             (progn
                                               (emit-load-32 a "%eax")
                                               (emit-load-32 b "%ecx")
@@ -4697,24 +4978,32 @@ used-list is a list of (vreg reg64 reg32)."
                                   (if (= w 8)
                                       (if (integerp b)
                                           (let ((cnt (logand b 63)))
-                                            (if (and (equal dst a) (gethash dst reg-alloc))
-                                                (unless (zerop cnt) (format out "    rolq $~D, ~A~%" cnt (slot-ref dst)))
-                                                (progn
-                                                  (emit-load-64 a "%rax")
-                                                  (unless (zerop cnt) (format out "    rolq $~D, %rax~%" cnt))
-                                                  (format out "    movq %rax, ~A~%" (slot-ref dst)))))
+                                            (cond
+                                              ((and (equal dst a) (gethash dst reg-alloc))
+                                               (unless (zerop cnt) (format out "    rolq $~D, ~A~%" cnt (slot-ref dst))))
+                                              ((gethash dst reg-alloc)
+                                               (emit-load-64 a (slot-ref dst))
+                                               (unless (zerop cnt) (format out "    rolq $~D, ~A~%" cnt (slot-ref dst))))
+                                              (t
+                                               (emit-load-64 a "%rax")
+                                               (unless (zerop cnt) (format out "    rolq $~D, %rax~%" cnt))
+                                               (format out "    movq %rax, ~A~%" (slot-ref dst)))))
                                           (progn
                                             (emit-load-64 a "%rax")
                                             (emit-load-32 b "%ecx")
                                             (format out "    rolq %cl, %rax~%    movq %rax, ~A~%" (slot-ref dst))))
                                       (if (integerp b)
                                           (let ((cnt (logand b 31)))
-                                            (if (and (equal dst a) (gethash dst reg-alloc) (> cnt 0))
-                                                (format out "    roll $~D, ~A~%" cnt (slot-ref-32 dst))
-                                                (progn
-                                                  (emit-load-32 a "%eax")
-                                                  (unless (zerop cnt) (format out "    roll $~D, %eax~%" cnt))
-                                                  (format out "    movq %rax, ~A~%" (slot-ref dst)))))
+                                            (cond
+                                              ((and (equal dst a) (gethash dst reg-alloc) (> cnt 0))
+                                               (format out "    roll $~D, ~A~%" cnt (slot-ref-32 dst)))
+                                              ((gethash dst reg-alloc)
+                                               (emit-load-32 a (slot-ref-32 dst))
+                                               (unless (zerop cnt) (format out "    roll $~D, ~A~%" cnt (slot-ref-32 dst))))
+                                              (t
+                                               (emit-load-32 a "%eax")
+                                               (unless (zerop cnt) (format out "    roll $~D, %eax~%" cnt))
+                                               (format out "    movq %rax, ~A~%" (slot-ref dst)))))
                                           (progn
                                             (emit-load-32 a "%eax")
                                             (emit-load-32 b "%ecx")
@@ -5053,7 +5342,7 @@ used-list is a list of (vreg reg64 reg32)."
                                    (emit-load-64 (first targs) "%rax")
                                    (emit-epilogue)))))))))))))))))
               (format out ".size ~A, .-~A~%~%" fn-name fn-name)))))))))
-      (format out ".section .note.GNU-stack,\"\",@progbits~%"))))
+      (format out ".section .note.GNU-stack,\"\",@progbits~%")))))
 
 ;;; ===========================================================================
 ;;; 7. 6-Layer Canto-Mini Nanopass Tower (Registered in canto.stage4)
@@ -6161,6 +6450,265 @@ provably disjoint (distinct malloc/calloc/local/global allocations) or explicitl
                                     (setf blocks (nreverse new-blocks))))))))))))))))
         (values blocks (if extra-locals (append locals (nreverse extra-locals)) locals))))))
 
+(defun rit-store-like-op-p (kind)
+  (member kind '(:store-idx :store-off :store-global :store-f80
+                 :memcpy :memzero :va-start :va-arg-agg)
+          :test #'eq))
+
+(defun rit-collect-block-temps (blk)
+  "Return a list of all %t* temporary register names referenced in BLK."
+  (let ((ht (make-hash-table :test #'equal))
+        (res '()))
+    (flet ((rec (x)
+             (when (temp-reg-p x)
+               (unless (gethash x ht)
+                 (setf (gethash x ht) t)
+                 (push x res)))))
+      (dolist (op (third blk))
+        (rec (third op))
+        (dolist (r (collect-regs-in-list (cdddr op))) (rec r)))
+      (let ((term (fourth blk)))
+        (case (car term)
+          ((cfg-br cfg-ret) (rec (second term))))))
+    res))
+
+(defun rit-alpha-canonicalize (ops term cross-block-temps addr-taken)
+  "Compute an alpha-canonical key for (OPS . TERM) by renaming only strictly block-local,
+non-address-taken %t* temporaries defined inside OPS. Cross-block temps, locals (%v_*),
+and live-in temps retain their exact names."
+  (let ((tmap (make-hash-table :test #'equal))
+        (tidx 0))
+    (labels ((local-temp-p (x)
+               (and (temp-reg-p x)
+                    (not (gethash x cross-block-temps))
+                    (not (gethash x addr-taken))))
+             (map-read (x)
+               (if (local-temp-p x) (or (gethash x tmap) x) x))
+             (map-def (x)
+               (if (local-temp-p x)
+                   (or (gethash x tmap)
+                       (let ((sym (intern (format nil "RT~D" tidx) :keyword)))
+                         (incf tidx)
+                         (setf (gethash x tmap) sym)))
+                   x))
+             (map-tree (x)
+               (if (consp x)
+                   (cons (map-tree (car x)) (map-tree (cdr x)))
+                   (map-read x))))
+      (let ((c-ops
+              (mapcar (lambda (op)
+                        (let ((kind (second op))
+                              (dst  (third op))
+                              (args (cdddr op)))
+                          (if (rit-store-like-op-p kind)
+                              `(r-op ,kind ,(map-read dst) ,@(map-tree args))
+                              (let ((margs (map-tree args))
+                                    (mdst  (map-def dst)))
+                                `(r-op ,kind ,mdst ,@margs)))))
+                      ops))
+            (c-term
+              (case (car term)
+                (cfg-ret `(r-ret ,(map-read (second term))))
+                (cfg-jmp `(r-jmp ,(second term)))
+                (cfg-br  `(r-br  ,(map-read (second term)) ,(third term) ,(fourth term)))
+                (otherwise term))))
+        (cons c-ops c-term)))))
+
+(defun rit-rewrite-term-targets (term remap)
+  (case (car term)
+    (cfg-jmp `(cfg-jmp ,(or (gethash (second term) remap) (second term))))
+    (cfg-br  `(cfg-br ,(second term)
+                      ,(or (gethash (third term) remap) (third term))
+                      ,(or (gethash (fourth term) remap) (fourth term))))
+    (otherwise term)))
+
+(defun apply-ritornello-cfg (blocks regions locals)
+  "Baroque Ritornello CFG deduplication pass (zero hot-loop overhead):
+  1A. Merge alpha-equivalent duplicate non-entry full blocks into a single ritornello_N block
+      (zero extra jumps; redirects incoming cfg-jmp/cfg-br edges directly).
+  1B. Factor identical alpha-equivalent cfg-ret suffixes (>= 1 op + cfg-ret) into ritornello_N.
+  1C. When >= 3 distinct cfg-ret blocks remain, unify their epilogues via a single shared
+      ritornello_epilogue block using synthetic return slot %__rit_ret.
+Returns (values new-blocks new-locals)."
+  (when (or (null blocks) (< (length blocks) 2))
+    (return-from apply-ritornello-cfg (values blocks locals)))
+  (let ((existing-lbls (make-hash-table :test #'equal))
+        (addr-taken (make-hash-table :test #'equal))
+        (rit-idx 0)
+        (extra-locals '()))
+    (dolist (b blocks) (setf (gethash (second b) existing-lbls) t))
+    (dolist (r regions) (setf (gethash (car r) addr-taken) t))
+    (dolist (b blocks)
+      (dolist (op (third b))
+        (when (eq (second op) :lea-local)
+          (setf (gethash (fourth op) addr-taken) t))))
+    (labels ((fresh-rit-label (base)
+               (if (and base (not (gethash base existing-lbls)))
+                   (progn (setf (gethash base existing-lbls) t) base)
+                   (loop for lbl = (format nil "ritornello_~D" rit-idx)
+                         do (incf rit-idx)
+                         unless (gethash lbl existing-lbls)
+                           do (setf (gethash lbl existing-lbls) t)
+                              (return lbl))))
+             (compute-cross-block-temps (blks)
+               (let ((counts (make-hash-table :test #'equal))
+                     (cross  (make-hash-table :test #'equal)))
+                 (dolist (b blks)
+                   (dolist (r (rit-collect-block-temps b))
+                     (incf (gethash r counts 0))))
+                 (maphash (lambda (r c) (when (> c 1) (setf (gethash r cross) t))) counts)
+                 cross)))
+      ;; --- Pass 1A: Alpha-equivalent duplicate non-entry full-block merging ---
+      (let* ((cross (compute-cross-block-temps blocks))
+             (entry-lbl (second (first blocks)))
+             (groups (make-hash-table :test #'equal))
+             (key-order '()))
+        (dolist (b (cdr blocks))
+          (let ((ops (third b))
+                (term (fourth b)))
+            ;; Only deduplicate meaningful blocks (cfg-ret or >= 1 op)
+            (when (or (eq (car term) 'cfg-ret) (>= (length ops) 1))
+              (let ((k (rit-alpha-canonicalize ops term cross addr-taken)))
+                (unless (gethash k groups)
+                  (push k key-order))
+                (push b (gethash k groups nil))))))
+        (let ((remap (make-hash-table :test #'equal))
+              (drop  (make-hash-table :test #'equal))
+              (rename-rep (make-hash-table :test #'equal)))
+          (dolist (k (nreverse key-order))
+            (let ((blks (nreverse (gethash k groups))))
+              (when (>= (length blks) 2)
+                (let* ((rep (first blks))
+                       (rep-lbl (second rep))
+                       (rit-lbl (fresh-rit-label nil)))
+                  (setf (gethash rep-lbl rename-rep) rit-lbl
+                        (gethash rep-lbl remap) rit-lbl)
+                  (dolist (dup (cdr blks))
+                    (let ((dlbl (second dup)))
+                      (unless (string= dlbl entry-lbl)
+                        (setf (gethash dlbl remap) rit-lbl
+                              (gethash dlbl drop) t))))))))
+          (when (> (hash-table-count remap) 0)
+            (setf blocks
+                  (loop for b in blocks
+                        for lbl = (second b)
+                        unless (gethash lbl drop)
+                          collect `(cfg-block ,(or (gethash lbl rename-rep) lbl)
+                                              ,(third b)
+                                              ,(rit-rewrite-term-targets (fourth b) remap)))))))
+      ;; --- Pass 1B: Alpha-equivalent cfg-ret tail-suffix merging ---
+      (let* ((cross (compute-cross-block-temps blocks))
+             (suffix-groups (make-hash-table :test #'equal))
+             (suffix-order '()))
+        ;; Collect self-contained 1-op and 2-op cfg-ret suffixes from non-ritornello blocks
+        ;; that have at least 1 prefix op remaining.
+        (dolist (b blocks)
+          (let ((lbl (second b))
+                (ops (third b))
+                (term (fourth b)))
+            (when (and (eq (car term) 'cfg-ret)
+                       (not (ritornello-block-label-p lbl))
+                       (>= (length ops) 2))
+              (let ((suf-len (min 2 (1- (length ops)))))
+                (loop for k from suf-len downto 1
+                      for s-ops = (last ops k)
+                      for p-ops = (butlast ops k)
+                      do (let ((p-defs (make-hash-table :test #'equal))
+                               (s-reads '()))
+                           (dolist (op p-ops)
+                             (unless (rit-store-like-op-p (second op))
+                               (when (temp-reg-p (third op))
+                                 (setf (gethash (third op) p-defs) t))))
+                           (dolist (op s-ops)
+                             (when (rit-store-like-op-p (second op))
+                               (when (reg-operand-p (third op)) (push (third op) s-reads)))
+                             (dolist (r (collect-regs-in-list (cdddr op))) (push r s-reads)))
+                           (when (reg-operand-p (second term)) (push (second term) s-reads))
+                           (unless (some (lambda (r) (gethash r p-defs)) s-reads)
+                             (let ((key (cons k (rit-alpha-canonicalize s-ops term cross addr-taken))))
+                               (unless (gethash key suffix-groups)
+                                 (push key suffix-order))
+                               (push (list b p-ops s-ops term) (gethash key suffix-groups nil)))
+                             (return))))))))
+        (let ((claimed (make-hash-table :test #'equal))
+              (rewrites (make-hash-table :test #'equal))
+              (new-rit-blocks '()))
+          (dolist (key (nreverse suffix-order))
+            (let ((items (remove-if (lambda (it) (gethash (second (first it)) claimed))
+                                    (nreverse (gethash key suffix-groups)))))
+              (when (>= (length items) 2)
+                (let* ((rit-lbl (fresh-rit-label nil))
+                       (rep (first items))
+                       (rep-s-ops (third rep))
+                       (rep-term  (fourth rep)))
+                  (dolist (it items)
+                    (let ((lbl (second (first it)))
+                          (p-ops (second it)))
+                      (setf (gethash lbl claimed) t
+                            (gethash lbl rewrites) `(cfg-block ,lbl ,p-ops (cfg-jmp ,rit-lbl)))))
+                  (push `(cfg-block ,rit-lbl ,rep-s-ops ,rep-term) new-rit-blocks)))))
+          (when new-rit-blocks
+            (setf blocks
+                  (append (mapcar (lambda (b) (or (gethash (second b) rewrites) b)) blocks)
+                          (nreverse new-rit-blocks))))))
+      ;; --- Pass 1C: Shared epilogue Ritornello when >= 3 distinct cfg-ret blocks remain ---
+      ;; In --meter=strict, skip Pass 1C for pure integer leaf functions to avoid the 3-pad
+      ;; shared-epilogue tax on hot call-heavy switches; always enable in --meter=soft or when
+      ;; the function has calls, FP/SIMD ops, or struct copies/regions.
+      (let* ((ret-blks (remove-if-not (lambda (b) (eq (car (fourth b)) 'cfg-ret)) blocks))
+             (non-trivial-epilogue-p
+               (or (eq *meter-mode* :soft)
+                   (not (null regions))
+                   (some (lambda (b)
+                           (some (lambda (op)
+                                   (member (second op)
+                                           '(:call :call-indirect :memcpy :va-start
+                                             :fadd :fsub :fmul :fdiv :fneg :fcmp :fcvt)
+                                           :test #'eq))
+                                 (third b)))
+                         blocks))))
+        (when (and (>= (length ret-blks) 3) non-trivial-epilogue-p)
+          (let* ((cross (compute-cross-block-temps blocks))
+                 (ret-slot "%__rit_ret")
+                 (ep-lbl (fresh-rit-label "ritornello_epilogue")))
+            (unless (member ret-slot locals :test #'string=)
+              (push ret-slot extra-locals))
+            (setf blocks
+                  (append
+                   (mapcar
+                    (lambda (b)
+                      (let ((lbl  (second b))
+                            (ops  (third b))
+                            (term (fourth b)))
+                        (if (not (eq (car term) 'cfg-ret))
+                            b
+                            (let* ((val (second term))
+                                   (last-op (and ops (car (last ops))))
+                                   (init-ops (and ops (butlast ops)))
+                                   (can-coalesce
+                                     (and last-op
+                                          (temp-reg-p val)
+                                          (not (gethash val cross))
+                                          (not (gethash val addr-taken))
+                                          (not (rit-store-like-op-p (second last-op)))
+                                          (equal (third last-op) val)
+                                          (not (some (lambda (op)
+                                                       (or (equal (third op) val)
+                                                           (member val (collect-regs-in-list (cdddr op))
+                                                                   :test #'equal)))
+                                                     init-ops)))))
+                              (if can-coalesce
+                                  `(cfg-block ,lbl
+                                              ,(append init-ops
+                                                       (list `(cfg-op ,(second last-op) ,ret-slot ,@(cdddr last-op))))
+                                              (cfg-jmp ,ep-lbl))
+                                  `(cfg-block ,lbl
+                                              ,(append ops (list `(cfg-op :mov ,ret-slot ,val)))
+                                              (cfg-jmp ,ep-lbl)))))))
+                    blocks)
+                   (list `(cfg-block ,ep-lbl nil (cfg-ret ,ret-slot))))))))
+      (values blocks (if extra-locals (append locals (nreverse extra-locals)) locals)))))
+
 ;; Layer 4: MiniCFG (Structured Basic-Block CFG; Abolishes raw-goto)
 (canto.stage4::define-canto-layer MiniCFG
   (:layer 4)
@@ -6208,7 +6756,10 @@ provably disjoint (distinct malloc/calloc/local/global allocations) or explicitl
                                        (multiple-value-bind (ch-blocks ch-locals)
                                            (apply-chord-vectorization licm-blocks regions locals)
                                          (setf locals ch-locals)
-                                         ch-blocks)))
+                                         (multiple-value-bind (rit-blocks rit-locals)
+                                             (apply-ritornello-cfg ch-blocks regions locals)
+                                           (setf locals rit-locals)
+                                           rit-blocks))))
                     for static-p = (seventh cfn)
                     collect
                     (multiple-value-bind (all-stanzas r d p)

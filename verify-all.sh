@@ -926,6 +926,157 @@ EOF
         exit 1
     fi
     echo "PASS: Phase B Multi-Core Polyphony (#pragma canto canon + fugue/voice + Track-4 MIDI: $PB_6T)"
+
+    # Ritornello verification: CFG alpha-full/tail/epilogue merging, home-rhyme pinning, Stage 5 tutti & tamper canary
+    cat << 'EOF' > "$TMP_DIR/ritornello_test.c"
+#include <stdio.h>
+#include <stdint.h>
+
+struct BigRet { long a, b, c, d; };
+
+static int parse_packet(const uint8_t *buf, int len, int *out_val) {
+    if (!buf || len < 4) {
+        *out_val = -1;
+        return -1;
+    }
+    uint8_t tag = buf[0];
+    uint8_t flags = buf[1];
+    int payload = (int)buf[2] | ((int)buf[3] << 8);
+    if ((flags & 0x80) != 0) {
+        *out_val = -1;
+        return -1;
+    }
+    switch (tag) {
+        case 1:
+            if (payload < 0) { *out_val = -1; return -1; }
+            *out_val = payload + 10;
+            return 0;
+        case 2:
+            if (payload > 1000) { *out_val = -1; return -1; }
+            *out_val = payload * 2;
+            return 0;
+        case 3:
+            *out_val = payload ^ 0x55;
+            return 0;
+        case 4:
+            if (len < 8) { *out_val = -1; return -1; }
+            *out_val = payload + (int)buf[4];
+            return 0;
+        default:
+            *out_val = -1;
+            return -1;
+    }
+}
+
+static double multi_f64(int k, double x) {
+    if (k == 0) return x + 1.5;
+    if (k == 1) return x * 2.5;
+    if (k == 2) return x - 3.25;
+    return x * 0.5 + 7.0;
+}
+
+static struct BigRet multi_sret(int k) {
+    struct BigRet r;
+    if (k == 0) { r.a = 1; r.b = 2; r.c = 3; r.d = 4; return r; }
+    if (k == 1) { r.a = 10; r.b = 20; r.c = 30; r.d = 40; return r; }
+    if (k == 2) { r.a = 100; r.b = 200; r.c = 300; r.d = 400; return r; }
+    r.a = -1; r.b = -2; r.c = -3; r.d = -4; return r;
+}
+
+int main(void) {
+    uint8_t p1[8] = {1, 0, 5, 0, 0, 0, 0, 0};
+    uint8_t p2[8] = {2, 0, 20, 0, 0, 0, 0, 0};
+    uint8_t p3[8] = {3, 0, 0x0F, 0, 0, 0, 0, 0};
+    uint8_t p4[8] = {4, 0, 7, 0, 9, 0, 0, 0};
+    uint8_t pbad[8] = {9, 0, 1, 0, 0, 0, 0, 0};
+    uint8_t pflg[8] = {1, 0x80, 1, 0, 0, 0, 0, 0};
+    int v = 0, r1, r2, r3, r4, r5, r6, r7;
+    int v1, v2, v3, v4, v5, v6, v7;
+    r1 = parse_packet(p1, 8, &v1);
+    r2 = parse_packet(p2, 8, &v2);
+    r3 = parse_packet(p3, 8, &v3);
+    r4 = parse_packet(p4, 8, &v4);
+    r5 = parse_packet(pbad, 8, &v5);
+    r6 = parse_packet(pflg, 8, &v6);
+    r7 = parse_packet(p4, 5, &v7);
+    double fs = multi_f64(0, 2.0) + multi_f64(1, 2.0) + multi_f64(2, 2.0) + multi_f64(3, 2.0);
+    struct BigRet s0 = multi_sret(0), s1 = multi_sret(1), s2 = multi_sret(2), s3 = multi_sret(3);
+    long ss = s0.a + s0.d + s1.b + s2.c + s3.d;
+    (void)v;
+    printf("pkt=%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d f64=%.2f sret=%ld\n",
+           r1, v1, r2, v2, r3, v3, r4, v4, r5, v5, r6, v6, r7, v7, fs, ss);
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/ritornello_test.c" -o "$TMP_DIR/ritornello_strict" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/ritornello_test.c" -o "$TMP_DIR/ritornello_soft" >/dev/null 2>&1
+    gcc -O2 "$TMP_DIR/ritornello_test.c" -o "$TMP_DIR/ritornello_gcc"
+    RIT_S="$("$TMP_DIR/ritornello_strict")"
+    RIT_F="$("$TMP_DIR/ritornello_soft")"
+    RIT_G="$("$TMP_DIR/ritornello_gcc")"
+    if [ "$RIT_S" != "$RIT_G" ] || [ "$RIT_F" != "$RIT_G" ]; then
+        echo "FAIL: Ritornello runtime mismatch (strict='$RIT_S', soft='$RIT_F', gcc='$RIT_G')" >&2
+        exit 1
+    fi
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict -S "$TMP_DIR/ritornello_test.c" -o "$TMP_DIR/ritornello_test.s" >/dev/null 2>&1
+    grep -qE "; Stanza parse_packet_.*ritornello_" "$TMP_DIR/ritornello_test.s.pir" || { echo "FAIL: Ritornello stanza missing in P-IR"; exit 1; }
+    grep -qE "; Stanza multi_f64_.*ritornello_epilogue" "$TMP_DIR/ritornello_test.s.pir" || { echo "FAIL: multi_f64 ritornello_epilogue missing in P-IR"; exit 1; }
+    grep -qE "; Stanza multi_sret_.*ritornello_epilogue" "$TMP_DIR/ritornello_test.s.pir" || { echo "FAIL: multi_sret ritornello_epilogue missing in P-IR"; exit 1; }
+    RIT_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=strict "$TMP_DIR/ritornello_test.s.pir" -o "$TMP_DIR/ritornello_strict.mid" 2>&1)"
+    echo "$RIT_S5" | grep -q "Ritornello     :" || { echo "FAIL: Stage 5 Ritornello summary missing"; exit 1; }
+    echo "$RIT_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Stage 5 strict Ritornello Q.E.D. failed"; exit 1; }
+    RIT_S5_SOFT="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/ritornello_test.s.pir" -o "$TMP_DIR/ritornello_soft.mid" 2>&1)"
+    echo "$RIT_S5_SOFT" | grep -q "Ritornello     :" || { echo "FAIL: Stage 5 soft Ritornello summary missing"; exit 1; }
+    echo "$RIT_S5_SOFT" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Stage 5 soft Ritornello Q.E.D. failed"; exit 1; }
+    # Verify Stage 1 home-rhyme pinning + Stage 5 tamper canary on a Ritornello stanza
+    sbcl --script /dev/stdin "$TMP_DIR/ritornello_test.s.pir" "$TMP_DIR/ritornello_tamper.mid" << 'LISP_EOF' >/dev/null
+(let ((*load-verbose* nil) (*compile-verbose* nil) (*standard-output* (make-broadcast-stream)))
+  (with-open-file (in "canto-stage5.lisp" :direction :input)
+    (let ((*load-truename* (truename "canto-stage5.lisp"))
+          (*load-pathname* (pathname "canto-stage5.lisp")))
+      (loop for form = (read in nil :eof)
+            until (eq form :eof)
+            unless (and (consp form) (symbolp (car form))
+                        (string-equal (symbol-name (car form)) "MAIN")
+                        (null (cdr form)))
+              do (eval form)))))
+(let* ((args (cdr sb-ext:*posix-argv*))
+       (pir-path (first args))
+       (mid-path (second args))
+       (pir (with-open-file (in pir-path)
+              (let ((s (make-string (file-length in))))
+                (read-sequence s in) s)))
+       (stanzas (canto.stage1:parse-pir pir)))
+  ;; Verify parse_packet's ritornello stanza shares parse_packet_entry's home end-rhyme
+  (let* ((entry (find "parse_packet_entry" stanzas :key #'canto.stage1::pir-stanza-name :test #'search))
+         (rit   (find-if (lambda (s)
+                           (let ((nm (canto.stage1::pir-stanza-name s)))
+                             (and (search "parse_packet_" nm) (search "ritornello_" nm))))
+                         stanzas))
+         (e-rhyme (canto.stage1::pir-line-terminal-token (first (canto.stage1::pir-stanza-lines entry))))
+         (r-rhyme (canto.stage1::pir-line-terminal-token (first (canto.stage1::pir-stanza-lines rit)))))
+    (assert (string-equal e-rhyme r-rhyme) ()
+            "Ritornello rhyme ~A did not match function home rhyme ~A" r-rhyme e-rhyme))
+  ;; Sign clean P-IR, then mutate a constant inside parse_packet's Ritornello stanza and verify dc != 0
+  (multiple-value-bind (ok _d seals)
+      (canto.stage5:compile-pir-to-midi pir mid-path :quiet t)
+    (declare (ignore _d))
+    (assert (and ok seals) () "Clean Ritornello signing failed")
+    (let* ((rit (find-if (lambda (s)
+                           (let ((nm (canto.stage1::pir-stanza-name s)))
+                             (and (search "parse_packet_" nm) (search "ritornello_" nm))))
+                         stanzas))
+           (pos (and rit (search (format nil "; Stanza ~A" (canto.stage1::pir-stanza-name rit)) pir)))
+           (imm-pos (and pos (search ", 1" pir :start2 pos)))
+           (tampered (if imm-pos
+                         (concatenate 'string (subseq pir 0 imm-pos) ", 42" (subseq pir (+ imm-pos 3)))
+                         (error "Could not locate ', 1' in Ritornello stanza for tamper test"))))
+      (multiple-value-bind (tok _d2 _s2)
+          (canto.stage5:compile-pir-to-midi tampered mid-path :expected-seals seals :quiet t)
+        (declare (ignore _d2 _s2))
+        (assert (null tok) () "Expected Ritornello tamper to break D12 attestation (dc != 0)")))))
+LISP_EOF
+    echo "PASS: Ritornello CFG Deduplication + Home-Rhyme Pinning + Stage 5 Tutti & Tamper Canary ($RIT_S)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

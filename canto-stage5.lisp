@@ -485,7 +485,7 @@ preventing chromatic clashes between melody passing tones and a modulated Tonnet
 (defun stanza-function-group (stanza-name)
   "Extract the owning C function name from a CANTO stanza label (e.g. 'sum8_entry_s1' -> 'sum8')."
   (let* ((s (or stanza-name "anon"))
-         (markers '("_entry" "_then_" "_else_" "_endif_" "_loop_" "_body_" "_done_"
+         (markers '("_entry" "_ritornello" "_then_" "_else_" "_endif_" "_loop_" "_body_" "_done_"
                     "_for_" "_do_" "_sw_" "_tern_" "_land_" "_lor_" "_clbl_" "_s0" "_s1"
                     "_s2" "_s3" "_s4" "_s5" "_s6" "_s7" "_s8" "_s9"))
          (cut (length s)))
@@ -496,18 +496,20 @@ preventing chromatic clashes between melody passing tones and a modulated Tonnet
     (subseq s 0 cut)))
 
 (defun stanza-role-kind (stanza-name)
-  "Classify stanza control-flow role for motific transformation: :prime, :inverted, or :retrograde."
+  "Classify stanza control-flow role for motific transformation: :ritornello, :prime, :inverted, or :retrograde."
   (let ((s (string-downcase (or stanza-name ""))))
     (cond
+      ((search "ritornello" s) :ritornello)
       ((or (search "_loop_" s) (search "_for_" s) (search "_do_" s)) :retrograde)
       ((or (search "_then_" s) (search "_else_" s) (search "_sw_" s) (search "_tern_" s)) :inverted)
       (t :prime))))
 
-(defun modulate-related-key (home-triad stanza-offset is-last-in-fn)
-  "Keep stanzas within a function in closely related tonalities (I -> V -> vi/III -> IV -> I)."
+(defun modulate-related-key (home-triad stanza-offset is-last-in-fn &optional is-ritornello-p)
+  "Keep stanzas within a function in closely related tonalities (I -> V -> vi/III -> IV -> I).
+Ritornello refrains always return to the function's home tonic (concerto grosso tutti)."
   (let ((r (triad-root home-triad))
         (m (triad-mode home-triad)))
-    (if (or is-last-in-fn (zerop stanza-offset))
+    (if (or is-ritornello-p is-last-in-fn (zerop stanza-offset))
         home-triad
         (case (mod stanza-offset 4)
           (1 (make-triad :root (mod (+ r 7) 12) :mode m))                                    ; Dominant (V / v)
@@ -529,12 +531,12 @@ preventing chromatic clashes between melody passing tones and a modulated Tonnet
             (aref pool (mod (ash h -9) 8)))))
 
 (defun motif-step-for-beat (motif role beat-idx)
-  "Fetch the beat's melodic interval under :prime, :inverted, or :retrograde transformation."
+  "Fetch the beat's melodic interval under :ritornello, :prime, :inverted, or :retrograde transformation."
   (let ((idx (mod beat-idx (length motif))))
     (ecase role
-      (:prime      (aref motif idx))
-      (:inverted   (- (aref motif idx)))
-      (:retrograde (aref motif (- (1- (length motif)) idx))))))
+      ((:prime :ritornello) (aref motif idx))
+      (:inverted            (- (aref motif idx)))
+      (:retrograde          (aref motif (- (1- (length motif)) idx))))))
 
 (defun choose-walking-bass (chord prev-bass mel-dir &key (min-p 36) (max-p 52))
   "Select root or 1st-inversion (3rd) bass note in [MIN-P..MAX-P] favoring stepwise & contrary motion."
@@ -796,6 +798,8 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
            (vl-transitions 0)
            (total-ornaments 0)
            (total-chords 0)
+           (total-ritornellos 0)
+           (total-ritornello-tutti 0)
            (total-poly-notes 0)
            (poly-canon-groups (make-hash-table :test #'equal))
            (poly-fugue-groups (make-hash-table :test #'equal))
@@ -834,6 +838,7 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                 n)
               for motif = (derive-function-motif fn-group)
               for role = (stanza-role-kind sname)
+              for is-ritornello = (eq role :ritornello)
               for lines = (canto.stage1::pir-stanza-lines stanza)
               for meter-kind = (stanza-meter-kind lines)
               for has-6op = (eq meter-kind :anapestic-6-8)
@@ -842,7 +847,8 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
               for climax-beat = (round (* 0.618 (max 1 total-beats)))
               for want-prog = (meter-kind-program meter-kind)
               for has-seal = (and expected-seals (< s-idx (length expected-seals)))
-              do (ecase meter-kind
+              do (when is-ritornello (incf total-ritornellos))
+                 (ecase meter-kind
                    (:iambic-4-4     (incf cnt-iambic))
                    (:choriambic-4-4 (incf cnt-choriamb))
                    (:anapestic-6-8  (incf cnt-anapestic)))
@@ -860,7 +866,7 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                    ;; while preserving exact D12 relative Tonnetz intervals & tamper drift!
                    (let* ((home-key (or (gethash fn-group fn-home-keys)
                                         (setf (gethash fn-group fn-home-keys) raw-tonic)))
-                          (target-tonic (modulate-related-key home-key fn-offset is-last-in-fn))
+                          (target-tonic (modulate-related-key home-key fn-offset is-last-in-fn is-ritornello))
                           (shift (mod (- (triad-root target-tonic) (triad-root raw-tonic)) 12))
                           (tonic (make-triad :root (mod (+ (triad-root raw-tonic) shift) 12)
                                              :mode (triad-mode raw-tonic)))
@@ -924,9 +930,10 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                         (incf total-vl-move
                                               (loop for a in prev-voiced for b in voiced sum (abs (- a b))))
                                         (incf vl-transitions))
-                                      ;; Track 2: Parsimonious Tonnetz String Ensemble
+                                      ;; Track 2: Parsimonious Tonnetz String Ensemble (firmer tutti on Ritornello)
                                       (dolist (p voiced)
-                                        (add-note t2-chords bar-start (max 15 (- line-bar 15)) 1 p 52))
+                                        (add-note t2-chords bar-start (max 15 (- line-bar 15)) 1 p
+                                                  (if is-ritornello 64 52)))
                                       ;; Track 3: Stepwise Walking Continuo Cello on Bjorklund E(k, n)
                                       (let ((walk-p bar-bass))
                                         (loop for slot in line-euclid
@@ -942,7 +949,9 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                                                       :dir dir :min-p 36 :max-p 52)))))
                                                    (add-note t3-bass (+ bar-start (* e-idx eighth))
                                                              (- eighth 12) 2 walk-p
-                                                             (if (or (zerop e-idx) (and has-6op (= e-idx 3))) 82 68))))
+                                                             (if (or (zerop e-idx) (and has-6op (= e-idx 3)))
+                                                                 (if is-ritornello 88 82)
+                                                                 68))))
                                       ;; Track 1: Cantus Firmus (Harpsichord / Positiv Organ / Baroque Lute by meter)
                                       (loop for op in ops
                                             for b-idx from 0
@@ -984,6 +993,11 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                                  (is-pad (max 20 (- op-step 6)))
                                                                  (t (max 20 (- op-step 18))))))
                                                      (add-note t1-melody note-tick dur 0 pitch vel)
+                                                     ;; Ritornello Baroque tutti refrain gesture: emphatic octave/unison doubling on stressed non-pad beats
+                                                     (when (and is-ritornello (not is-pad) (= stress 1))
+                                                       (let ((tutti-p (if (>= (- pitch 12) 55) (- pitch 12) pitch)))
+                                                         (incf total-ritornello-tutti)
+                                                         (add-note t1-melody note-tick dur 0 tutti-p (max 54 (- vel 8)))))
                                                      ;; Intra-core SIMD Chord: voice 2-wide packed ops as Baroque double stops
                                                      (when (and (not is-pad) (pir-op-is-chord-p mnem))
                                                        (let ((ds-pitch (nearest-midi-pitch (- pitch 4) chord-pcs
@@ -1069,6 +1083,9 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                   (if (> total-chords 0)
                       (format nil " | Chords: ~D (SSE2 double stops)" total-chords)
                       ""))
+          (when (> total-ritornellos 0)
+            (format t "  Ritornello     : ~D refrain stanza(s) in home key (~D tutti accents)~%"
+                    total-ritornellos total-ritornello-tutti))
           (when (> total-poly-notes 0)
             (format t "  Polyphony      : ~D canon voice(s), ~D fugue voice(s) (~D contrapuntal Track-4 notes)~%"
                     (hash-table-count poly-canon-groups)
