@@ -832,6 +832,100 @@ EOF
     "$TMP_DIR/phase_a_chords_strict"
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/phase_a_chords.c" -o "$TMP_DIR/phase_a_chords_soft" >/dev/null 2>&1
     "$TMP_DIR/phase_a_chords_soft" >/dev/null
+
+    # Phase B verification: Multi-Core Polyphony (#pragma canto canon + fugue/voice + Track 4 MIDI)
+    cat << 'EOF' > "$TMP_DIR/phase_b_polyphony.c"
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+static uint32_t run_canon(int n) {
+    double *A = (double *)malloc((size_t)n * (size_t)n * sizeof(double));
+    double *B = (double *)malloc((size_t)n * (size_t)n * sizeof(double));
+    double *C = (double *)malloc((size_t)n * (size_t)n * sizeof(double));
+    int i;
+    for (i = 0; i < n * n; i++) {
+        A[i] = (double)((i * 17 + 3) % 97) * 0.01;
+        B[i] = (double)((i * 31 + 7) % 89) * 0.01;
+        C[i] = 0.0;
+    }
+    #pragma canto canon
+    for (i = 0; i < n; i++) {
+        int j, k;
+        int ci = i * n;
+        for (k = 0; k < n; k++) {
+            double aik = A[ci + k];
+            int bk = k * n;
+            #pragma canto chord
+            for (j = 0; j < n; j++) {
+                C[ci + j] = C[ci + j] + aik * B[bk + j];
+            }
+        }
+    }
+    uint32_t h = 2166136261u;
+    for (i = 0; i < n * n; i++) {
+        uint64_t bits = (uint64_t)(long long)(C[i] * 1000000.0);
+        h ^= (uint32_t)(bits & 0xffffffffu); h *= 16777619u;
+        h ^= (uint32_t)(bits >> 32);         h *= 16777619u;
+    }
+    free(A); free(B); free(C);
+    return h;
+}
+
+static long run_fugue(int n) {
+    long r0 = 0, r1 = 0, r2 = 0;
+    int *arr = (int *)malloc((size_t)n * sizeof(int));
+    int i;
+    for (i = 0; i < n; i++) arr[i] = (i * 13 + 5) % 101;
+    #pragma canto fugue
+    {
+        #pragma canto voice
+        {
+            long s = 0;
+            for (int k = 0; k < n; k++) s += (long)arr[k];
+            r0 = s;
+        }
+        #pragma canto voice
+        {
+            long s = 0;
+            for (int k = 0; k < n; k++) s += (long)arr[k] * (long)arr[k];
+            r1 = s;
+        }
+        #pragma canto voice
+        {
+            long s = 0;
+            for (int k = 0; k < n; k++) s ^= ((long)arr[k] << (k & 7));
+            r2 = s;
+        }
+    }
+    free(arr);
+    return r0 + r1 + r2;
+}
+
+int main(void) {
+    printf("canon=0x%08x fugue=%ld\n", run_canon(64), run_fugue(20000));
+    return 0;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/phase_b_polyphony.c" -o "$TMP_DIR/phase_b_polyphony" >/dev/null 2>&1
+    PB_1T="$(CANTO_VOICES=1 "$TMP_DIR/phase_b_polyphony")"
+    PB_6T="$(CANTO_VOICES=6 "$TMP_DIR/phase_b_polyphony")"
+    gcc -O2 "$TMP_DIR/phase_b_polyphony.c" -o "$TMP_DIR/phase_b_polyphony_gcc"
+    PB_GCC="$("$TMP_DIR/phase_b_polyphony_gcc")"
+    if [ "$PB_1T" != "$PB_6T" ] || [ "$PB_1T" != "$PB_GCC" ]; then
+        echo "FAIL: Phase B polyphony mismatch (1T='$PB_1T', 6T='$PB_6T', gcc='$PB_GCC')" >&2
+        exit 1
+    fi
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/phase_b_polyphony.c" -o "$TMP_DIR/phase_b_polyphony.s" >/dev/null 2>&1
+    PB_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/phase_b_polyphony.s.pir" -o "$TMP_DIR/phase_b_polyphony_s5.mid" 2>&1)"
+    echo "$PB_S5" | grep -q "Polyphony      : 1 canon voice(s), 3 fugue voice(s)" || { echo "FAIL: Phase B Stage 5 polyphony metadata missing"; exit 1; }
+    echo "$PB_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Phase B Stage 5 Q.E.D. failed"; exit 1; }
+    # Verify non-polyphony binary does NOT pull in __canto_canon_run
+    if nm -u "$TMP_DIR/phase_a_chords_soft" 2>/dev/null | grep -q "__canto_canon_run"; then
+        echo "FAIL: non-polyphony binary unexpectedly referenced polyphony runtime" >&2
+        exit 1
+    fi
+    echo "PASS: Phase B Multi-Core Polyphony (#pragma canto canon + fugue/voice + Track-4 MIDI: $PB_6T)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

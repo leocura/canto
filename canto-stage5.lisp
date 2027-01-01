@@ -742,6 +742,22 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
   "Return T if P-IR opcode MNEM is a 2-wide SIMD chord (double-stop) instruction."
   (member mnem '("vmov" "vadd" "vsub" "vmul" "vload" "vstore") :test #'string=))
 
+(defun fn-group-polyphony-kind (fn-group)
+  "Return :CANON or :FUGUE if FN-GROUP is an outlined multi-core polyphony worker, else NIL."
+  (cond
+    ((and (>= (length fn-group) 14) (string= (subseq fn-group 0 14) "__canto_canon_")) :canon)
+    ((and (>= (length fn-group) 14) (string= (subseq fn-group 0 14) "__canto_fugue_")) :fugue)
+    (t nil)))
+
+(defun fugue-voice-shift (fn-group)
+  "Derive a contrapuntal transposition interval (in semitones) from a fugue voice suffix _vK."
+  (let* ((pos (search "_v" fn-group :from-end t))
+         (vid (if pos (or (parse-integer fn-group :start (+ pos 2) :junk-allowed t) 0) 0)))
+    (case (mod vid 3)
+      (0 7)    ; Answer at the 5th
+      (1 -5)   ; Subdominant countersubject
+      (otherwise 12)))) ; Octave stretto
+
 (defun compile-pir-to-midi (pir-text output-path &key (bpm 108) (allow-slant-coercion nil) (expected-seals nil) (isa :fixed32) (meter-mode :strict) (quiet nil))
   (multiple-value-bind (ok diags)
       (canto.stage1:verify-pir pir-text :allow-slant-coercion allow-slant-coercion :isa isa)
@@ -764,6 +780,8 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                   (make-midi-ev :tick 0 :order 1 :bytes (ev-program-change 1 48)))))
            (t3-bass   (list (list (make-midi-ev :tick 0 :order 1 :bytes (meta-track-name "Euclidean Continuo (Cello)"))
                                   (make-midi-ev :tick 0 :order 1 :bytes (ev-program-change 2 42)))))
+           (t4-poly   (list (list (make-midi-ev :tick 0 :order 1 :bytes (meta-track-name "Polyphonic Answer (Violin)"))
+                                  (make-midi-ev :tick 0 :order 1 :bytes (ev-program-change 3 40)))))
            (cur-tick 0)
            (cur-ts-num nil)
            (cur-ts-den nil)
@@ -778,6 +796,9 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
            (vl-transitions 0)
            (total-ornaments 0)
            (total-chords 0)
+           (total-poly-notes 0)
+           (poly-canon-groups (make-hash-table :test #'equal))
+           (poly-fugue-groups (make-hash-table :test #'equal))
            (total-mel-beats 0)
            (cnt-iambic 0)
            (cnt-choriamb 0)
@@ -805,6 +826,7 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
               for s-idx from 0
               for sname = (canto.stage1::pir-stanza-name stanza)
               for fn-group = (stanza-function-group sname)
+              for poly-kind = (fn-group-polyphony-kind fn-group)
               for next-fn-group = (when next-stanza (stanza-function-group (canto.stage1::pir-stanza-name next-stanza)))
               for is-last-in-fn = (or (null next-stanza) (not (string= fn-group next-fn-group)))
               for fn-offset = (let ((n (gethash fn-group fn-stanza-idx 0)))
@@ -969,6 +991,20 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                          (when (/= ds-pitch pitch)
                                                            (incf total-chords)
                                                            (add-note t1-melody note-tick dur 0 ds-pitch (max 42 (- vel 12))))))
+                                                     ;; Multi-core Polyphony: staggered contrapuntal Answer on Track 4 (Ch 3)
+                                                     (when (and poly-kind (not is-pad))
+                                                       (if (eq poly-kind :canon)
+                                                           (setf (gethash fn-group poly-canon-groups) t)
+                                                           (setf (gethash fn-group poly-fugue-groups) t))
+                                                       (let* ((shift (if (eq poly-kind :canon) 7 (fugue-voice-shift fn-group)))
+                                                              (delay (if (eq poly-kind :canon)
+                                                                         line-bar
+                                                                         (truncate line-bar 2)))
+                                                              (ans-pitch (nearest-midi-pitch (+ pitch shift) local-scale
+                                                                                             :min-p 60 :max-p 86)))
+                                                         (incf total-poly-notes)
+                                                         (add-note t4-poly (+ note-tick delay) dur 3 ans-pitch
+                                                                   (max 46 (- vel 10)))))
                                                      (when orn-p
                                                        (incf total-ornaments)
                                                        (emit-nonoverlapping-ornament
@@ -990,6 +1026,13 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                            (incf total-gradus cadence-vg)
                            (incf beat-samples)
                            (setf peak-gradus (max peak-gradus cadence-vg))
+                           (when poly-kind
+                             (let ((cad-pitch (nearest-midi-pitch (+ 72 (triad-root tonic))
+                                                                  (triad-pitch-classes tonic)
+                                                                  :min-p 64 :max-p 84)))
+                               (add-note t4-poly (+ cur-tick (truncate stanza-bar 2))
+                                         (max 30 (- (truncate stanza-bar 2) 15))
+                                         3 cad-pitch 74)))
                            (setf cur-tick new-tick
                                  prev-voiced new-voiced
                                  prev-bass new-bass
@@ -1026,6 +1069,11 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                   (if (> total-chords 0)
                       (format nil " | Chords: ~D (SSE2 double stops)" total-chords)
                       ""))
+          (when (> total-poly-notes 0)
+            (format t "  Polyphony      : ~D canon voice(s), ~D fugue voice(s) (~D contrapuntal Track-4 notes)~%"
+                    (hash-table-count poly-canon-groups)
+                    (hash-table-count poly-fugue-groups)
+                    total-poly-notes))
           (format t "  Meter Mode     : ~A~%"
                   (if soft-p
                       (format nil "soft (honest spliced/odd-meter, ~D pads elided, ~D empty bars skipped)"
@@ -1040,10 +1088,12 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                   (if all-closed-p "Q.E.D. (VERIFIED)" "TAMPER DETECTED (dc != 0)")
                   output-path))
         (write-smf output-path
-                   (list (build-track-chunk (car t0-meta))
-                         (build-track-chunk (car t1-melody))
-                         (build-track-chunk (car t2-chords))
-                         (build-track-chunk (car t3-bass)))
+                   (append (list (build-track-chunk (car t0-meta))
+                                 (build-track-chunk (car t1-melody))
+                                 (build-track-chunk (car t2-chords))
+                                 (build-track-chunk (car t3-bass)))
+                           (when (> total-poly-notes 0)
+                             (list (build-track-chunk (car t4-poly)))))
                    :ppq ppq)
         (values (if all-closed-p output-path nil) diags all-seals)))))
 

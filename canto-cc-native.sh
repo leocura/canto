@@ -329,27 +329,53 @@ compile_c_to_obj() {
     fi
 }
 
+POLYPHONY_LINK_FLAGS=()
+maybe_link_polyphony_runtime() {
+    # Auto-link runtime/canto_polyphony.c + -lpthread ONLY when linked objects
+    # reference __canto_canon_run or __canto_fugue_run (zero overhead for normal C).
+    local tmp_dir="$1"
+    shift
+    local need=0
+    local obj
+    for obj in "$@"; do
+        if [ -f "$obj" ] && nm -u "$obj" 2>/dev/null | grep -Eq '(^|[[:space:]])(__canto_canon_run|__canto_fugue_run)$'; then
+            need=1
+            break
+        fi
+    done
+    if [ "$need" -eq 1 ]; then
+        local poly_obj="${tmp_dir}/canto_polyphony.o"
+        gcc -O2 -pthread -c "${CANTO_DIR}/runtime/canto_polyphony.c" -o "$poly_obj"
+        POLYPHONY_LINK_FLAGS=("$poly_obj" -lpthread)
+    else
+        POLYPHONY_LINK_FLAGS=()
+    fi
+}
+
 # Pure link or compiler-probe invocations (no .c sources)
 if [ "${#C_FILES[@]}" -eq 0 ]; then
-    if [ "$MIDI_LEVEL" != "omit" ] && [ "$IS_COMPILE" -eq 0 ] && [ "${#OBJ_FILES[@]}" -gt 0 ]; then
-        gcc "${PASSTHROUGH_ARGS[@]}"
-        TARGET="${OUT_FILE:-a.out}"
-        LINK_PIRS=()
-        for obj in "${OBJ_FILES[@]}"; do
-            if [ -s "${obj}.pir" ]; then
-                LINK_PIRS+=("${obj}.pir")
-            fi
-        done
-        if [ "${#LINK_PIRS[@]}" -gt 0 ] && [ -f "$TARGET" ]; then
-            TMP_DIR="$(mktemp -d)"
-            trap 'rm -rf "$TMP_DIR"' EXIT
-            COMBINED_PIR="${TMP_DIR}/combined.pir"
-            : > "$COMBINED_PIR"
-            for p in "${LINK_PIRS[@]}"; do
-                cat "$p" >> "$COMBINED_PIR"
-                printf '\n' >> "$COMBINED_PIR"
+    if [ "$IS_COMPILE" -eq 0 ] && [ "${#OBJ_FILES[@]}" -gt 0 ]; then
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        maybe_link_polyphony_runtime "$TMP_DIR" "${OBJ_FILES[@]}"
+        gcc "${PASSTHROUGH_ARGS[@]}" "${POLYPHONY_LINK_FLAGS[@]}"
+        if [ "$MIDI_LEVEL" != "omit" ]; then
+            TARGET="${OUT_FILE:-a.out}"
+            LINK_PIRS=()
+            for obj in "${OBJ_FILES[@]}"; do
+                if [ -s "${obj}.pir" ]; then
+                    LINK_PIRS+=("${obj}.pir")
+                fi
             done
-            emit_merged_midi_for_target "$TARGET" "$COMBINED_PIR"
+            if [ "${#LINK_PIRS[@]}" -gt 0 ] && [ -f "$TARGET" ]; then
+                COMBINED_PIR="${TMP_DIR}/combined.pir"
+                : > "$COMBINED_PIR"
+                for p in "${LINK_PIRS[@]}"; do
+                    cat "$p" >> "$COMBINED_PIR"
+                    printf '\n' >> "$COMBINED_PIR"
+                done
+                emit_merged_midi_for_target "$TARGET" "$COMBINED_PIR"
+            fi
         fi
         exit 0
     fi
@@ -413,7 +439,8 @@ if [ "$IS_COMPILE" -eq 0 ]; then
         esac
         ai=$((ai + 1))
     done
-    gcc "${LINK_ARGS[@]}"
+    maybe_link_polyphony_runtime "$TMP_DIR" "${LINK_OBJS[@]}"
+    gcc "${LINK_ARGS[@]}" "${POLYPHONY_LINK_FLAGS[@]}"
     if [ "$MIDI_LEVEL" != "omit" ] && [ -f "$TARGET" ]; then
         if [ "$SINGLE_TU_FAST" -eq 1 ]; then
             embed_midi_for_target "$TARGET" "$TARGET"

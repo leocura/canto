@@ -34,6 +34,20 @@
 (defvar *extra-globals* nil
   "Anonymous static globals synthesized during lowering (e.g., file-scope compound literals, wide strings).")
 (defvar *extra-global-idx* 0)
+(defvar *extra-structs* nil
+  "Synthetic mini-struct definitions emitted during lowering (e.g., polyphony closure environments).")
+(defvar *extra-fns* nil
+  "Synthetic static mini-fn definitions emitted during lowering (e.g., canon/fugue worker voices).")
+(defvar *extra-externs* nil
+  "Synthetic mini-extern prototypes emitted during lowering (e.g., __canto_canon_run, __canto_fugue_run).")
+(defvar *extra-extern-names* nil
+  "Hash table deduplicating synthetic mini-extern prototypes within a translation unit.")
+(defvar *polyphony-idx* 0
+  "Monotonic counter for synthetic polyphony env structs and worker function names.")
+(defvar *cur-fn-name* nil
+  "Name of the C function currently being lowered.")
+(defvar *fn-var-types* nil
+  "Per-function map of alpha-renamed local/parameter variable names -> MiniSurface types.")
 (defvar *fn-used-names* nil
   "Per-function alpha-renaming set so GNU statement expressions inside expressions rename locals cleanly.")
 
@@ -588,6 +602,8 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
                           (setf (gethash raw-name used-names) t)
                           raw-name))))
              (setf (gethash raw-name cur-frame) final-name)
+             (when *fn-var-types*
+               (setf (gethash final-name *fn-var-types*) mty))
              (push `(canto.mini::mini-let ,final-name ,mty ,minit) out)))
           (:block
            (push `(canto.mini::mini-block
@@ -632,17 +648,35 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
                                              (return cand))
                                   (progn (setf (gethash raw-name used-names) t) raw-name))))
                        (setf (gethash raw-name for-frame) final-name)
+                       (when *fn-var-types*
+                         (setf (gethash final-name *fn-var-types*) mty))
                        (push `(canto.mini::mini-let ,final-name ,mty ,minit) init-out))
                      (dolist (s (lower-c-stmts (list ist) env-stack used-names cstate))
                        (push s init-out))))
-               (let ((mcond (when (third st) (lower-c-expr (third st) env-stack cstate)))
-                     (mstep (lower-c-stmts (fourth st) env-stack used-names cstate))
-                     (mbody (lower-c-stmts (fifth st) env-stack used-names cstate))
-                     (mhint (sixth st)))
+               (let* ((mcond (when (third st) (lower-c-expr (third st) env-stack cstate)))
+                      (mstep (lower-c-stmts (fourth st) env-stack used-names cstate))
+                      (mbody (lower-c-stmts (fifth st) env-stack used-names cstate))
+                      (hints (nthcdr 5 st))
+                      (canon-p (member :canon hints :test #'eq))
+                      (chord-p (member :chord hints :test #'eq))
+                      (init-rev (nreverse init-out)))
                  (pop env-stack)
-                 (push `(canto.mini::mini-for ,(nreverse init-out) ,mcond ,mstep ,mbody
-                                              ,@(when mhint (list mhint)))
-                       out)))))
+                 (let ((outlined (when canon-p
+                                   (outline-canto-canon init-rev mcond mstep mbody))))
+                   (if outlined
+                       (push outlined out)
+                       (push `(canto.mini::mini-for ,init-rev ,mcond ,mstep ,mbody
+                                                    ,@(when chord-p (list :chord)))
+                             out)))))))
+          (:canto-fugue
+           (push (outline-canto-fugue (second st) env-stack used-names cstate) out))
+          (:canto-voice
+           (let ((inner (second st)))
+             (dolist (s (lower-c-stmts (if (and (consp inner) (eq (car inner) :block))
+                                           (second inner)
+                                           (list inner))
+                                       env-stack used-names cstate))
+               (push s out))))
           (:switch
            (push `(canto.mini::mini-switch
                    ,(lower-c-expr (second st) env-stack cstate)
@@ -661,6 +695,406 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
     (nreverse out)))
 
 ;;; ===========================================================================
+;;; 2b. Phase B Multi-Core Polyphony Outlining (#pragma canto canon / fugue)
+;;; ===========================================================================
+
+(defun ensure-polyphony-extern (name)
+  "Emit a deduplicated synthetic mini-extern for the CANTO polyphony runtime."
+  (unless (and *extra-extern-names* (gethash name *extra-extern-names*))
+    (when *extra-extern-names*
+      (setf (gethash name *extra-extern-names*) t))
+    (cond
+      ((string= name "__canto_canon_run")
+       (push `(canto.mini::mini-extern "__canto_canon_run"
+                (("fn" (:ptr (:void)))
+                 ("env" (:ptr (:void)))
+                 ("total" (:i64))
+                 ("min_grain" (:i64)))
+                (:void) nil)
+             *extra-externs*))
+      ((string= name "__canto_fugue_run")
+       (push `(canto.mini::mini-extern "__canto_fugue_run"
+                (("fns" (:ptr (:ptr (:void))))
+                 ("env" (:ptr (:void)))
+                 ("count" (:i64)))
+                (:void) nil)
+             *extra-externs*)))))
+
+(defun mini-collect-inner-defs (form defs-ht)
+  "Collect all alpha-renamed variable names declared by mini-let inside FORM."
+  (when (consp form)
+    (if (eq (car form) 'canto.mini::mini-let)
+        (progn
+          (setf (gethash (second form) defs-ht) t)
+          (mini-collect-inner-defs (fourth form) defs-ht))
+        (dolist (el form)
+          (mini-collect-inner-defs el defs-ht)))))
+
+(defun mini-lvalue-root-var (lhs)
+  "Return the root variable name if LHS directly mutates a local variable or its struct fields."
+  (cond
+    ((not (consp lhs)) nil)
+    ((eq (car lhs) 'canto.mini::mini-var) (second lhs))
+    ((eq (car lhs) 'canto.mini::mini-field-val) (mini-lvalue-root-var (second lhs)))
+    (t nil)))
+
+(defun mini-collect-free-uses (form defs-ht refs-ht writes-ht addrs-ht)
+  "Walk lowered MiniSurface FORM, populating REFS-HT, WRITES-HT, ADDRS-HT for outer locals.
+Returns T if FORM contains a non-local control transfer (return or goto) that blocks outlining."
+  (let ((has-escape nil))
+    (labels ((walk (node)
+               (when (consp node)
+                 (case (car node)
+                   ((canto.mini::mini-return canto.mini::mini-c-goto)
+                    (setf has-escape t)
+                    (dolist (el (cdr node)) (walk el)))
+                   (canto.mini::mini-var
+                    (let ((nm (second node)))
+                      (when (and *fn-var-types*
+                                 (gethash nm *fn-var-types*)
+                                 (not (gethash nm defs-ht)))
+                        (setf (gethash nm refs-ht) t))))
+                   (canto.mini::mini-addr
+                    (let ((rv (mini-lvalue-root-var (second node))))
+                      (when (and rv *fn-var-types*
+                                 (gethash rv *fn-var-types*)
+                                 (not (gethash rv defs-ht)))
+                        (setf (gethash rv refs-ht) t
+                              (gethash rv writes-ht) t
+                              (gethash rv addrs-ht) t)))
+                    (walk (second node)))
+                   ((canto.mini::mini-assign canto.mini::mini-compound-assign)
+                    (let* ((lhs (if (eq (car node) 'canto.mini::mini-assign) (second node) (third node)))
+                           (rv  (mini-lvalue-root-var lhs)))
+                      (when (and rv *fn-var-types*
+                                 (gethash rv *fn-var-types*)
+                                 (not (gethash rv defs-ht)))
+                        (setf (gethash rv refs-ht) t
+                              (gethash rv writes-ht) t)))
+                    (dolist (el (cdr node)) (walk el)))
+                   ((canto.mini::mini-pre-inc canto.mini::mini-post-inc)
+                    (let ((rv (mini-lvalue-root-var (third node))))
+                      (when (and rv *fn-var-types*
+                                 (gethash rv *fn-var-types*)
+                                 (not (gethash rv defs-ht)))
+                        (setf (gethash rv refs-ht) t
+                              (gethash rv writes-ht) t)))
+                    (walk (third node)))
+                   (otherwise
+                    (dolist (el node) (walk el)))))))
+      (walk form)
+      has-escape)))
+
+(defun mini-rewrite-ptr-vars (form ptr-map)
+  "Rewrite references to by-pointer captured locals in FORM using PTR-MAP (var -> ptr-var)."
+  (cond
+    ((not (consp form)) form)
+    ((and (eq (car form) 'canto.mini::mini-addr)
+          (consp (second form))
+          (eq (car (second form)) 'canto.mini::mini-var)
+          (gethash (second (second form)) ptr-map))
+     `(canto.mini::mini-var ,(gethash (second (second form)) ptr-map)))
+    ((and (eq (car form) 'canto.mini::mini-var)
+          (gethash (second form) ptr-map))
+     `(canto.mini::mini-deref (canto.mini::mini-var ,(gethash (second form) ptr-map))))
+    (t
+     (mapcar (lambda (el) (mini-rewrite-ptr-vars el ptr-map)) form))))
+
+(defun mini-lit-val-p (expr val)
+  (and (consp expr)
+       (eq (car expr) 'canto.mini::mini-lit)
+       (eql (second expr) val)))
+
+(defun mini-unit-inc-step-p (mstep iv)
+  "Return T if MSTEP is a single-statement +1 increment of induction variable IV."
+  (when (and (= (length mstep) 1)
+             (consp (first mstep))
+             (eq (caar mstep) 'canto.mini::mini-expr-stmt))
+    (let ((ex (second (first mstep))))
+      (and (consp ex)
+           (or (and (member (car ex) '(canto.mini::mini-post-inc canto.mini::mini-pre-inc))
+                    (eq (second ex) :inc)
+                    (consp (third ex))
+                    (eq (car (third ex)) 'canto.mini::mini-var)
+                    (string= (second (third ex)) iv))
+               (and (eq (car ex) 'canto.mini::mini-compound-assign)
+                    (eq (second ex) :add)
+                    (consp (third ex))
+                    (eq (car (third ex)) 'canto.mini::mini-var)
+                    (string= (second (third ex)) iv)
+                    (mini-lit-val-p (fourth ex) 1))
+               (and (eq (car ex) 'canto.mini::mini-assign)
+                    (consp (second ex))
+                    (eq (car (second ex)) 'canto.mini::mini-var)
+                    (string= (second (second ex)) iv)
+                    (consp (third ex))
+                    (eq (car (third ex)) 'canto.mini::mini-binop)
+                    (eq (second (third ex)) :add)
+                    (consp (third (third ex)))
+                    (eq (car (third (third ex))) 'canto.mini::mini-var)
+                    (string= (second (third (third ex))) iv)
+                    (mini-lit-val-p (fourth (third ex)) 1)))))))
+
+(defun outline-canto-canon (init-out mcond mstep mbody)
+  "Outline a canonical `#pragma canto canon` 0..bound unit-step loop into a static worker
+function + closure env struct dispatched through `__canto_canon_run`.
+Returns a replacement MiniSurface statement, or NIL to fall back to sequential execution."
+  (let ((iv nil) (iv-ty nil) (iv-is-outer nil) (init-expr nil))
+    (cond
+      ((and (= (length init-out) 1)
+            (consp (first init-out))
+            (eq (caar init-out) 'canto.mini::mini-let))
+       (setf iv (second (first init-out))
+             iv-ty (third (first init-out))
+             init-expr (fourth (first init-out))
+             iv-is-outer nil))
+      ((and (= (length init-out) 1)
+            (consp (first init-out))
+            (eq (caar init-out) 'canto.mini::mini-expr-stmt)
+            (consp (second (first init-out)))
+            (eq (car (second (first init-out))) 'canto.mini::mini-assign)
+            (consp (second (second (first init-out))))
+            (eq (car (second (second (first init-out)))) 'canto.mini::mini-var))
+       (setf iv (second (second (second (first init-out))))
+             iv-ty (and *fn-var-types* (gethash iv *fn-var-types*))
+             init-expr (third (second (first init-out)))
+             iv-is-outer t)))
+    (unless (and iv iv-ty (mini-lit-val-p init-expr 0))
+      (return-from outline-canto-canon nil))
+    (unless (and (consp mcond)
+                 (eq (car mcond) 'canto.mini::mini-binop)
+                 (member (second mcond) '(:lt :le))
+                 (consp (third mcond))
+                 (eq (car (third mcond)) 'canto.mini::mini-var)
+                 (string= (second (third mcond)) iv))
+      (return-from outline-canto-canon nil))
+    (unless (mini-unit-inc-step-p mstep iv)
+      (return-from outline-canto-canon nil))
+    (let* ((cmp-op (second mcond))
+           (bound-expr (fourth mcond))
+           (defs-ht (make-hash-table :test #'equal))
+           (refs-ht (make-hash-table :test #'equal))
+           (writes-ht (make-hash-table :test #'equal))
+           (addrs-ht (make-hash-table :test #'equal)))
+      (mini-collect-inner-defs mbody defs-ht)
+      (when (mini-collect-free-uses mbody defs-ht refs-ht writes-ht addrs-ht)
+        (return-from outline-canto-canon nil))
+      (let* ((cap-names '()))
+        (maphash (lambda (nm _)
+                   (declare (ignore _))
+                   (unless (string= nm iv)
+                     (push nm cap-names)))
+                 refs-ht)
+        (setf cap-names (sort cap-names #'string<))
+        (let* ((id (incf *polyphony-idx*))
+               (env-struct-name (format nil "__canto_env_~D" id))
+               (worker-name (format nil "__canto_canon_~A_~D" (or *cur-fn-name* "fn") id))
+               (parent-env-var (format nil "__canto_env_v_~D" id))
+               (parent-tot-var (format nil "__canto_tot_~D" id))
+               (fields
+                 (if cap-names
+                     (mapcar (lambda (nm)
+                               (let ((mty (gethash nm *fn-var-types*)))
+                                 (if (and (consp mty) (eq (car mty) :array))
+                                     (list nm `(:ptr ,(second mty)))
+                                     (list nm mty))))
+                             cap-names)
+                     (list (list "_dummy" '(:i32)))))
+               (unpack-stmts
+                 (mapcar (lambda (f)
+                           (let ((nm (first f)) (fty (second f)))
+                             `(canto.mini::mini-let ,nm ,fty
+                                (canto.mini::mini-field-ptr (canto.mini::mini-var "__env") ,nm))))
+                         (if cap-names fields nil)))
+               (worker-body
+                 `((canto.mini::mini-let "__env" (:ptr (:struct ,env-struct-name))
+                     (canto.mini::mini-cast (:ptr (:struct ,env-struct-name))
+                                            (canto.mini::mini-var "__env_raw")))
+                   ,@unpack-stmts
+                   (canto.mini::mini-for
+                     ((canto.mini::mini-let ,iv ,iv-ty
+                        (canto.mini::mini-cast ,iv-ty (canto.mini::mini-var "__lo"))))
+                     (canto.mini::mini-binop :lt
+                       (canto.mini::mini-var ,iv)
+                       (canto.mini::mini-cast ,iv-ty (canto.mini::mini-var "__hi")))
+                     ((canto.mini::mini-expr-stmt
+                        (canto.mini::mini-post-inc :inc (canto.mini::mini-var ,iv))))
+                     ,mbody)))
+               (pack-stmts
+                 (mapcar (lambda (nm)
+                           `(canto.mini::mini-expr-stmt
+                              (canto.mini::mini-assign
+                                (canto.mini::mini-field-val (canto.mini::mini-var ,parent-env-var) ,nm)
+                                (canto.mini::mini-var ,nm))))
+                         cap-names))
+               (total-expr
+                 (if (eq cmp-op :le)
+                     `(canto.mini::mini-binop :add
+                        (canto.mini::mini-cast (:i64) ,bound-expr)
+                        (canto.mini::mini-lit 1 (:i64)))
+                     `(canto.mini::mini-cast (:i64) ,bound-expr))))
+          (push `(canto.mini::mini-struct ,env-struct-name ,fields nil) *extra-structs*)
+          (push `(canto.mini::mini-fn ,worker-name
+                   (("__env_raw" (:ptr (:void))) ("__lo" (:i64)) ("__hi" (:i64)))
+                   (:void)
+                   ,worker-body
+                   t nil)
+                *extra-fns*)
+          (ensure-polyphony-extern "__canto_canon_run")
+          `(canto.mini::mini-block
+            ((canto.mini::mini-let ,parent-env-var (:struct ,env-struct-name) nil)
+             ,@pack-stmts
+             (canto.mini::mini-let ,parent-tot-var (:i64) ,total-expr)
+             (canto.mini::mini-expr-stmt
+               (canto.mini::mini-call "__canto_canon_run"
+                 ((canto.mini::mini-cast (:ptr (:void)) (canto.mini::mini-var ,worker-name))
+                  (canto.mini::mini-cast (:ptr (:void))
+                                         (canto.mini::mini-addr (canto.mini::mini-var ,parent-env-var)))
+                  (canto.mini::mini-var ,parent-tot-var)
+                  (canto.mini::mini-lit 2 (:i64)))))
+             ,@(when iv-is-outer
+                 `((canto.mini::mini-if
+                     (canto.mini::mini-binop :gt (canto.mini::mini-var ,parent-tot-var)
+                                                 (canto.mini::mini-lit 0 (:i64)))
+                     ((canto.mini::mini-expr-stmt
+                        (canto.mini::mini-assign (canto.mini::mini-var ,iv)
+                                                 (canto.mini::mini-cast ,iv-ty
+                                                                        (canto.mini::mini-var ,parent-tot-var)))))
+                     ((canto.mini::mini-expr-stmt
+                        (canto.mini::mini-assign (canto.mini::mini-var ,iv)
+                                                 (canto.mini::mini-lit 0))))))))))))))
+
+(defun outline-canto-fugue (raw-stmts env-stack used-names cstate)
+  "Outline a `#pragma canto fugue { #pragma canto voice { ... } ... }` block into parallel
+static voice functions dispatched through `__canto_fugue_run`."
+  (let ((non-empty (remove-if #'null raw-stmts)))
+    (unless (and (>= (length non-empty) 2)
+                 (every (lambda (s) (and (consp s) (eq (car s) :canto-voice))) non-empty))
+      (return-from outline-canto-fugue
+        `(canto.mini::mini-block ,(lower-c-stmts raw-stmts env-stack used-names cstate))))
+    (let* ((lowered-voices
+             (mapcar (lambda (vs)
+                       (let ((inner (second vs)))
+                         (lower-c-stmts (if (and (consp inner) (eq (car inner) :block))
+                                            (second inner)
+                                            (list inner))
+                                        env-stack used-names cstate)))
+                     non-empty))
+           (all-refs (make-hash-table :test #'equal))
+           (all-writes (make-hash-table :test #'equal))
+           (voice-refs-list '())
+           (any-escape nil))
+      (dolist (vb lowered-voices)
+        (let ((defs-ht (make-hash-table :test #'equal))
+              (refs-ht (make-hash-table :test #'equal))
+              (writes-ht (make-hash-table :test #'equal))
+              (addrs-ht (make-hash-table :test #'equal)))
+          (mini-collect-inner-defs vb defs-ht)
+          (when (mini-collect-free-uses vb defs-ht refs-ht writes-ht addrs-ht)
+            (setf any-escape t))
+          (maphash (lambda (k v) (declare (ignore v)) (setf (gethash k all-refs) t)) refs-ht)
+          (maphash (lambda (k v) (declare (ignore v)) (setf (gethash k all-writes) t)) writes-ht)
+          (maphash (lambda (k v) (declare (ignore v)) (setf (gethash k all-writes) t)) addrs-ht)
+          (push refs-ht voice-refs-list)))
+      (setf voice-refs-list (nreverse voice-refs-list))
+      (when any-escape
+        (return-from outline-canto-fugue
+          `(canto.mini::mini-block
+            ,(mapcar (lambda (vb) `(canto.mini::mini-block ,vb)) lowered-voices))))
+      (let* ((cap-names '()))
+        (maphash (lambda (nm _) (declare (ignore _)) (push nm cap-names)) all-refs)
+        (setf cap-names (sort cap-names #'string<))
+        (let* ((id (incf *polyphony-idx*))
+               (env-struct-name (format nil "__canto_env_~D" id))
+               (parent-env-var (format nil "__canto_env_v_~D" id))
+               (parent-fns-var (format nil "__canto_fns_~D" id))
+               (nvoices (length lowered-voices))
+               (cap-info
+                 (mapcar (lambda (nm)
+                           (let ((mty (gethash nm *fn-var-types*)))
+                             (cond
+                               ((and (consp mty) (eq (car mty) :array))
+                                (list nm :array `(:ptr ,(second mty))))
+                               ((gethash nm all-writes)
+                                (list nm :by-ptr `(:ptr ,mty)))
+                               (t
+                                (list nm :by-val mty)))))
+                         cap-names))
+               (fields
+                 (if cap-info
+                     (mapcar (lambda (ci) (list (first ci) (third ci))) cap-info)
+                     (list (list "_dummy" '(:i32)))))
+               (voice-fn-names '()))
+          (push `(canto.mini::mini-struct ,env-struct-name ,fields nil) *extra-structs*)
+          (loop for vb in lowered-voices
+                for vrefs in voice-refs-list
+                for k from 0
+                for vfn-name = (format nil "__canto_fugue_~A_~D_v~D" (or *cur-fn-name* "fn") id k)
+                do (push vfn-name voice-fn-names)
+                   (let ((ptr-map (make-hash-table :test #'equal))
+                         (unpack-stmts '()))
+                     (dolist (ci cap-info)
+                       (destructuring-bind (nm mode fty) ci
+                         (when (gethash nm vrefs)
+                           (if (eq mode :by-ptr)
+                               (let ((pnm (format nil "__ptr_~A" nm)))
+                                 (setf (gethash nm ptr-map) pnm)
+                                 (push `(canto.mini::mini-let ,pnm ,fty
+                                          (canto.mini::mini-field-ptr (canto.mini::mini-var "__env") ,nm))
+                                       unpack-stmts))
+                               (push `(canto.mini::mini-let ,nm ,fty
+                                        (canto.mini::mini-field-ptr (canto.mini::mini-var "__env") ,nm))
+                                     unpack-stmts)))))
+                     (let* ((rewritten (if (> (hash-table-count ptr-map) 0)
+                                           (mini-rewrite-ptr-vars vb ptr-map)
+                                           vb))
+                            (vbody
+                              `((canto.mini::mini-let "__env" (:ptr (:struct ,env-struct-name))
+                                  (canto.mini::mini-cast (:ptr (:struct ,env-struct-name))
+                                                         (canto.mini::mini-var "__env_raw")))
+                                ,@(nreverse unpack-stmts)
+                                ,@rewritten)))
+                       (push `(canto.mini::mini-fn ,vfn-name
+                                (("__env_raw" (:ptr (:void))))
+                                (:void)
+                                ,vbody
+                                t nil)
+                             *extra-fns*))))
+          (setf voice-fn-names (nreverse voice-fn-names))
+          (ensure-polyphony-extern "__canto_fugue_run")
+          (let ((pack-stmts
+                  (mapcar (lambda (ci)
+                            (destructuring-bind (nm mode fty) ci
+                              (declare (ignore fty))
+                              `(canto.mini::mini-expr-stmt
+                                 (canto.mini::mini-assign
+                                   (canto.mini::mini-field-val (canto.mini::mini-var ,parent-env-var) ,nm)
+                                   ,(if (eq mode :by-ptr)
+                                        `(canto.mini::mini-addr (canto.mini::mini-var ,nm))
+                                        `(canto.mini::mini-var ,nm))))))
+                          cap-info))
+                (fn-init-stmts
+                  (loop for vfn in voice-fn-names
+                        for k from 0
+                        collect `(canto.mini::mini-expr-stmt
+                                   (canto.mini::mini-assign
+                                     (canto.mini::mini-index (canto.mini::mini-var ,parent-fns-var)
+                                                             (canto.mini::mini-lit ,k))
+                                     (canto.mini::mini-cast (:ptr (:void))
+                                                            (canto.mini::mini-var ,vfn)))))))
+            `(canto.mini::mini-block
+              ((canto.mini::mini-let ,parent-env-var (:struct ,env-struct-name) nil)
+               ,@pack-stmts
+               (canto.mini::mini-let ,parent-fns-var (:array (:ptr (:void)) ,nvoices) nil)
+               ,@fn-init-stmts
+               (canto.mini::mini-expr-stmt
+                 (canto.mini::mini-call "__canto_fugue_run"
+                   ((canto.mini::mini-var ,parent-fns-var)
+                    (canto.mini::mini-cast (:ptr (:void))
+                                           (canto.mini::mini-addr (canto.mini::mini-var ,parent-env-var)))
+                    (canto.mini::mini-lit ,nvoices (:i64)))))))))))))
+
+;;; ===========================================================================
 ;;; 3. Translation Unit Lowering (Vacietis Unit -> CANTO MiniSurface Module)
 ;;; ===========================================================================
 
@@ -668,6 +1102,11 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
   "Lower a parsed Vacietis C translation unit plist into a CANTO Layer-6 mini-module AST."
   (let* ((*extra-globals* '())
          (*extra-global-idx* 0)
+         (*extra-structs* '())
+         (*extra-fns* '())
+         (*extra-externs* '())
+         (*extra-extern-names* (make-hash-table :test #'equal))
+         (*polyphony-idx* 0)
          (cstate  (getf unit :state))
          (structs '())
          (externs '())
@@ -742,19 +1181,23 @@ alpha-renaming shadowed block-local variables so flat function slots never colli
              (var-p    (seventh fn))
              (mparams  (mapcar (lambda (p) (list (car p) (vacietis:c-type-to-mini-type (cdr p))))
                                params))
-             (used     (make-hash-table :test #'equal)))
+             (used     (make-hash-table :test #'equal))
+             (vtypes   (make-hash-table :test #'equal)))
         (dolist (p mparams)
-          (setf (gethash (first p) used) t))
-        (let ((*fn-used-names* used))
+          (setf (gethash (first p) used) t)
+          (setf (gethash (first p) vtypes) (second p)))
+        (let ((*fn-used-names* used)
+              (*fn-var-types* vtypes)
+              (*cur-fn-name* fname))
           (push `(canto.mini::mini-fn ,fname ,mparams ,ret-ty
                                       ,(lower-c-stmts body nil used cstate)
                                       ,static-p ,var-p)
                 fns))))
     `(canto.mini::mini-module
-      ,(nreverse structs)
-      ,(nreverse externs)
+      ,(append (nreverse structs) (nreverse *extra-structs*))
+      ,(append (nreverse externs) (nreverse *extra-externs*))
       ,(append (nreverse *extra-globals*) (nreverse globals))
-      ,(nreverse fns))))
+      ,(append (nreverse fns) (nreverse *extra-fns*)))))
 
 ;;; ===========================================================================
 ;;; 4. End-to-End C -> CANTO 6-Layer Tower Compilation Drivers

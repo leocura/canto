@@ -384,10 +384,20 @@
                   (sp2  (position-if (lambda (c) (member c '(#\Space #\Tab))) pstr))
                   (p1   (if sp2 (subseq pstr 0 sp2) pstr))
                   (p2   (if sp2 (string-trim '(#\Space #\Tab) (subseq pstr sp2)) "")))
-             (when (and (string-equal p1 "canto")
-                        (string-equal p2 "chord"))
-               (return-from read-c-macro
-                 (make-ctok :kind :canto-pragma :val :chord :line *line-number*)))))
+             (when (string-equal p1 "canto")
+               (cond
+                 ((string-equal p2 "chord")
+                  (return-from read-c-macro
+                    (make-ctok :kind :canto-pragma :val :chord :line *line-number*)))
+                 ((string-equal p2 "canon")
+                  (return-from read-c-macro
+                    (make-ctok :kind :canto-pragma :val :canon :line *line-number*)))
+                 ((string-equal p2 "fugue")
+                  (return-from read-c-macro
+                    (make-ctok :kind :canto-pragma :val :fugue :line *line-number*)))
+                 ((string-equal p2 "voice")
+                  (return-from read-c-macro
+                    (make-ctok :kind :canto-pragma :val :voice :line *line-number*)))))))
           ((digit-char-p (char dir 0))
            (let ((n (parse-integer dir :junk-allowed t)))
              (when n (setf *line-number* n)))
@@ -1755,9 +1765,15 @@ Returns remaining ITEMS."
     ((and (not (cp-eof-p cp)) (eq (ctok-kind (cp-peek cp)) :canto-pragma))
      (let* ((pval (ctok-val (cp-next cp)))
             (st   (parse-statement cp)))
-       (if (and (consp st) (member (car st) '(:while :for) :test #'eq))
-           (append st (list pval))
-           st)))
+       (cond
+         ((and (member pval '(:chord :canon) :test #'eq)
+               (consp st) (member (car st) '(:while :for) :test #'eq))
+          (append st (list pval)))
+         ((and (eq pval :fugue) (consp st) (eq (car st) :block))
+          `(:canto-fugue ,(second st)))
+         ((eq pval :voice)
+          `(:canto-voice ,st))
+         (t st))))
     ((cp-eat-op cp ";") nil)
     ((cp-eat-op cp "{")
      `(:block ,(parse-block-stmts cp)))
