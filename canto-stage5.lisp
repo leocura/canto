@@ -342,7 +342,7 @@ Preserves octave factors (2^k) so Gamma(2) = 2 for an octave rather than collaps
         (let ((m (string-downcase (canto.stage1::pir-op-opcode op))))
           (cond
             ((member m '("add" "mul" "fadd" "shl") :test #'string=) (incf math-ops))
-            ((member m '("cmp" "br" "call" "sub" "xor") :test #'string=) (incf ctrl-ops))))))
+            ((member m '("cmp" "test" "br" "call" "sub" "xor") :test #'string=) (incf ctrl-ops))))))
     (if (> math-ops ctrl-ops) :major :minor)))
 
 (defun line-token-hash (ln)
@@ -366,7 +366,7 @@ Reduces single-line constant-tamper collision rate from 25% (mod 4) to ~8.3%."
                      ((some (lambda (m) (member m '("div" "fdiv") :test #'string=)) ops) 3)
                      ((some (lambda (m) (member m '("mul" "fadd" "fsub" "fmul") :test #'string=)) ops) 1)
                      ((some (lambda (m) (member m '("br" "call") :test #'string=)) ops) 2)
-                     ((some (lambda (m) (member m '("xor" "and" "cmp" "cmov") :test #'string=)) ops) 0)
+                     ((some (lambda (m) (member m '("xor" "and" "cmp" "test" "cmov") :test #'string=)) ops) 0)
                      (t 2)))
          (gens #(:P :L :R :H))
          (i1 (mod (+ base-idx (mod h 4)) 4))
@@ -429,7 +429,7 @@ triad without forcing closure: tampering leaves final-triad != tonic (dc != 0)."
     (cond
       ((string= op "xor")  -2) ((string= op "add")   2)
       ((string= op "sub")  -3) ((string= op "and")   1)
-      ((string= op "shl")   4) ((string= op "cmp")  -1)
+      ((string= op "shl")   4) ((string= op "cmp")  -1) ((string= op "test") -1)
       ((string= op "load")  3) ((string= op "store") -2)
       ((string= op "mul")   5) ((string= op "div")  -4)
       ((string= op "fadd")  3) ((string= op "fsub") -2)

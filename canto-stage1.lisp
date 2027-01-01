@@ -107,7 +107,7 @@
 ;;; 2. Metrical Stress Table & Diagnostics
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *unstressed-ops* '("add" "sub" "xor" "and" "or" "shl" "shr" "rol" "cmp" "mov" "cmov" "vadd" "vsub" "vmov"))
+(defparameter *unstressed-ops* '("add" "sub" "xor" "and" "or" "shl" "shr" "rol" "cmp" "test" "mov" "cmov" "vadd" "vsub" "vmov"))
 (defparameter *stressed-ops*   '("load" "store" "mul" "div" "mod" "fadd" "fsub" "fmul" "fdiv" "br" "jmp" "call" "ret" "vload" "vstore" "vmul"))
 
 (defun opcode-stress (opcode)
