@@ -173,6 +173,6 @@ int main(void) {
     s5 = run(["sbcl", "--script", os.path.join(CANTO_DIR, "canto-stage5.lisp"),
               "--pir", pir_strict, "-o", os.path.join(tmp, "stage5.mid")]).stdout
     for line in s5.splitlines():
-        if line.strip().startswith(("Overall Gradus", "Status")):
+        if line.strip().startswith(("Overall Gradus", "Meter Profile", "Status")):
             print(" ", line.strip())
 PYEOF

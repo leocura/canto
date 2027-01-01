@@ -690,6 +690,37 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
         (add-note track orn-start (max 15 (- half-step 15))
                   0 upper (max 40 (- vel 12))))))
 
+(defun stanza-meter-kind (lines)
+  "Classify stanza dominant poetic meter for Baroque time-signature & timbral realization."
+  (cond
+    ((some (lambda (ln) (= (length (canto.stage1::pir-line-ops ln)) 6)) lines)
+     :anapestic-6-8)
+    ((some (lambda (ln)
+             (equal (mapcar (lambda (op)
+                              (canto.stage1::opcode-stress
+                               (string-downcase (canto.stage1::pir-op-opcode op))))
+                            (canto.stage1::pir-line-ops ln))
+                    '(1 0 0 1)))
+           lines)
+     :choriambic-4-4)
+    (t :iambic-4-4)))
+
+(defun meter-kind-program (mkind)
+  "Map stanza meter to Baroque General MIDI lead voice:
+  4/4 Iambic     -> 6  (Harpsichord)
+  4/4 Choriambic -> 19 (Positiv/Church Organ)
+  6/8 Anapestic  -> 24 (Baroque Lute / Acoustic Guitar)."
+  (ecase mkind
+    (:iambic-4-4     6)
+    (:choriambic-4-4 19)
+    (:anapestic-6-8  24)))
+
+(defun meter-kind-label (mkind)
+  (ecase mkind
+    (:iambic-4-4     "4/4 Iambic")
+    (:choriambic-4-4 "4/4 Choriambic")
+    (:anapestic-6-8  "6/8 Anapestic Gigue")))
+
 (defun compile-pir-to-midi (pir-text output-path &key (bpm 108) (allow-slant-coercion nil) (expected-seals nil) (isa :fixed32))
   (multiple-value-bind (ok diags)
       (canto.stage1:verify-pir pir-text :allow-slant-coercion allow-slant-coercion :isa isa)
@@ -709,6 +740,7 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
            (t3-bass   (list (list (make-midi-ev :tick 0 :order 1 :bytes (meta-track-name "Euclidean Continuo (Cello)"))
                                   (make-midi-ev :tick 0 :order 1 :bytes (ev-program-change 2 42)))))
            (cur-tick 0)
+           (cur-mel-prog 6)
            (last-melody 69)
            (prev-bass 40)
            (prev-voiced nil)
@@ -719,6 +751,9 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
            (vl-transitions 0)
            (total-ornaments 0)
            (total-mel-beats 0)
+           (cnt-iambic 0)
+           (cnt-choriamb 0)
+           (cnt-anapestic 0)
            (fn-home-keys (make-hash-table :test #'equal))
            (fn-stanza-idx (make-hash-table :test #'equal))
            (all-seals '())
@@ -738,11 +773,22 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
             for motif = (derive-function-motif fn-group)
             for role = (stanza-role-kind sname)
             for lines = (canto.stage1::pir-stanza-lines stanza)
-            for total-beats = (* 4 (length lines))
+            for meter-kind = (stanza-meter-kind lines)
+            for has-6op = (eq meter-kind :anapestic-6-8)
+            for stanza-bar = (if has-6op (* 6 eighth) bar)
+            for total-beats = (* (if has-6op 6 4) (length lines))
             for climax-beat = (round (* 0.618 (max 1 total-beats)))
-            for has-6op = (some (lambda (ln) (= (length (canto.stage1::pir-line-ops ln)) 6)) lines)
+            for want-prog = (meter-kind-program meter-kind)
             for has-seal = (and expected-seals (< s-idx (length expected-seals)))
-            do (when (> s-idx 0)
+            do (ecase meter-kind
+                 (:iambic-4-4     (incf cnt-iambic))
+                 (:choriambic-4-4 (incf cnt-choriamb))
+                 (:anapestic-6-8  (incf cnt-anapestic)))
+               (when (/= want-prog cur-mel-prog)
+                 (push (make-midi-ev :tick cur-tick :order 1 :bytes (ev-program-change 0 want-prog))
+                       (car t1-melody))
+                 (setf cur-mel-prog want-prog))
+               (when (> s-idx 0)
                  (push (make-midi-ev :tick cur-tick :order 1
                                      :bytes (if has-6op (meta-time-sig-6-8) (meta-time-sig-4-4)))
                        (car t0-meta)))
@@ -770,8 +816,11 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                               :mode (triad-mode c)))
                                                 chords)))
                  (multiple-value-bind (me-d trap-cnt) (stanza-me-cardinality stanza)
-                   (let* ((reg-k (+ 2 (mod (stanza-unique-reg-count stanza) 5)))
-                          (euclid (euclidean-rhythm reg-k 8))
+                   (let* ((euclid-n (if has-6op 6 8))
+                          (reg-k (if has-6op
+                                     (+ 2 (mod (stanza-unique-reg-count stanza) 4))
+                                     (+ 2 (mod (stanza-unique-reg-count stanza) 5))))
+                          (euclid (euclidean-rhythm reg-k euclid-n))
                           (stanza-l1 0)
                           (stanza-gradus-sum 0)
                           (stanza-gradus-cnt 0)
@@ -800,8 +849,8 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                 (incf vl-transitions))
                               ;; Track 2: Parsimonious Tonnetz String Ensemble
                               (dolist (p voiced)
-                                (add-note t2-chords bar-start (- bar 15) 1 p 52))
-                              ;; Track 3: Stepwise Walking Continuo Cello on Bjorklund E(k, 8)
+                                (add-note t2-chords bar-start (- stanza-bar 15) 1 p 52))
+                              ;; Track 3: Stepwise Walking Continuo Cello on Bjorklund E(k, 8) or E(k, 6)
                               (let ((walk-p bar-bass))
                                 (loop for slot in euclid
                                       for e-idx from 0
@@ -815,19 +864,23 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                          (next-scale-neighbor walk-p local-scale
                                                                               :dir dir :min-p 36 :max-p 52)))))
                                            (add-note t3-bass (+ bar-start (* e-idx eighth))
-                                                     (- eighth 12) 2 walk-p (if (zerop e-idx) 82 68))))
-                              ;; Track 1: Harpsichord Cantus Firmus (motific, phrased, selective ornaments)
+                                                     (- eighth 12) 2 walk-p
+                                                     (if (or (zerop e-idx) (and has-6op (= e-idx 3))) 82 68))))
+                              ;; Track 1: Cantus Firmus (Harpsichord / Positiv Organ / Baroque Lute by meter)
                               (let* ((ops (canto.stage1::pir-line-ops ln))
                                      (n-ops (max 1 (length ops)))
-                                     (op-step (truncate bar n-ops))
+                                     (op-step (truncate stanza-bar n-ops))
                                      (half-step (truncate op-step 2)))
                                 (loop for op in ops
                                       for b-idx from 0
-                                      for global-beat = (+ (* l-idx 4) (truncate (* b-idx 4) n-ops))
+                                      for global-beat = (+ (* l-idx (if has-6op 6 4))
+                                                           (truncate (* b-idx (if has-6op 6 4)) n-ops))
                                       for mnem = (string-downcase (canto.stage1::pir-op-opcode op))
                                       for stress = (canto.stage1::opcode-stress mnem)
                                       for is-pad = (pir-op-is-pad-p op)
                                       for is-accent = (or (= global-beat climax-beat)
+                                                          (and has-6op (or (= b-idx 2) (= b-idx 5)))
+                                                          (and (eq meter-kind :choriambic-4-4) (= b-idx 0))
                                                           (member mnem '("call" "br") :test #'string=))
                                       for mstep = (motif-step-for-beat motif role b-idx)
                                       for raw-bias = (max -2 (min 2 (opcode-contour-bias mnem)))
@@ -865,12 +918,12 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                                (setf last-melody pitch))))))
                               (setf prev-voiced voiced
                                     prev-bass bar-bass)
-                              (incf cur-tick bar))
+                              (incf cur-tick stanza-bar))
                      ;; Authentic Baroque Cadence (V7 with 4-3 suspension -> I) at function boundaries
                      ;; (or whenever tampering breaks dc != 0, so the clash is always audible!)
                      (when (or is-last-in-fn (not closed-p))
                        (multiple-value-bind (new-tick new-voiced new-bass new-mel cadence-vg)
-                           (emit-authentic-cadence t1-melody t2-chords t3-bass cur-tick bar
+                           (emit-authentic-cadence t1-melody t2-chords t3-bass cur-tick stanza-bar
                                                    tonic final-triad prev-voiced prev-bass last-melody closed-p)
                          (incf stanza-gradus-sum cadence-vg)
                          (incf stanza-gradus-cnt)
@@ -890,7 +943,8 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
                                (format-triad final-triad) plr-word)
                        (format t "  Scale Space  : Clough-Douthett ME(~D, 12) ~A (branch/div density = ~D)~%"
                                me-d (me-scale-label me-d) trap-cnt)
-                       (format t "  Continuo     : Bjorklund E(~D, 8) = ~A~%" reg-k euclid)
+                       (format t "  Continuo     : Bjorklund E(~D, ~D) = ~A [~A]~%"
+                               reg-k euclid-n euclid (meter-kind-label meter-kind))
                        (format t "  Counterpoint : Fuxian Species II (~D parallel 5th/8ve collisions resolved)~%" fux-fixes)
                        (format t "  Euler Gradus : ~,2F mean / ~D peak (4-voice JI vertical)~%"
                                (if (> stanza-gradus-cnt 0) (/ stanza-gradus-sum stanza-gradus-cnt) 0.0)
@@ -906,6 +960,8 @@ Returns (values new-tick new-voiced new-bass new-mel cadence-gradus)."
               peak-gradus
               (if (> vl-transitions 0) (/ total-vl-move vl-transitions) 0.0)
               (if (> total-mel-beats 0) (* 100.0 (/ total-ornaments total-mel-beats)) 0.0))
+      (format t "  Meter Profile  : ~D Iambic (4/4), ~D Choriambic (4/4), ~D Anapestic Gigue (6/8)~%"
+              cnt-iambic cnt-choriamb cnt-anapestic)
       (format t "  D12 Seal Vector: ~{~A~^,~}~%" all-seals)
       (format t "  Status         : ~A (MIDI Proof written to ~A)~%~%"
               (if all-closed-p "Q.E.D. (VERIFIED)" "TAMPER DETECTED (dc != 0)")

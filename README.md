@@ -8,10 +8,10 @@ Feed it arbitrary, unmodified C—DOOM, Lua 5.4.7, or the entire `c-testsuite`�
 
 ### What CANTO Forces Your Code to Do
 
-- **Hardware-executed iambic meter:** Every basic block is dependency-DAG scheduled into iambic dimeter (`da DUM da DUM`: unstressed ALU = `0`, stressed MEM/MUL/CALL/CTRL = `1`) and packed into AABB/AA end-rhyming couplets and quatrains verified against an embedded CMU Pronouncing Dictionary IPA kernel (`canto-stage1.lisp`). When the DAG cannot fill a beat, `--meter=strict` emits real, executed x86-64 instructions on `%r11d` (`xorl %r11d, %r11d` for `da`, `imull $1, %r11d, %r11d` for `DUM`)—**33.8%** of the instructions executing on your CPU in the C89 torture suite are literal poetic meter.
-- **Tamper-evident $D_{12}$ Tonnetz & Baroque counterpoint attestation:** Every stanza is hashed into a closed Neo-Riemannian walk (`P`, `L`, `R`, `H = LPL`) on the 24-triad $D_{12}$ Tonnetz and voiced in 4-part Fuxian Species II counterpoint—with octave-aware 5-limit Euler *Gradus Suavitatis* (`10.36` mean / `15` peak vs. `9.00` pure triad), Tymoczko parsimonious voice-leading (`2.83` semitones average $L_1$), Bjorklund Euclidean rhythms $E(k,8)$, Clough–Douthett maximally even scales $\text{ME}(d,12)$, and an active Fuxian parallel 5th/8ve veto. Flip a single integer constant in a stanza and the $D_{12}$ harmonic seal fails to close (`dc != 0`). With `CANTO_EMBED_MIDI=1`, multi-TU stanzas are merged into a single Standard MIDI File and stamped into a `.canto.harmony` ELF section.
+- **Adaptive multi-meter hardware prosody:** Every basic block is dependency-DAG scheduled into the minimum-pad Stage-1-verified classical meter—**4/4 Iambic Dimeter** (`0 1 0 1`), **4/4 Choriambic** (`1 0 0 1`, load-first), or **6/8 Anapestic Gigue** (`0 0 1 0 0 1`, 48B ALU-dense couplets)—and packed into AABB/AA end-rhyming stanzas verified against an embedded CMU Pronouncing Dictionary IPA kernel (`canto-stage1.lisp`). When the DAG cannot fill a beat, `--meter=strict` emits real, executed x86-64 instructions on `%r11d` (`xorl %r11d, %r11d` for `da`, `imull $1, %r11d, %r11d` for `DUM`)—**32.1%** of the instructions executing on your CPU in the C89 torture suite are literal poetic meter.
+- **Tamper-evident $D_{12}$ Tonnetz & Baroque counterpoint attestation:** Every stanza is hashed into a closed Neo-Riemannian walk (`P`, `L`, `R`, `H = LPL`) on the 24-triad $D_{12}$ Tonnetz and voiced in 4-part Fuxian Species II counterpoint with meter-driven Baroque instrumentation (**Harpsichord** for 4/4 Iambic, **Positiv Organ** for 4/4 Choriambic, **Baroque Lute** for 6/8 Anapestic Gigue), octave-aware 5-limit Euler *Gradus Suavitatis* (`10.43` mean / `14` peak vs. `9.00` pure triad), Tymoczko parsimonious voice-leading (`3.17` semitones average $L_1$), Bjorklund Euclidean continuo rhythms ($E(k,8)$ in 4/4, $E(k,6)$ in 6/8), Clough–Douthett maximally even scales $\text{ME}(d,12)$, and an active Fuxian parallel 5th/8ve veto. Flip a single integer constant in a stanza and the $D_{12}$ harmonic seal fails to close (`dc != 0`). With `CANTO_EMBED_MIDI=1`, multi-TU stanzas are merged into a single Standard MIDI File and stamped into a `.canto.harmony` ELF section.
 - **6-layer nanopass grammar isolation (`E0501 TowerLeakage`):** `canto-stage4.lisp` enforces strict `+`/`-` grammar deltas across layers (`MiniSurface` $\to$ `MiniX86`), blocking abolished forms like raw `goto` from leaking upward or being resurrected.
-- **Real C, not toy snippets—and faster than `gcc -O0`:** Passes **220 / 220 (`100%`) `c-testsuite` (`single-exec`)** (C11 `_Generic`, GNU statement expressions, 80-bit x87 `long double`, full System V AMD64 ABI, `-fPIC -shared`), compiles all **81 translation units of [`doomgeneric`](https://github.com/ozkl/doomgeneric)** (playable DOOM on Linux X11) and all **33 translation units of Lua 5.4.7** (full IEEE-754 SSE2 FPU, `libm`, closures, coroutines, `setjmp`/`longjmp`), and with its `MiniCFG` optimizer + callee-saved GPR allocator (`--meter=soft`) runs **2.41× faster than `gcc -O0`** (within **2.07× of `gcc -O2`**) on 20M RFC 8439 ChaCha20 quarter-rounds.
+- **Real C, not toy snippets—and faster than `gcc -O0` even in `--meter=strict`:** Passes **220 / 220 (`100%`) `c-testsuite` (`single-exec`)** (C11 `_Generic`, GNU statement expressions, 80-bit x87 `long double`, full System V AMD64 ABI, `-fPIC -shared`), compiles all **81 translation units of [`doomgeneric`](https://github.com/ozkl/doomgeneric)** (playable DOOM on Linux X11) and all **33 translation units of Lua 5.4.7** (full IEEE-754 SSE2 FPU, `libm`, closures, coroutines, `setjmp`/`longjmp`). Because the adaptive scheduler shifts ALU-heavy loops into 6/8 Anapestic Gigue, **even `--meter=strict` (executing live poetic padding) beats `gcc -O0` by 1.83×** on 20M RFC 8439 ChaCha20 quarter-rounds—and `--meter=soft` runs **2.37× faster than `gcc -O0`** (within **2.10× of `gcc -O2`**).
 
 ## Architecture
 
@@ -63,27 +63,28 @@ No hand-waving—here is what `objdump -d` and `objcopy --dump-section .canto.ha
 
 Measured on **Linux x86-64 (AMD Ryzen 5 3600 6-Core, GCC 16.2.0, SBCL 2.4.5)** via [`./bench.sh`](bench.sh):
 
-### Stage 5 v4 Acoustic Attestation (117-stanza C89 Torture Suite)
+### Stage 5 v4 Acoustic Attestation (119-stanza C89 Torture Suite)
 
-- **Mean vertical Euler *Gradus Suavitatis* (4-voice JI):** `10.36` (peak `15`; pure triad = `9.00`).
-- **Average parsimonious string voice-leading distance ($L_1$):** `2.83` semitones; **ornament density:** `1.4%`.
-- **Attestation status:** `Q.E.D. (VERIFIED)` (`dc = 0` across all 117 stanzas; single-constant tamper breaks closure with `dc != 0`).
+- **Meter & timbral diversity:** `81` Iambic 4/4 (Harpsichord), `12` Choriambic 4/4 (Positiv Organ), `26` Anapestic Gigue 6/8 (Baroque Lute, Bjorklund $E(k,6)$ continuo).
+- **Mean vertical Euler *Gradus Suavitatis* (4-voice JI):** `10.43` (peak `14`; pure triad = `9.00`).
+- **Average parsimonious string voice-leading distance ($L_1$):** `3.17` semitones; **ornament density:** `1.5%`.
+- **Attestation status:** `Q.E.D. (VERIFIED)` (`dc = 0` across all 119 stanzas; single-constant tamper breaks closure with `dc != 0`).
 
-### C89 Torture Suite — Meter & Codegen (117 verified stanzas)
+### C89 Torture Suite — Meter & Codegen (119 verified stanzas)
 
 | Mode | `.text` Size | Emitted Insns | `%r11d` Pad Ops | Fused `cmp+jcc` | `setcc` Materializations | Callee-Saved GPR Refs |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `--meter=strict` (default) | 12,993 B | 2,048 | 693 (33.8%) | 7 | 43 | 315 |
-| `--meter=soft` | **10,537 B** (-18.9%) | **1,238** (-39.6%) | **0** (0.0%) | **32** | **18** | 313 |
+| `--meter=strict` (default) | 12,843 B | 2,005 | 643 (32.1%) | 6 | 44 | 313 |
+| `--meter=soft` | **10,587 B** (-17.6%) | **1,236** (-38.4%) | **0** (0.0%) | **33** | **17** | 313 |
 
 ### Runtime Microbenchmarks (best / median of 5 runs, identical checksums across all builds)
 
 | Compiler / Mode | 50M `branch_sum` (Branch-Heavy) | 20M Inline ChaCha20 QR | `.text` (Both Kernels) |
 | :--- | ---: | ---: | ---: |
-| CANTO `--meter=strict` | 0.4359s / 0.4371s | 0.3497s / 0.3501s | 1,709 B |
-| CANTO `--meter=soft` | **0.2287s** / 0.2457s (**1.91×** vs strict, **1.26×** vs `gcc -O0`) | **0.1235s** / 0.1238s (**2.83×** vs strict, **2.41×** vs `gcc -O0`) | 1,502 B (-12.1%) |
-| `gcc -O0` | 0.2879s / 0.2896s | 0.2975s / 0.2982s | 306 B |
-| `gcc -O2` | 0.0656s / 0.0659s | 0.0597s / 0.0600s | 245 B |
+| CANTO `--meter=strict` | 0.4557s / 0.4597s | **0.1649s** / 0.1659s (**1.83×** faster than `gcc -O0`) | 1,587 B |
+| CANTO `--meter=soft` | **0.2537s** / 0.2562s (**1.80×** vs strict, **1.15×** vs `gcc -O0`) | **0.1270s** / 0.1315s (**2.37×** faster than `gcc -O0`) | 1,502 B (-5.4%) |
+| `gcc -O0` | 0.2906s / 0.2972s | 0.3015s / 0.3045s | 306 B |
+| `gcc -O2` | 0.0663s / 0.0664s | 0.0604s / 0.0605s | 245 B |
 
 ## Verification & Benchmarks
 

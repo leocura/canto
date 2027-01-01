@@ -1067,13 +1067,65 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
       (push op prior))
     nil))
 
+(defun simulate-meter-prefix (pending prefix line-idx)
+  "Dry-run scheduling PREFIX stresses against PENDING without mutating PENDING.
+Returns (values real-count total-pads total-ops)."
+  (let ((sim (copy-list pending))
+        (real 0))
+    (dolist (st prefix)
+      (let ((chosen (pick-ready-op sim st)))
+        (when chosen
+          (setf sim (remove chosen sim :count 1))
+          (incf real))))
+    (let* ((plen (length prefix))
+           (prefix-pads (- plen real))
+           (ends-with-term (and (null sim) (oddp line-idx)))
+           (total-pads (+ prefix-pads (if ends-with-term 0 1))))
+      (values real total-pads (1+ plen)))))
+
+(defun choose-line-meter (pending line-idx allow-6op-p)
+  "Select the minimum-pad valid CANTO meter prefix for the next line:
+  - Anapestic (0 0 1 0 0 [1]) in 6/8 when ALU-dense and couplet byte budget allows
+  - Choriambic (1 0 0 [1]) in 4/4 when memory/mul-leading ops reduce pads or avoid leading pad
+  - Iambic (0 1 0 [1]) in 4/4 as the balanced default."
+  (multiple-value-bind (i-real i-pads i-tot) (simulate-meter-prefix pending '(0 1 0) line-idx)
+    (multiple-value-bind (c-real c-pads c-tot) (simulate-meter-prefix pending '(1 0 0) line-idx)
+      (let ((best-prefix '(0 1 0))
+            (best-real i-real)
+            (best-pads i-pads)
+            (best-tot  i-tot))
+        ;; Prefer Choriambic (1 0 0 1) when it packs more real ops or avoids leading ALU pad on stress-1 head
+        (when (or (> c-real i-real)
+                  (and (= c-real i-real)
+                       (< c-pads i-pads))
+                  (and (= c-real i-real)
+                       (= c-pads i-pads)
+                       pending
+                       (= (op-stress (second (first pending))) 1)))
+          (setf best-prefix '(1 0 0)
+                best-real   c-real
+                best-pads   c-pads
+                best-tot    c-tot))
+        ;; Prefer Anapestic (0 0 1 0 0 1) in 6/8 when couplet budget permits and pad density strictly drops
+        ;; (or ties in pad density while packing strictly more real ops into fewer stanzas)
+        (when (and allow-6op-p (>= (length pending) 3))
+          (multiple-value-bind (a-real a-pads a-tot) (simulate-meter-prefix pending '(0 0 1 0 0) line-idx)
+            (when (and (>= a-real 3)
+                       (or (< (* a-pads best-tot) (* best-pads a-tot))
+                           (and (= (* a-pads best-tot) (* best-pads a-tot))
+                                (> a-real best-real))))
+              (setf best-prefix '(0 0 1 0 0)))))
+        best-prefix))))
+
 (defun schedule-block-to-stanzas (fn-name block-label ops term stanza-counter-cell)
-  "DAG-schedule OPS + TERM into one or more 2-line (couplet) or 4-line (quatrain)
-iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
+  "Adaptive multi-meter DAG scheduler: packs OPS + TERM into Stage-1-verified
+4/4 Iambic (0 1 0 1), 4/4 Choriambic (1 0 0 1), or 6/8 Anapestic (0 0 1 0 0 1)
+stanzas (couplets <= 48B or quatrains <= 64B) with exact AABB/AA CMU rhymes."
   (let ((pending (copy-list ops))
         (stanzas '())
         (cur-lines '())
         (cur-quartet nil)
+        (cur-has-6op nil)
         (real-scheduled 0)
         (dag-reordered 0)
         (pad-count 0))
@@ -1098,33 +1150,41 @@ iambic dimeter (0 1 0 1) stanzas with exact AABB/AA CMU rhymes."
                                   (format nil "~A_~A_s~D" fn-name block-label stanza-sub-idx))))
                    (push `(sched-stanza ,sname ,(nreverse cur-lines)) stanzas)
                    (setf cur-lines '()
-                         cur-quartet nil)))))
+                         cur-quartet nil
+                         cur-has-6op nil)))))
       (let ((sub-idx 0)
             (term-emitted nil))
         (loop until term-emitted
               do (ensure-quartet)
                  (let* ((line-idx (length cur-lines))
                         (rword (line-rhyme-word line-idx))
-                        (s0 (take-op 0))
-                        (s1 (take-op 1))
-                        (s2 (take-op 0))
-                        (op0 (or s0 (progn (incf pad-count) '(sched-op :pad-alu "%pad" "%pad" "%pad"))))
-                        (op1 (or s1 (progn (incf pad-count) '(sched-op :pad-mem-mid "%pad" "%pad" "%pad"))))
-                        (op2 (or s2 (progn (incf pad-count) '(sched-op :pad-alu "%pad" "%pad" "%pad")))))
-                   (when s0 (setf op0 `(sched-op ,@(cdr s0))))
-                   (when s1 (setf op1 `(sched-op ,@(cdr s1))))
-                   (when s2 (setf op2 `(sched-op ,@(cdr s2))))
+                        ;; 6-op (24B) lines are permitted in 2-line couplets (<= 48B <= 64B fixed32 budget)
+                        (allow-6op-p (< line-idx 2))
+                        (prefix (choose-line-meter pending line-idx allow-6op-p))
+                        (line-ops
+                          (loop for st in prefix
+                                for chosen = (take-op st)
+                                collect (if chosen
+                                            `(sched-op ,@(cdr chosen))
+                                            (progn
+                                              (incf pad-count)
+                                              (if (= st 0)
+                                                  '(sched-op :pad-alu "%pad" "%pad" "%pad")
+                                                  '(sched-op :pad-mem-mid "%pad" "%pad" "%pad")))))))
+                   (when (= (length prefix) 5)
+                     (setf cur-has-6op t))
                    (cond
                      ((and (null pending) (oddp line-idx))
-                      (let ((op3 `(sched-term ,(car term) ,rword ,@(cdr term))))
-                        (push `(sched-line ,rword ,op0 ,op1 ,op2 ,op3) cur-lines)
+                      (let ((tail-op `(sched-term ,(car term) ,rword ,@(cdr term))))
+                        (push `(sched-line ,rword ,@line-ops ,tail-op) cur-lines)
                         (setf term-emitted t)
                         (flush-stanza sub-idx)))
                      (t
                       (incf pad-count)
-                      (let ((op3 `(sched-op :pad-mem-rhyme "%pad" "%pad" ,(format nil "%~A" rword))))
-                        (push `(sched-line ,rword ,op0 ,op1 ,op2 ,op3) cur-lines)
-                        (when (= (length cur-lines) 4)
+                      (let ((tail-op `(sched-op :pad-mem-rhyme "%pad" "%pad" ,(format nil "%~A" rword)))
+                            (max-lines (if cur-has-6op 2 4)))
+                        (push `(sched-line ,rword ,@line-ops ,tail-op) cur-lines)
+                        (when (= (length cur-lines) max-lines)
                           (flush-stanza sub-idx)
                           (incf sub-idx)))))))))
     (values (nreverse stanzas) real-scheduled dag-reordered pad-count)))
