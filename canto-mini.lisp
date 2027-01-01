@@ -1196,6 +1196,157 @@ stanzas (couplets <= 48B or quatrains <= 64B) with exact AABB/AA CMU rhymes."
                           (incf sub-idx)))))))))
     (values (nreverse stanzas) real-scheduled dag-reordered pad-count)))
 
+(defun try-schedule-single-line-block (ops term rword &key (allow-6op-p t))
+  "Attempt to pack an entire CFG basic block (OPS + TERM) into a single Stage-1-verified
+metered line (4/4 Iambic, 4/4 Choriambic, or 6/8 Anapestic) ending on TERM with rhyme RWORD.
+Returns (values sched-line real-cnt reord-cnt pad-cnt line-ops-len) or NIL if >= 2 lines needed."
+  (labels ((try-prefix (prefix)
+             (let ((pending (copy-list ops))
+                   (line-ops '())
+                   (real-c 0)
+                   (reord-c 0)
+                   (pad-c 0)
+                   (is-cmp-br (and (= (length ops) 1)
+                                   (eq (second (first ops)) :cmp)
+                                   (eq (car term) 'cfg-br))))
+               ;; For a 1-op cmp+br block, right-align the cmp into the final stress-0 beat
+               ;; so cmp sits directly before br (enabling cmp+jcc fusion even in --meter=strict!).
+               (if is-cmp-br
+                   (let ((last-z (position 0 prefix :from-end t)))
+                     (loop for st in prefix
+                           for idx from 0
+                           do (if (and last-z (= idx last-z))
+                                  (progn
+                                    (push `(sched-op ,@(cdr (first pending))) line-ops)
+                                    (setf pending nil)
+                                    (incf real-c))
+                                  (progn
+                                    (incf pad-c)
+                                    (push (if (= st 0)
+                                              '(sched-op :pad-alu "%pad" "%pad" "%pad")
+                                              '(sched-op :pad-mem-mid "%pad" "%pad" "%pad"))
+                                          line-ops)))))
+                   (loop for st in prefix
+                         for chosen = (pick-ready-op pending st)
+                         do (if chosen
+                                (progn
+                                  (unless (eq chosen (first pending))
+                                    (incf reord-c))
+                                  (setf pending (remove chosen pending :count 1))
+                                  (incf real-c)
+                                  (push `(sched-op ,@(cdr chosen)) line-ops))
+                                (progn
+                                  (incf pad-c)
+                                  (push (if (= st 0)
+                                            '(sched-op :pad-alu "%pad" "%pad" "%pad")
+                                            '(sched-op :pad-mem-mid "%pad" "%pad" "%pad"))
+                                        line-ops)))))
+               (when (null pending)
+                 (let ((tail-op `(sched-term ,(car term) ,rword ,@(cdr term))))
+                   (values `(sched-line ,rword ,@(nreverse line-ops) ,tail-op)
+                           real-c reord-c pad-c (1+ (length prefix))))))))
+    (multiple-value-bind (i-ln i-r i-d i-p i-len) (try-prefix '(0 1 0))
+      (multiple-value-bind (c-ln c-r c-d c-p c-len) (try-prefix '(1 0 0))
+        (cond
+          ((and i-ln c-ln)
+           ;; Prefer Choriambic if fewer pads, or tie with stress-1 head (except cmp+br prefers Iambic)
+           (if (or (< c-p i-p)
+                   (and (= c-p i-p)
+                        ops
+                        (= (op-stress (second (first ops))) 1)))
+               (values c-ln c-r c-d c-p c-len)
+               (values i-ln i-r i-d i-p i-len)))
+          (i-ln (values i-ln i-r i-d i-p i-len))
+          (c-ln (values c-ln c-r c-d c-p c-len))
+          (allow-6op-p
+           (try-prefix '(0 0 1 0 0)))
+          (t nil))))))
+
+(defun stichomythia-hot-block-p (blk-label)
+  "Return T if BLK-LABEL looks like a loop or branch interior block (prioritized for pairing)."
+  (let ((s (string-downcase (or blk-label ""))))
+    (and (not (search "pre" s))
+         (not (search "done" s))
+         (or (search "hdr" s)
+             (search "body" s)
+             (search "loop" s)
+             (search "then" s)
+             (search "else" s)
+             (search "for" s)
+             (search "while" s)
+             (search "do" s)))))
+
+(defun schedule-fn-blocks-to-stanzas (fn-name blocks stanza-counter-cell)
+  "Stichomythia cross-block couplet scheduler: pairs consecutive 1-line-eligible basic blocks
+(e.g. loop header + body, then + else) into shared AA rhyming couplets (<= 12 ops, 1 cache line)
+while preserving exact CFG block order, per-line assembly labels, and Stage-1/5 verification."
+  (let ((all-stanzas '())
+        (total-real 0)
+        (total-reord 0)
+        (total-pad 0)
+        (n (length blocks))
+        (blk-vec (coerce blocks 'vector))
+        (one-line-p (make-array (length blocks) :initial-element nil)))
+    ;; Pre-classify which blocks fit cleanly into a single metered line
+    (dotimes (i n)
+      (let ((blk (aref blk-vec i)))
+        (when (try-schedule-single-line-block (third blk) (fourth blk) "flow" :allow-6op-p t)
+          (setf (aref one-line-p i) t))))
+    (labels ((emit-solo (blk)
+               (multiple-value-bind (stzs r d p)
+                   (schedule-block-to-stanzas fn-name (second blk) (third blk) (fourth blk) stanza-counter-cell)
+                 (dolist (s stzs) (push s all-stanzas))
+                 (incf total-real r)
+                 (incf total-reord d)
+                 (incf total-pad p)))
+             (emit-pair (b1 b2)
+               (let* ((quartet (select-mini-quartet (car stanza-counter-cell)))
+                      (rw1 (first quartet))
+                      (rw2 (second quartet)))
+                 (incf (car stanza-counter-cell))
+                 (multiple-value-bind (ln1 r1 d1 p1 len1)
+                     (try-schedule-single-line-block (third b1) (fourth b1) rw1 :allow-6op-p t)
+                   (declare (ignore len1))
+                   (multiple-value-bind (ln2 r2 d2 p2 len2)
+                       (try-schedule-single-line-block (third b2) (fourth b2) rw2 :allow-6op-p t)
+                     (declare (ignore len2))
+                     (let ((sname (format nil "~A_~A__~A" fn-name (second b1) (second b2)))
+                           (line-labels (list (cons 0 (second b1)) (cons 1 (second b2)))))
+                       (push `(sched-stanza ,sname ,(list ln1 ln2) ,line-labels) all-stanzas)
+                       (incf total-real (+ r1 r2))
+                       (incf total-reord (+ d1 d2))
+                       (incf total-pad (+ p1 p2))))))))
+      (let ((i 0))
+        (loop while (< i n)
+              do (if (not (aref one-line-p i))
+                     (progn
+                       (emit-solo (aref blk-vec i))
+                       (incf i))
+                     ;; Maximal contiguous run [i, j) of 1-line-eligible blocks
+                     (let ((j i))
+                       (loop while (and (< j n) (aref one-line-p j)) do (incf j))
+                       (let ((run-len (- j i)))
+                         (cond
+                           ((= run-len 1)
+                            (emit-solo (aref blk-vec i))
+                            (incf i))
+                           (t
+                            ;; For an odd-length run >= 3 where the first block is cold (e.g. entry/pre)
+                            ;; and the next is hot (e.g. loop header), emit the cold block solo so hot
+                            ;; loop blocks pair together in the same cache line!
+                            (when (and (oddp run-len)
+                                       (not (stichomythia-hot-block-p (second (aref blk-vec i))))
+                                       (stichomythia-hot-block-p (second (aref blk-vec (1+ i)))))
+                              (emit-solo (aref blk-vec i))
+                              (incf i))
+                            (loop while (<= (+ i 2) j)
+                                  do (emit-pair (aref blk-vec i) (aref blk-vec (1+ i)))
+                                     (incf i 2))
+                            (when (< i j)
+                              (emit-solo (aref blk-vec i))
+                              (incf i))))))))))
+    (values (nreverse all-stanzas) total-real total-reord total-pad)))
+
 ;;; ===========================================================================
 ;;; 5. Layer 5 -> Layer 4 CFG Lowering (Types, Structs, Globals, Control Flow, Calls)
 ;;; ===========================================================================
@@ -4090,18 +4241,26 @@ used-list is a list of (vreg reg64 reg32)."
                 (dolist (stz stanzas)
                   (let* ((sname (second stz))
                          (lines (third stz))
+                         (line-labels (fourth stz))
                          (flat  '())
                          (fused-br nil))
-                    (dolist (ln lines)
-                      (push (cons :rhyme (second ln)) flat)
-                      (dolist (op (cddr ln))
-                        (push (cons :op op) flat)))
+                    (loop for ln in lines
+                          for l-idx from 0
+                          do (let ((blbl (cdr (assoc l-idx line-labels))))
+                               (when blbl
+                                 (push (cons :label (asm-label fn-name blbl)) flat)))
+                             (push (cons :rhyme (second ln)) flat)
+                             (dolist (op (cddr ln))
+                               (push (cons :op op) flat)))
                     (setf flat (nreverse flat))
                     (format out ".p2align 6~%")
-                    (format out ".L_~A:~%" sname)
+                    (unless line-labels
+                      (format out ".L_~A:~%" sname))
                     (loop for tail on flat
                           for item = (car tail)
                           do (cond
+                               ((eq (car item) :label)
+                                (format out "~A:~%" (cdr item)))
                                ((eq (car item) :rhyme)
                                 (format out "    # rhyme: ~A~%" (cdr item)))
                                (t
@@ -4566,6 +4725,8 @@ used-list is a list of (vreg reg64 reg32)."
                                        (sgn  (if (fifth args) (= (fifth args) 1) t))
                                        (next-real
                                          (loop for nitem in (cdr tail)
+                                               when (eq (car nitem) :label)
+                                                 return nil
                                                when (and (eq (car nitem) :op)
                                                          (not (and soft-p (pad-op-p (cdr nitem)))))
                                                  return (cdr nitem)))
@@ -6050,14 +6211,11 @@ provably disjoint (distinct malloc/calloc/local/global allocations) or explicitl
                                          ch-blocks)))
                     for static-p = (seventh cfn)
                     collect
-                    (let ((all-stanzas '()))
-                      (dolist (blk blocks)
-                        (multiple-value-bind (stzs r d p)
-                            (schedule-block-to-stanzas fname (second blk) (third blk) (fourth blk) stanza-counter)
-                          (setf all-stanzas (append all-stanzas stzs))
-                          (incf total-real r)
-                          (incf total-reord d)
-                          (incf total-pad p)))
+                    (multiple-value-bind (all-stanzas r d p)
+                        (schedule-fn-blocks-to-stanzas fname blocks stanza-counter)
+                      (incf total-real r)
+                      (incf total-reord d)
+                      (incf total-pad p)
                       `(sched-fn ,fname ,params ,locals ,regions ,all-stanzas ,static-p)))))
         (setf *last-sched-stats*
               (list :real-ops total-real :dag-reordered total-reord :pad-ops total-pad))
