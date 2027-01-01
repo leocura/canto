@@ -1312,6 +1312,34 @@ EOF
         exit 1
     fi
     echo "PASS: Automatic DSWP / PS-DSWP (zero-pragma pointer-chasing + break + reduction + 2-stage + cyclic guards: $DS_S4)"
+
+    # Phase D verification: Zero-dependency Baroque WAV synthesizer (unit + CANTO_WAV=1 end-to-end)
+    sbcl --script "$CANTO_DIR/canto-synth.lisp" --test
+    cat > "$TMP_DIR/wav_smoke.c" << 'EOF'
+#include <stdio.h>
+int sum_sq(int n) {
+    int i, acc = 0;
+    for (i = 1; i <= n; i++) acc += i * i;
+    return acc;
+}
+int main(void) {
+    printf("%d\n", sum_sq(6));
+    return 0;
+}
+EOF
+    CANTO_WAV=1 bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/wav_smoke.c" -o "$TMP_DIR/wav_smoke" >/dev/null 2>&1
+    [ -s "$TMP_DIR/wav_smoke.wav" ] || { echo "FAIL: CANTO_WAV=1 did not emit wav_smoke.wav" >&2; exit 1; }
+    python3 - "$TMP_DIR/wav_smoke.wav" << 'PYEOF'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+assert len(data) > 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE", "Invalid WAV header"
+ch, sr, bps = struct.unpack("<HIH", data[22:28] + data[34:36])
+assert ch == 2 and sr == 22050 and bps == 16, f"Unexpected WAV fmt: ch={ch} sr={sr} bps={bps}"
+PYEOF
+    WAV_SZ="$(wc -c < "$TMP_DIR/wav_smoke.wav")"
+    WAV_OUT="$("$TMP_DIR/wav_smoke")"
+    [ "$WAV_OUT" = "91" ] || { echo "FAIL: wav_smoke output '$WAV_OUT' != 91" >&2; exit 1; }
+    echo "PASS: End-to-end CANTO_WAV=1 Baroque WAV synthesis (${WAV_SZ} bytes, 22050Hz stereo 16-bit PCM)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

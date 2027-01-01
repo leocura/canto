@@ -12,6 +12,7 @@
 #                           omit:    do not emit a MIDI file or embed .canto.harmony
 #   CANTO_ALLOW_C_GOTO=1  (default: 1 for legacy C89 TUs like Doom; set 0 for strict E0501)
 #   CANTO_KEEP_TEMPS=1    (preserve .i, .s, .pir alongside .o)
+#   CANTO_WAV=1           (also synthesize zero-dependency Baroque stereo WAV audio alongside MIDI; also --wav)
 #   CANTO_EMBED_MIDI      (legacy alias: 0 -> omit, 1 -> current when CANTO_MIDI is unset)
 
 set -euo pipefail
@@ -19,8 +20,10 @@ set -euo pipefail
 CANTO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FRONTEND="${CANTO_DIR}/canto-c-frontend.lisp"
 STAGE5="${CANTO_DIR}/canto-stage5.lisp"
+SYNTH="${CANTO_DIR}/canto-synth.lisp"
 ALLOW_GOTO="${CANTO_ALLOW_C_GOTO:-1}"
 KEEP_TEMPS="${CANTO_KEEP_TEMPS:-0}"
+EMIT_WAV="${CANTO_WAV:-0}"
 METER_MODE="${CANTO_METER:-strict}"
 if [ -n "${CANTO_MIDI:-}" ]; then
     MIDI_LEVEL="$CANTO_MIDI"
@@ -79,6 +82,9 @@ while [ $i -lt $# ]; do
                 i=$((i + 1))
                 MIDI_LEVEL="${ALL_ARGS[$i]}"
             fi
+            ;;
+        --wav)
+            EMIT_WAV=1
             ;;
         -fPIC|-fpic|-fPIE|-fpie)
             PIC_MODE=1
@@ -226,18 +232,36 @@ embed_midi_for_target() {
     esac
 }
 
+render_wav_for_target() {
+    local base_prefix="$1"
+    [ "$EMIT_WAV" = "1" ] || return 0
+    case "$MIDI_LEVEL" in
+        current)
+            [ -s "${base_prefix}.mid" ] && run_lisp "$SYNTH" "${base_prefix}.mid" -o "${base_prefix}.wav" >&2
+            ;;
+        all)
+            [ -s "${base_prefix}.strict.mid" ] && run_lisp "$SYNTH" "${base_prefix}.strict.mid" -o "${base_prefix}.strict.wav" >&2
+            [ -s "${base_prefix}.honest.mid" ] && run_lisp "$SYNTH" "${base_prefix}.honest.mid" -o "${base_prefix}.honest.wav" >&2
+            ;;
+    esac
+}
+
 emit_merged_midi_for_target() {
     local elf_target="$1"
     local combined_pir="$2"
+    local wav_flags=()
+    if [ "$EMIT_WAV" = "1" ]; then
+        wav_flags+=(--wav)
+    fi
 
     case "$MIDI_LEVEL" in
         current)
-            run_lisp "$STAGE5" --meter="$METER_MODE" --pir "$combined_pir" -o "${elf_target}.mid" --bpm 112 >&2
+            run_lisp "$STAGE5" --meter="$METER_MODE" --pir "$combined_pir" -o "${elf_target}.mid" --bpm 112 "${wav_flags[@]}" >&2
             embed_midi_for_target "$elf_target" "$elf_target"
             ;;
         all)
-            run_lisp "$STAGE5" --meter=strict --pir "$combined_pir" -o "${elf_target}.strict.mid" --bpm 112 >&2
-            run_lisp "$STAGE5" --meter=soft   --pir "$combined_pir" -o "${elf_target}.honest.mid" --bpm 112 >&2
+            run_lisp "$STAGE5" --meter=strict --pir "$combined_pir" -o "${elf_target}.strict.mid" --bpm 112 "${wav_flags[@]}" >&2
+            run_lisp "$STAGE5" --meter=soft   --pir "$combined_pir" -o "${elf_target}.honest.mid" --bpm 112 "${wav_flags[@]}" >&2
             embed_midi_for_target "$elf_target" "$elf_target"
             ;;
     esac
@@ -416,7 +440,7 @@ if [ "$IS_COMPILE" -eq 0 ]; then
     while [ $ai -lt "${#ALL_ARGS[@]}" ]; do
         arg="${ALL_ARGS[$ai]}"
         case "$arg" in
-            -MD|-MMD|-MP|--meter=strict|--meter=soft|--midi=all|--midi=current|--midi=omit)
+            -MD|-MMD|-MP|--meter=strict|--meter=soft|--midi=all|--midi=current|--midi=omit|--wav)
                 ;;
             -MF|-MT|-MQ|--meter|--midi)
                 ai=$((ai + 1))
@@ -444,6 +468,7 @@ if [ "$IS_COMPILE" -eq 0 ]; then
     if [ "$MIDI_LEVEL" != "omit" ] && [ -f "$TARGET" ]; then
         if [ "$SINGLE_TU_FAST" -eq 1 ]; then
             embed_midi_for_target "$TARGET" "$TARGET"
+            render_wav_for_target "$TARGET"
         else
             LINK_PIRS=()
             for obj in "${LINK_OBJS[@]}"; do

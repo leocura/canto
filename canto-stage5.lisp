@@ -1516,9 +1516,27 @@ sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
       (assert (search "Q.E.D. (VERIFIED)" out-str) () "CFG Form test broke D12 Q.E.D. attestation")
       (format t "PASS: CFG-guided form (depth ostinato/diminution, calls orchestration, loop-exit half-cadence) verified~%")))))
 
+(defun maybe-render-wav (midi-path wav-opt)
+  "Lazily load canto-synth.lisp and render MIDI-PATH to WAV when WAV-OPT is non-nil."
+  (when wav-opt
+    (let* ((base (or *load-truename* *default-pathname-defaults*))
+           (synth-path (merge-pathnames "canto-synth.lisp" base))
+           (wav-path (if (stringp wav-opt)
+                         wav-opt
+                         (if (and (>= (length midi-path) 4)
+                                  (string-equal (subseq midi-path (- (length midi-path) 4)) ".mid"))
+                             (concatenate 'string (subseq midi-path 0 (- (length midi-path) 4)) ".wav")
+                             (concatenate 'string midi-path ".wav")))))
+      (unless (find-package :canto.synth)
+        (let ((sym (intern "*CANTO-SYNTH-NO-MAIN*" :cl-user)))
+          (setf (symbol-value sym) t))
+        (load synth-path :verbose nil :print nil))
+      (funcall (find-symbol "RENDER-MIDI-FILE-TO-WAV" :canto.synth) midi-path wav-path))))
+
 (defun main ()
   (let ((input-file nil) (output-file "canto-proof.mid") (pir-mode nil)
         (allow-slant nil) (verify-seals nil) (test-mode nil)
+        (wav-opt nil)
         (meter-mode :strict) (isa :fixed32) (bpm 108) (args (cli-args)))
     (loop while args
           for a = (pop args)
@@ -1531,6 +1549,9 @@ sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
                ((string= a "--meter")
                 (let ((m (pop args)))
                   (setf meter-mode (if (string-equal m "soft") :soft :strict))))
+               ((string= a "--wav")         (setf wav-opt t))
+               ((and (>= (length a) 6) (string= (subseq a 0 6) "--wav="))
+                (setf wav-opt (subseq a 6)))
                ((string= a "--pir")         (setf pir-mode t))
                ((string= a "--test")        (setf test-mode t))
                ((string= a "--verify-seal")
@@ -1541,8 +1562,9 @@ sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
       (test-mode
        (run-stage5-tests))
       ((null input-file)
-       (compile-pir-to-midi canto.stage1::*spec-burst-limit-pir* output-file
-                            :bpm bpm :allow-slant-coercion allow-slant :isa isa :meter-mode meter-mode))
+       (when (compile-pir-to-midi canto.stage1::*spec-burst-limit-pir* output-file
+                                  :bpm bpm :allow-slant-coercion allow-slant :isa isa :meter-mode meter-mode)
+         (maybe-render-wav output-file wav-opt)))
       (t
        (when pir-mode nil)
        (multiple-value-bind (res _d _s)
@@ -1553,6 +1575,8 @@ sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
                                 :isa isa
                                 :meter-mode meter-mode)
          (declare (ignore _d _s))
+         (when res
+           (maybe-render-wav output-file wav-opt))
          (when (and verify-seals (null res))
            #+sbcl (sb-ext:exit :code 2)
            #+clisp (ext:exit 2)
