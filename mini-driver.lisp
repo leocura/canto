@@ -250,11 +250,12 @@
                               stanzas))
                 nil))))))
   (:lower-to MiniX86 (ast ctx)
-    (declare (ignore ctx))
-    (let ((payload (second ast)))
+    (let ((payload (second ast))
+          (st (getf ctx :state)))
       (setf (mini-payload-asm-text payload)
             (emit-x86-64-module (mini-payload-sched-ast payload)
-                                (mini-payload-mod-env payload)))
+                                (mini-payload-mod-env payload)
+                                (and st (gethash :stanza-meta st))))
       `(x86-artifact ,payload))))
 
 ;; Layer 3: MiniScheduled (Prosodically Scheduled & Auto-Rhymed Quatrains/Couplets)
@@ -275,12 +276,12 @@
                     errors)))))
       (nreverse errors)))
   (:lower-to MiniPIR (ast ctx)
-    (declare (ignore ctx))
-    (let* ((pir-text (render-sched-to-pir ast))
-           (stats    *last-sched-stats*)
+    (let* ((st       (getf ctx :state))
+           (pir-text (render-sched-to-pir ast (and st (gethash :stanza-meta st))))
+           (stats    (and st (gethash :sched-stats st)))
            (payload  (make-mini-payload
                       :sched-ast ast
-                      :mod-env *last-mod-env*
+                      :mod-env (and st (gethash :mod-env st))
                       :pir-text pir-text
                       :real-ops (or (getf stats :real-ops) 0)
                       :dag-reordered (or (getf stats :dag-reordered) 0)
@@ -316,13 +317,15 @@
                          errors))))))))
       (nreverse errors)))
   (:lower-to MiniScheduled (ast ctx)
-    (declare (ignore ctx))
-    (let ((stanza-counter (list 0))
-          (stanza-meta (make-hash-table :test #'equal))
-          (total-real 0)
-          (total-reord 0)
-          (total-pad 0)
-          (inlined-fns (inline-small-fns-cfg (second ast) *last-mod-env*)))
+    (let* ((st (getf ctx :state))
+           (me (and st (gethash :mod-env st)))
+           (chord-hints (and st (gethash :chord-hint-loops st)))
+           (stanza-counter (list 0))
+           (stanza-meta (make-hash-table :test #'equal))
+           (total-real 0)
+           (total-reord 0)
+           (total-pad 0)
+           (inlined-fns (inline-small-fns-cfg (second ast) me)))
       (flet ((fn-poly-meta-tag (fn)
                (cond
                  ((and (>= (length fn) 14) (string= (subseq fn 0 14) "__canto_canon_")) "canon")
@@ -354,14 +357,14 @@
                     for locals   = (fourth cfn)
                     for regions  = (fifth cfn)
                     for blocks   = (multiple-value-bind (tco-blocks tco-locals)
-                                       (apply-self-tco fname params regions (sixth cfn))
+                                       (apply-self-tco fname params regions (sixth cfn) me)
                                      (when tco-locals
                                        (setf locals (append locals tco-locals)))
                                      (let ((licm-blocks (apply-inner-licm
                                                          (dominator-gvn-cfg (optimize-cfg-blocks tco-blocks regions) regions params)
                                                          regions)))
                                        (multiple-value-bind (ch-blocks ch-locals)
-                                           (apply-chord-vectorization licm-blocks regions locals)
+                                           (apply-chord-vectorization licm-blocks regions locals chord-hints)
                                          (setf locals ch-locals)
                                          (multiple-value-bind (ic-blocks ic-locals)
                                              (apply-if-conversion-cfg ch-blocks regions locals)
@@ -413,9 +416,10 @@
                         (incf total-reord d)
                         (incf total-pad p)
                         `(sched-fn ,fname ,params ,locals ,regions ,all-stanzas ,static-p))))))
-        (setf *last-sched-stats*
-              (list :real-ops total-real :dag-reordered total-reord :pad-ops total-pad)
-              *last-stanza-meta* stanza-meta)
+        (when st
+          (setf (gethash :sched-stats st)
+                (list :real-ops total-real :dag-reordered total-reord :pad-ops total-pad)
+                (gethash :stanza-meta st) stanza-meta))
         `(sched-module ,sched-fns))))))
 
 
@@ -436,7 +440,6 @@
     (declare (ignore ast ctx))
     nil)
   (:lower-to MiniCFG (ast ctx)
-    (declare (ignore ctx))
     (let* ((structs (second ast))
            (externs (third ast))
            (globals (fourth ast))
@@ -460,10 +463,13 @@
       (dolist (fn fns)
         (setf (gethash (second fn) fn-tbl)
               (list (third fn) (fourth fn) nil (seventh fn) (sixth fn))))
-      (let ((me (make-mod-env :structs st-tbl :globals gl-tbl :fns fn-tbl :asm-aliases asm-al)))
-        (clrhash *chord-hint-loops*)
-        (setf *last-mod-env* me)
-        `(cfg-module ,(mapcar (lambda (f) (lower-fn-to-cfg f me)) fns))))))
+      (let ((me (make-mod-env :structs st-tbl :globals gl-tbl :fns fn-tbl :asm-aliases asm-al))
+            (chord-hints (make-hash-table :test #'equal))
+            (st (getf ctx :state)))
+        (when st
+          (setf (gethash :mod-env st) me
+                (gethash :chord-hint-loops st) chord-hints))
+        `(cfg-module ,(mapcar (lambda (f) (lower-fn-to-cfg f me chord-hints)) fns))))))
 
 ;; Layer 6: MiniSurface (Canto-Mini & C89/C99 Surface AST)
 (canto.stage4::define-canto-layer MiniSurface

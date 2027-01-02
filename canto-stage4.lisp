@@ -142,7 +142,8 @@ Prevents both abolished syntax resurrection and lower-layer IR leakage."
 Validates folded +/- grammar deltas and runs each layer's verifier sequentially.
 Returns (values final-l1-ast errors)."
   (let ((chain (resolve-inheritance-chain start-layer-name))
-        (ctx (list :arch arch :allow-slant-coercion allow-slant-coercion))
+        (ctx (list :arch arch :allow-slant-coercion allow-slant-coercion
+                   :state (make-hash-table :test #'eq)))
         (cur-ast ast))
     ;; 1. Verify inheritance grammar fold up front (catches illegal syntax resurrection)
     (multiple-value-bind (top-active top-abolished fold-errors) (fold-tower-grammar chain)
@@ -244,4 +245,6 @@ Returns (values final-l1-ast errors)."
   (let ((trace (member "--trace" (cli-args) :test #'string=)))
     (run-stage4-tests :trace trace)))
 
-(main)
+(defvar cl-user::*canto-no-main* nil)
+(unless cl-user::*canto-no-main*
+  (main))

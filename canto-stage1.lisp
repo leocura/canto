@@ -714,4 +714,6 @@ xor %z, %z, %z | add %a, %z, 1 | load %b, [%ptr] | add %c, %a, 1 | sub %d, %c, 1
           (unless all-ok
             (exit-code 1))))))
 
-(main)
+(defvar cl-user::*canto-no-main* nil)
+(unless cl-user::*canto-no-main*
+  (main))

@@ -1195,7 +1195,7 @@ Uses a scoped undo log instead of per-block hash-table cloning."
             (optimize-cfg-blocks new-blocks regions))
           blocks))))
 
-(defun apply-self-tco (fname params regions blocks)
+(defun apply-self-tco (fname params regions blocks &optional mod-env)
   "Convert self-tail-recursive calls in BLOCKS into parallel parameter copies + jump to entry block.
 Returns (values new-blocks extra-locals)."
   (when (or (null blocks) regions)
@@ -1205,7 +1205,7 @@ Returns (values new-blocks extra-locals)."
     (dolist (op (third b))
       (when (member (second op) '(:lea-local :va-start :alloca :stacksave :stackrestore) :test #'eq)
         (return-from apply-self-tco (values blocks nil)))))
-  (let* ((fn-sig    (and *last-mod-env* (gethash fname (mod-env-fns *last-mod-env*))))
+  (let* ((fn-sig    (and mod-env (gethash fname (mod-env-fns mod-env))))
          (fn-void-p (and fn-sig (equal (second fn-sig) '(:void))))
          (blk-map   (make-hash-table :test #'equal))
          (entry-lbl (second (first blocks)))
@@ -1459,7 +1459,7 @@ into a fresh preheader block."
            (list :reg off))))
     (t (list :other off))))
 
-(defun apply-chord-vectorization (blocks regions locals)
+(defun apply-chord-vectorization (blocks regions locals &optional chord-hints)
   "Phase A (Chords): 2-wide SSE2 double-precision SIMD vectorization of unit-stride
 counted inner loops (`while` and `for`), triggered automatically when array bases are
 provably disjoint (distinct malloc/calloc/local/global allocations) or explicitly via
@@ -1664,7 +1664,7 @@ provably disjoint (distinct malloc/calloc/local/global allocations) or explicitl
                                   (t (setf ok nil))))))
                           ;; Require iv step, >= 1 store, >= 1 FP vector arith, and alias safety
                           (when (and ok iv-step-op store-sites (> arith-cnt 0))
-                            (let ((hint-p (gethash h-lbl *chord-hint-loops*))
+                            (let ((hint-p (and chord-hints (gethash h-lbl chord-hints)))
                                   (alias-safe t))
                               (unless hint-p
                                 (dolist (ss store-sites)
@@ -1862,35 +1862,47 @@ and 64-bit IV promotion for index-only IVs (eliminating movslq inside hot loops)
                 (when (and b-blk
                            (reg-operand-p iv)
                            (not (gethash iv addr-taken))
-                           (equal (gethash b-lbl preds) (list h-lbl))
-                           (eq (car (fourth b-blk)) 'cfg-jmp)
-                           (string= (second (fourth b-blk)) h-lbl))
-                  (let* ((body-ops (third b-blk))
-                         (n-ops    (length body-ops)))
-                    (when (and (>= n-ops 2) (<= n-ops 4))
-                      (let ((body-defs    (make-hash-table :test #'equal))
-                            (outside-uses (make-hash-table :test #'equal))
-                            (iv-step-op   nil)
-                            (step-val     nil)
-                            (ok           t)
-                            (promote-iv64 t))
-                        (dolist (op body-ops)
-                          (let ((k (second op)) (d (third op)))
-                            (when (member k '(:call :call-indirect :div :mod :fdiv
-                                              :va-start :va-arg :va-arg-agg :alloca :stacksave :stackrestore :memcpy :memzero
-                                              :vload-off :vstore-off
-                                              :vload-idx-f64 :vstore-idx-f64
-                                              :vadd-f64 :vsub-f64 :vmul-f64 :vbroadcast-f64) :test #'eq)
-                              (setf ok nil))
-                            (unless (member k '(:store-idx :store-off :vstore-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore) :test #'eq)
-                              (when (reg-operand-p d) (setf (gethash d body-defs) t)))))
-                        (dolist (ob blocks)
-                          (unless (member (second ob) (list h-lbl b-lbl) :test #'string=)
-                            (dolist (op (third ob))
-                              (dolist (r (collect-regs-in-list (cddr op)))
-                                (setf (gethash r outside-uses) t)))
-                            (dolist (r (collect-regs-in-list (cdr (fourth ob))))
-                              (setf (gethash r outside-uses) t))))
+                           (equal (gethash b-lbl preds) (list h-lbl)))
+                  ;; Accept 2-block `while` (B -> H) or 3-block `for` (B -> S -> H)
+                  (let* ((b-term (fourth b-blk))
+                         (s-lbl  (when (and (eq (car b-term) 'cfg-jmp)
+                                            (not (string= (second b-term) h-lbl)))
+                                   (second b-term)))
+                         (s-blk  (when s-lbl (gethash s-lbl blk-map)))
+                         (valid-shape
+                           (or (and (eq (car b-term) 'cfg-jmp) (string= (second b-term) h-lbl))
+                               (and s-blk
+                                    (equal (gethash s-lbl preds) (list b-lbl))
+                                    (eq (car (fourth s-blk)) 'cfg-jmp)
+                                    (string= (second (fourth s-blk)) h-lbl)))))
+                    (when valid-shape
+                      (let* ((loop-set (if s-lbl (list h-lbl b-lbl s-lbl) (list h-lbl b-lbl)))
+                             (body-ops (if s-blk (append (third b-blk) (third s-blk)) (third b-blk)))
+                             (n-ops    (length body-ops)))
+                        (when (and (>= n-ops 2) (<= n-ops 4))
+                          (let ((body-defs    (make-hash-table :test #'equal))
+                                (outside-uses (make-hash-table :test #'equal))
+                                (iv-step-op   nil)
+                                (step-val     nil)
+                                (ok           t)
+                                (promote-iv64 t))
+                            (dolist (op body-ops)
+                              (let ((k (second op)) (d (third op)))
+                                (when (member k '(:call :call-indirect :div :mod :fdiv
+                                                  :va-start :va-arg :va-arg-agg :alloca :stacksave :stackrestore :memcpy :memzero
+                                                  :vload-off :vstore-off
+                                                  :vload-idx-f64 :vstore-idx-f64
+                                                  :vadd-f64 :vsub-f64 :vmul-f64 :vbroadcast-f64) :test #'eq)
+                                  (setf ok nil))
+                                (unless (member k '(:store-idx :store-off :vstore-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore) :test #'eq)
+                                  (when (reg-operand-p d) (setf (gethash d body-defs) t)))))
+                            (dolist (ob blocks)
+                              (unless (member (second ob) loop-set :test #'string=)
+                                (dolist (op (third ob))
+                                  (dolist (r (collect-regs-in-list (cddr op)))
+                                    (setf (gethash r outside-uses) t)))
+                                (dolist (r (collect-regs-in-list (cdr (fourth ob))))
+                                  (setf (gethash r outside-uses) t))))
                         ;; Validate body ops, locate unique IV step, check bound/step invariance
                         (dolist (op body-ops)
                           (when ok
@@ -1988,7 +2000,7 @@ and 64-bit IV promotion for index-only IVs (eliminating movslq inside hot loops)
                               (dolist (b blocks)
                                 (let* ((bl (second b))
                                        (term (fourth b))
-                                       (out-p (not (member bl (list h-lbl b-lbl) :test #'string=)))
+                                       (out-p (not (member bl loop-set :test #'string=)))
                                        (new-term
                                          (if out-p
                                              (case (car term)
@@ -2013,7 +2025,7 @@ and 64-bit IV promotion for index-only IVs (eliminating movslq inside hot loops)
                                     (push `(cfg-block ,ubody-lbl ,ubody-ops (cfg-jmp ,uhdr-lbl)) new-blocks)
                                     (push `(cfg-block ,uexit-lbl ,uexit-ops (cfg-jmp ,h-lbl)) new-blocks))
                                   (push `(cfg-block ,bl ,(third b) ,new-term) new-blocks)))
-                              (setf blocks (nreverse new-blocks)))))))))))))
+                              (setf blocks (nreverse new-blocks)))))))))))))))
         (values blocks (if extra-locals (append locals (nreverse extra-locals)) locals))))))
 
 (defun rit-store-like-op-p (kind)

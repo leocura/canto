@@ -985,9 +985,6 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
 (defun var-to-reg (name)
   (format nil "%v_~A" name))
 
-(defvar *chord-hint-loops* (make-hash-table :test #'equal)
-  "Loop header labels explicitly annotated with `#pragma canto chord`.")
-
 (defun op-stress (kind)
   "Map CFG op keyword to prosodic stress: 0 (unstressed ALU) or 1 (stressed MEM/MUL/FPU/CALL/CTRL)."
   (ecase kind

@@ -7,15 +7,15 @@
 ;;;;   sbcl --script canto-c-frontend.lisp --test
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (let ((base (or *load-truename* *default-pathname-defaults*)))
+  (defvar cl-user::*canto-no-main* nil)
+  (let ((base (or *load-truename* *default-pathname-defaults*))
+        (cl-user::*canto-no-main* t))
     (unless (find-package '#:canto.mini)
-      (defpackage #:canto.mini (:use #:cl))
-      (setf (symbol-value (intern "*CANTO-MINI-AS-LIBRARY*" '#:canto.mini)) t)
-      (load (merge-pathnames "canto-mini.lisp" base)))
+      (load (merge-pathnames "canto-mini.lisp" base) :verbose nil :print nil))
     (unless (find-package '#:vacietis)
-      (load (merge-pathnames "vendor/vacietis/ansi-c/state.lisp" base))
-      (load (merge-pathnames "vendor/vacietis/ansi-c/type.lisp" base))
-      (load (merge-pathnames "vendor/vacietis/ansi-c/reader.lisp" base)))))
+      (load (merge-pathnames "vendor/vacietis/ansi-c/state.lisp" base) :verbose nil :print nil)
+      (load (merge-pathnames "vendor/vacietis/ansi-c/type.lisp" base) :verbose nil :print nil)
+      (load (merge-pathnames "vendor/vacietis/ansi-c/reader.lisp" base) :verbose nil :print nil))))
 
 (defpackage #:canto.cfrontend
   (:use #:cl)
@@ -3142,4 +3142,5 @@ int main(void) {
                  in-file (canto.mini:mini-payload-stanza-count payload) out-s)
          (exit-with 0))))))
 
-(main)
+(unless cl-user::*canto-no-main*
+  (main))

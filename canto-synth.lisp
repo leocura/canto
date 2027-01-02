@@ -562,6 +562,6 @@
        (render-midi-file-to-wav in-file (or out-file (default-wav-path in-file))
                                 :sample-rate sr)))))
 
-(unless (and (boundp 'cl-user::*canto-synth-no-main*)
-             (symbol-value 'cl-user::*canto-synth-no-main*))
+(defvar cl-user::*canto-no-main* nil)
+(unless cl-user::*canto-no-main*
   (main))

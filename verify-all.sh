@@ -5,26 +5,8 @@ CANTO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-run_lisp() {
-    local script="$1"
-    shift
-    if [[ -n "${CANTO_LISP:-}" ]]; then
-        case "$CANTO_LISP" in
-            *sbcl*) "$CANTO_LISP" --script "$script" "$@" ;;
-            *ecl*)  "$CANTO_LISP" --shell "$script" -- "$@" ;;
-            *)      "$CANTO_LISP" "$script" "$@" ;;
-        esac
-    elif command -v sbcl >/dev/null 2>&1; then
-        sbcl --script "$script" "$@"
-    elif command -v ecl >/dev/null 2>&1; then
-        ecl --shell "$script" -- "$@"
-    elif command -v clisp >/dev/null 2>&1; then
-        clisp "$script" "$@"
-    else
-        echo "[verify-all] ERROR: No supported Common Lisp runtime (sbcl, ecl, clisp) found." >&2
-        exit 1
-    fi
-}
+# shellcheck source=canto-run-lisp.sh
+source "${CANTO_DIR}/canto-run-lisp.sh"
 
 echo "=== [1/5] Stage 1: Scansion, P-IR Byte Budget & IPA Rhyme Suite ==="
 run_lisp "$CANTO_DIR/canto-stage1.lisp" | tail -n 3
@@ -923,7 +905,7 @@ EOF
         exit 1
     fi
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/phase_b_polyphony.c" -o "$TMP_DIR/phase_b_polyphony.s" >/dev/null 2>&1
-    PB_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/phase_b_polyphony.s.pir" -o "$TMP_DIR/phase_b_polyphony_s5.mid" 2>&1)"
+    PB_S5="$(run_lisp "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/phase_b_polyphony.s.pir" -o "$TMP_DIR/phase_b_polyphony_s5.mid" 2>&1)"
     echo "$PB_S5" | grep -q "Polyphony      : 1 canon, 3 fugue, 0 2-stage DSWP, 0 PS-DSWP voice(s)" || { echo "FAIL: Phase B Stage 5 polyphony metadata missing"; exit 1; }
     echo "$PB_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Phase B Stage 5 Q.E.D. failed"; exit 1; }
     # Verify non-polyphony binary does NOT pull in __canto_canon_run
@@ -1028,24 +1010,17 @@ EOF
     grep -qE "; Stanza parse_packet_.*ritornello_" "$TMP_DIR/ritornello_test.s.pir" || { echo "FAIL: Ritornello stanza missing in P-IR"; exit 1; }
     grep -qE "; Stanza multi_f64_.*ritornello_epilogue" "$TMP_DIR/ritornello_test.s.pir" || { echo "FAIL: multi_f64 ritornello_epilogue missing in P-IR"; exit 1; }
     grep -qE "; Stanza multi_sret_.*ritornello_epilogue" "$TMP_DIR/ritornello_test.s.pir" || { echo "FAIL: multi_sret ritornello_epilogue missing in P-IR"; exit 1; }
-    RIT_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=strict "$TMP_DIR/ritornello_test.s.pir" -o "$TMP_DIR/ritornello_strict.mid" 2>&1)"
+    RIT_S5="$(run_lisp "$CANTO_DIR/canto-stage5.lisp" --meter=strict "$TMP_DIR/ritornello_test.s.pir" -o "$TMP_DIR/ritornello_strict.mid" 2>&1)"
     echo "$RIT_S5" | grep -q "Ritornello     :" || { echo "FAIL: Stage 5 Ritornello summary missing"; exit 1; }
     echo "$RIT_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Stage 5 strict Ritornello Q.E.D. failed"; exit 1; }
-    RIT_S5_SOFT="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/ritornello_test.s.pir" -o "$TMP_DIR/ritornello_soft.mid" 2>&1)"
+    RIT_S5_SOFT="$(run_lisp "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/ritornello_test.s.pir" -o "$TMP_DIR/ritornello_soft.mid" 2>&1)"
     echo "$RIT_S5_SOFT" | grep -q "Ritornello     :" || { echo "FAIL: Stage 5 soft Ritornello summary missing"; exit 1; }
     echo "$RIT_S5_SOFT" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Stage 5 soft Ritornello Q.E.D. failed"; exit 1; }
     # Verify Stage 1 home-rhyme pinning + Stage 5 tamper canary on a Ritornello stanza
     sbcl --script /dev/stdin "$TMP_DIR/ritornello_test.s.pir" "$TMP_DIR/ritornello_tamper.mid" << 'LISP_EOF' >/dev/null
+(defvar cl-user::*canto-no-main* t)
 (let ((*load-verbose* nil) (*compile-verbose* nil) (*standard-output* (make-broadcast-stream)))
-  (with-open-file (in "canto-stage5.lisp" :direction :input)
-    (let ((*load-truename* (truename "canto-stage5.lisp"))
-          (*load-pathname* (pathname "canto-stage5.lisp")))
-      (loop for form = (read in nil :eof)
-            until (eq form :eof)
-            unless (and (consp form) (symbolp (car form))
-                        (string-equal (symbol-name (car form)) "MAIN")
-                        (null (cdr form)))
-              do (eval form)))))
+  (load "canto-stage5.lisp" :verbose nil :print nil))
 (let* ((args (cdr sb-ext:*posix-argv*))
        (pir-path (first args))
        (mid-path (second args))
@@ -1401,7 +1376,7 @@ EOF
         echo "FAIL: Guarded cyclic/read-acc/anon-union/bitfield loop must NOT be DSWP-split" >&2
         exit 1
     fi
-    DS_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/auto_dswp_test.s.pir" -o "$TMP_DIR/auto_dswp_s5.mid" 2>&1)"
+    DS_S5="$(run_lisp "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/auto_dswp_test.s.pir" -o "$TMP_DIR/auto_dswp_s5.mid" 2>&1)"
     echo "$DS_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Auto-DSWP Stage 5 Q.E.D. failed"; exit 1; }
     echo "$DS_S5" | grep -q "2 2-stage DSWP, 1 PS-DSWP voice(s)" || { echo "FAIL: Auto-DSWP Stage 5 polyphony metadata missing ($DS_S5)"; exit 1; }
     echo "$DS_S5" | grep -q "CFG Form       : .*ostinato bar(s).*Texture:" || { echo "FAIL: Auto-DSWP Stage 5 CFG Form metadata missing ($DS_S5)"; exit 1; }
@@ -1419,7 +1394,7 @@ EOF
     echo "PASS: Automatic DSWP / PS-DSWP (zero-pragma pointer-chasing + break + reduction + 2-stage + cyclic guards: $DS_S4)"
 
     # Phase D verification: Zero-dependency Baroque WAV synthesizer (unit + CANTO_WAV=1 end-to-end)
-    sbcl --script "$CANTO_DIR/canto-synth.lisp" --test
+    run_lisp "$CANTO_DIR/canto-synth.lisp" --test
     cat > "$TMP_DIR/wav_smoke.c" << 'EOF'
 #include <stdio.h>
 int sum_sq(int n) {
@@ -1919,6 +1894,45 @@ EOF
         exit 1
     fi
     echo "PASS: 3C Stichomythia AABB cross-block quatrains + poetic hierarchy .p2align 6 ($Q4_P2ALIGN directives for 2 functions)"
+
+    # Section 4.2: -c zero-sidecar .canto.pir embedding & link-time extraction/stripping
+    mkdir -p "$TMP_DIR/clean_obj"
+    cat << 'EOF' > "$TMP_DIR/clean_obj/a.c"
+int add_one(int x) { return x + 1; }
+EOF
+    cat << 'EOF' > "$TMP_DIR/clean_obj/b.c"
+#include <stdio.h>
+extern int add_one(int x);
+int main(void) {
+    int sum = 0;
+    int arr[12];
+    for (int i = 0; i < 12; i++) arr[i] = i + 1;
+    for (int i = 0; i < 12; i++) sum += arr[i];
+    printf("%d\n", add_one(sum));
+    return 0;
+}
+EOF
+    "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/clean_obj/a.c" -o "$TMP_DIR/clean_obj/a.o" >/dev/null
+    "$CANTO_DIR/canto-cc-native.sh" -c "$TMP_DIR/clean_obj/b.c" -o "$TMP_DIR/clean_obj/b.o" >/dev/null
+    if [ -e "$TMP_DIR/clean_obj/a.o.pir" ] || [ -e "$TMP_DIR/clean_obj/a.o.mid" ] || \
+       [ -e "$TMP_DIR/clean_obj/b.o.pir" ] || [ -e "$TMP_DIR/clean_obj/b.o.mid" ]; then
+        echo "FAIL: -c left sidecar .o.pir/.o.mid files on disk with CANTO_KEEP_TEMPS=0" >&2
+        exit 1
+    fi
+    objcopy --dump-section ".canto.pir=$TMP_DIR/clean_obj/ext_a.pir" "$TMP_DIR/clean_obj/a.o" 2>/dev/null
+    [ -s "$TMP_DIR/clean_obj/ext_a.pir" ] || { echo "FAIL: .canto.pir section missing in a.o" >&2; exit 1; }
+    "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/clean_obj/a.o" "$TMP_DIR/clean_obj/b.o" -o "$TMP_DIR/clean_obj/prog" >/dev/null 2>&1
+    CLEAN_OUT="$("$TMP_DIR/clean_obj/prog")"
+    [ "$CLEAN_OUT" = "79" ] || { echo "FAIL: clean_obj prog output '$CLEAN_OUT' (expected 79)" >&2; exit 1; }
+    "$CANTO_DIR/canto-verify-elf.sh" "$TMP_DIR/clean_obj/prog" >/dev/null
+    if objcopy --dump-section ".canto.pir=$TMP_DIR/clean_obj/leaked.pir" "$TMP_DIR/clean_obj/prog" 2>/dev/null && [ -s "$TMP_DIR/clean_obj/leaked.pir" ]; then
+        echo "FAIL: .canto.pir section was not stripped from final linked ELF" >&2
+        exit 1
+    fi
+    # Section 4.3: 3-block `for` loop prosodic unrolling verification
+    "$CANTO_DIR/canto-cc-native.sh" -S "$TMP_DIR/clean_obj/b.c" -o "$TMP_DIR/clean_obj/b.s" >/dev/null
+    grep -q "_unr" "$TMP_DIR/clean_obj/b.s" || { echo "FAIL: 3-block for-loop did not trigger unroll-prosodic-inner-loops" >&2; exit 1; }
+    echo "PASS: 4.2/4.3 Zero-sidecar -c (.canto.pir embedded in .o, stripped from ELF) + 3-block for-loop unrolling"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

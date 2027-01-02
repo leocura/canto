@@ -12,19 +12,11 @@
 ;;;;   - Consonance Certificate  -> Tymoczko L1 Orbifold Metric + Euler Gradus Suavitatis
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (labels ((load-without-main (filename)
-             (let ((path (merge-pathnames filename
-                                          (or *load-truename* *default-pathname-defaults*))))
-               (with-open-file (in path :direction :input :external-format :utf-8)
-                 (let ((*package* (find-package '#:cl-user)))
-                   (loop for form = (read in nil :eof)
-                         until (eq form :eof)
-                         unless (and (consp form)
-                                     (symbolp (car form))
-                                     (string= (symbol-name (car form)) "MAIN")
-                                     (null (cdr form)))
-                           do (eval form)))))))
-    (unless (find-package '#:canto.stage1) (load-without-main "canto-stage1.lisp"))))
+  (defvar cl-user::*canto-no-main* nil)
+  (let ((base (or *load-truename* *default-pathname-defaults*))
+        (cl-user::*canto-no-main* t))
+    (unless (find-package '#:canto.stage1)
+      (load (merge-pathnames "canto-stage1.lisp" base) :verbose nil :print nil))))
 
 (defpackage #:canto.stage5
   (:use #:cl)
@@ -1652,9 +1644,8 @@ sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
                              (concatenate 'string (subseq midi-path 0 (- (length midi-path) 4)) ".wav")
                              (concatenate 'string midi-path ".wav")))))
       (unless (find-package :canto.synth)
-        (let ((sym (intern "*CANTO-SYNTH-NO-MAIN*" :cl-user)))
-          (setf (symbol-value sym) t))
-        (load synth-path :verbose nil :print nil))
+        (let ((cl-user::*canto-no-main* t))
+          (load synth-path :verbose nil :print nil)))
       (funcall (find-symbol "RENDER-MIDI-FILE-TO-WAV" :canto.synth) midi-path wav-path))))
 
 (defun main ()
@@ -1724,4 +1715,5 @@ sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
            #+clisp (ext:exit 2)
            #+ecl (ext:quit 2)))))))
 
-(main)
+(unless cl-user::*canto-no-main*
+  (main))

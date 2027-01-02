@@ -5,13 +5,15 @@
 #
 # Environment toggles:
 #   CANTO_LISP            (override Lisp runner: sbcl | ecl | clisp)
+#   CANTO_NO_CACHE=1      (disable prebuilt SBCL core cache; run scripts directly)
+#   CANTO_CACHE_DIR       (override SBCL core cache dir; default: ${XDG_CACHE_HOME:-$HOME/.cache}/canto)
 #   CANTO_METER           (meter mode: strict | soft; default: strict; also --meter=strict|soft)
 #   CANTO_MIDI            (MIDI output level: current | all | omit; default: current; also --midi=current|all|omit)
 #                           current: emit MIDI matching active meter (strict 4/4&6/8 or honest soft odd-meter)
 #                           all:     emit BOTH <out>.strict.mid and <out>.honest.mid
 #                           omit:    do not emit a MIDI file or embed .canto.harmony
 #   CANTO_ALLOW_C_GOTO=1  (default: 1 for legacy C89 TUs like Doom; set 0 for strict E0501)
-#   CANTO_KEEP_TEMPS=1    (preserve .i, .s, .pir alongside .o)
+#   CANTO_KEEP_TEMPS=1    (preserve .i, .s, .o.pir, .o.mid sidecars alongside .o)
 #   CANTO_WAV=1           (also synthesize zero-dependency Baroque stereo WAV audio alongside MIDI; also --wav)
 #   CANTO_EMBED_MIDI      (legacy alias: 0 -> omit, 1 -> current when CANTO_MIDI is unset)
 
@@ -186,25 +188,52 @@ if [ "$IS_PREPROC_ONLY" -eq 1 ]; then
     exec gcc "${PASSTHROUGH_ARGS[@]}"
 fi
 
-run_lisp() {
-    local script="$1"
-    shift
-    if [ -n "${CANTO_LISP:-}" ]; then
-        case "$CANTO_LISP" in
-            *sbcl*) "$CANTO_LISP" --script "$script" "$@" ;;
-            *ecl*)  "$CANTO_LISP" --shell "$script" -- "$@" ;;
-            *)      "$CANTO_LISP" "$script" "$@" ;;
-        esac
-    elif command -v sbcl >/dev/null 2>&1; then
-        sbcl --script "$script" "$@"
-    elif command -v ecl >/dev/null 2>&1; then
-        ecl --shell "$script" -- "$@"
-    elif command -v clisp >/dev/null 2>&1; then
-        clisp "$script" "$@"
-    else
-        echo "canto-cc-native.sh: no supported Common Lisp implementation found (tried sbcl, ecl, clisp)" >&2
-        exit 1
+# Shared Lisp runner (auto-invalidating SBCL core cache with ECL/CLISP fallback)
+# shellcheck source=canto-run-lisp.sh
+source "${CANTO_DIR}/canto-run-lisp.sh"
+
+embed_pir_section() {
+    local elf_target="$1"
+    local pir_file="$2"
+    if [ -s "$pir_file" ] && command -v objcopy >/dev/null 2>&1; then
+        objcopy --remove-section .canto.pir "$elf_target" 2>/dev/null || true
+        objcopy --add-section ".canto.pir=${pir_file}" \
+                --set-section-flags ".canto.pir=readonly,noload" \
+                "$elf_target"
     fi
+}
+
+strip_pir_section() {
+    local elf_target="$1"
+    if [ -f "$elf_target" ] && command -v objcopy >/dev/null 2>&1; then
+        objcopy --remove-section .canto.pir "$elf_target" 2>/dev/null || true
+    fi
+}
+
+collect_pir_into_file() {
+    local out_pir="$1"
+    local work_dir="$2"
+    shift 2
+    local count=0
+    local idx=0
+    local obj ext_pir
+    : > "$out_pir"
+    for obj in "$@"; do
+        if [ -s "${obj}.pir" ]; then
+            cat "${obj}.pir" >> "$out_pir"
+            printf '\n' >> "$out_pir"
+            count=$((count + 1))
+        elif [ -f "$obj" ] && command -v objcopy >/dev/null 2>&1; then
+            ext_pir="${work_dir}/ext_${idx}.pir"
+            if objcopy --dump-section ".canto.pir=${ext_pir}" "$obj" 2>/dev/null && [ -s "$ext_pir" ]; then
+                cat "$ext_pir" >> "$out_pir"
+                printf '\n' >> "$out_pir"
+                count=$((count + 1))
+            fi
+        fi
+        idx=$((idx + 1))
+    done
+    [ "$count" -gt 0 ]
 }
 
 embed_harmony_section() {
@@ -296,19 +325,18 @@ compile_c_to_asm() {
     local dep_target="$3"
     local idx="$4"
     local midi_prefix="${5:-$dep_target}"
+    local pir_out="${6:-${dep_target}.pir}"
     local base
     base="$(basename "$src" .c)"
     local asm_dir
     asm_dir="$(dirname "$asm_out")"
     mkdir -p "$asm_dir"
 
-    local tmp_i tmp_pir
+    local tmp_i
     if [ "$KEEP_TEMPS" = "1" ]; then
         tmp_i="${asm_out%.s}.i"
-        tmp_pir="${dep_target}.pir"
     else
         tmp_i="${TMP_DIR}/${idx}_${base}.i"
-        tmp_pir="${dep_target}.pir"
     fi
 
     local extra_dep=()
@@ -336,7 +364,7 @@ compile_c_to_asm() {
         fe_args+=("--fpic")
     fi
     if [ "$KEEP_TEMPS" = "1" ] || [ "$MIDI_LEVEL" != "omit" ]; then
-        fe_args+=("--pir" "$tmp_pir")
+        fe_args+=("--pir" "$pir_out")
     fi
     case "$MIDI_LEVEL" in
         current)
@@ -361,17 +389,20 @@ compile_c_to_obj() {
     obj_dir="$(dirname "$obj")"
     mkdir -p "$obj_dir"
 
-    local tmp_s
+    local tmp_s tmp_pir
     if [ "$KEEP_TEMPS" = "1" ]; then
         tmp_s="${obj%.o}.s"
+        tmp_pir="${obj}.pir"
     else
         tmp_s="${TMP_DIR}/${idx}_${base}.s"
+        tmp_pir="${TMP_DIR}/${idx}_${base}.pir"
     fi
 
-    compile_c_to_asm "$src" "$tmp_s" "$obj" "$idx" "$midi_prefix"
+    compile_c_to_asm "$src" "$tmp_s" "$obj" "$idx" "$midi_prefix" "$tmp_pir"
     as "$tmp_s" -o "$obj"
 
     if [ "$MIDI_LEVEL" != "omit" ]; then
+        embed_pir_section "$obj" "$tmp_pir"
         embed_midi_for_target "$obj" "$midi_prefix"
     fi
 }
@@ -406,21 +437,11 @@ if [ "${#C_FILES[@]}" -eq 0 ]; then
         trap 'rm -rf "$TMP_DIR"' EXIT
         maybe_link_polyphony_runtime "$TMP_DIR" "${OBJ_FILES[@]}"
         gcc "${PASSTHROUGH_ARGS[@]}" "${POLYPHONY_LINK_FLAGS[@]}"
-        if [ "$MIDI_LEVEL" != "omit" ]; then
-            TARGET="${OUT_FILE:-a.out}"
-            LINK_PIRS=()
-            for obj in "${OBJ_FILES[@]}"; do
-                if [ -s "${obj}.pir" ]; then
-                    LINK_PIRS+=("${obj}.pir")
-                fi
-            done
-            if [ "${#LINK_PIRS[@]}" -gt 0 ] && [ -f "$TARGET" ]; then
-                COMBINED_PIR="${TMP_DIR}/combined.pir"
-                : > "$COMBINED_PIR"
-                for p in "${LINK_PIRS[@]}"; do
-                    cat "$p" >> "$COMBINED_PIR"
-                    printf '\n' >> "$COMBINED_PIR"
-                done
+        TARGET="${OUT_FILE:-a.out}"
+        strip_pir_section "$TARGET"
+        if [ "$MIDI_LEVEL" != "omit" ] && [ -f "$TARGET" ]; then
+            COMBINED_PIR="${TMP_DIR}/combined.pir"
+            if collect_pir_into_file "$COMBINED_PIR" "$TMP_DIR" "${OBJ_FILES[@]}"; then
                 emit_merged_midi_for_target "$TARGET" "$COMBINED_PIR"
             fi
         fi
@@ -488,24 +509,14 @@ if [ "$IS_COMPILE" -eq 0 ]; then
     done
     maybe_link_polyphony_runtime "$TMP_DIR" "${LINK_OBJS[@]}"
     gcc "${LINK_ARGS[@]}" "${POLYPHONY_LINK_FLAGS[@]}"
+    strip_pir_section "$TARGET"
     if [ "$MIDI_LEVEL" != "omit" ] && [ -f "$TARGET" ]; then
         if [ "$SINGLE_TU_FAST" -eq 1 ]; then
             embed_midi_for_target "$TARGET" "$TARGET"
             render_wav_for_target "$TARGET"
         else
-            LINK_PIRS=()
-            for obj in "${LINK_OBJS[@]}"; do
-                if [ -s "${obj}.pir" ]; then
-                    LINK_PIRS+=("${obj}.pir")
-                fi
-            done
-            if [ "${#LINK_PIRS[@]}" -gt 0 ]; then
-                COMBINED_PIR="${TMP_DIR}/combined.pir"
-                : > "$COMBINED_PIR"
-                for p in "${LINK_PIRS[@]}"; do
-                    cat "$p" >> "$COMBINED_PIR"
-                    printf '\n' >> "$COMBINED_PIR"
-                done
+            COMBINED_PIR="${TMP_DIR}/combined.pir"
+            if collect_pir_into_file "$COMBINED_PIR" "$TMP_DIR" "${LINK_OBJS[@]}"; then
                 emit_merged_midi_for_target "$TARGET" "$COMBINED_PIR"
             fi
         fi
@@ -522,6 +533,11 @@ for src in "${C_FILES[@]}"; do
     else
         obj="${base}.o"
     fi
-    compile_c_to_obj "$src" "$obj" "$idx" "$obj"
+    if [ "$KEEP_TEMPS" = "1" ]; then
+        midi_pfx="$obj"
+    else
+        midi_pfx="${TMP_DIR}/${idx}_${base}"
+    fi
+    compile_c_to_obj "$src" "$obj" "$idx" "$midi_pfx"
     idx=$((idx + 1))
 done

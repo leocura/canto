@@ -75,27 +75,8 @@ for cmd in objcopy sha256sum; do
     fi
 done
 
-run_lisp() {
-    local script="$1"
-    shift
-    if [ -n "$LISP_BIN" ]; then
-        case "$LISP_BIN" in
-            sbcl)  sbcl --script "$script" "$@" ;;
-            ecl)   ecl --shell "$script" -- "$@" ;;
-            clisp) clisp "$script" "$@" ;;
-            *)     "$LISP_BIN" "$script" "$@" ;;
-        esac
-    elif command -v sbcl >/dev/null 2>&1; then
-        sbcl --script "$script" "$@"
-    elif command -v ecl >/dev/null 2>&1; then
-        ecl --shell "$script" -- "$@"
-    elif command -v clisp >/dev/null 2>&1; then
-        clisp "$script" "$@"
-    else
-        echo "canto-verify-elf.sh: no supported Common Lisp implementation found (tried sbcl, ecl, clisp)" >&2
-        exit 1
-    fi
-}
+# shellcheck source=canto-run-lisp.sh
+source "${CANTO_DIR}/canto-run-lisp.sh"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT

@@ -103,12 +103,12 @@
          (cfg-jmp (format nil "jmp ~A, label %~A" (first targs) rword))
          (cfg-ret (format nil "ret ~A, %~A" (or (first targs) "void") rword)))))))
 
-(defun render-sched-to-pir (sched-ast)
+(defun render-sched-to-pir (sched-ast &optional stanza-meta)
   (with-output-to-string (out)
     (dolist (sfn (second sched-ast))
       (dolist (stz (sixth sfn))
         (format out "; Stanza ~A:~%" (second stz))
-        (let ((meta (and *last-stanza-meta* (gethash (second stz) *last-stanza-meta*))))
+        (let ((meta (and stanza-meta (gethash (second stz) stanza-meta))))
           (when meta
             (format out "; @meta fn=~A depth=~D role=~A calls=~D~@[ poly=~A~]~%"
                     (getf meta :fn)
@@ -476,7 +476,7 @@
             do (write-string (car tail) s)
                (when (cdr tail) (write-char #\Newline s))))))
 
-(defun emit-x86-64-module (sched-ast me)
+(defun emit-x86-64-module (sched-ast me &optional stanza-meta)
   "Emit standalone PIE-safe SysV AMD64 AT&T x86-64 assembly with .rodata/.data/.bss and .p2align 6 stanzas."
   (peephole-optimize-x86-64
   ;; Pre-render .data globals into a buffer FIRST so any string literals inside
@@ -1295,7 +1295,7 @@
                   (let* ((sname (second stz))
                          (lines (third stz))
                          (line-labels (fourth stz))
-                         (stz-meta (and *last-stanza-meta* (gethash sname *last-stanza-meta*)))
+                         (stz-meta (and stanza-meta (gethash sname stanza-meta)))
                          (cur-depth (if stz-meta (or (getf stz-meta :depth) 0) 0))
                          (align-stanza-p (and (> stz-idx 0) (> cur-depth prev-depth)))
                          (flat  '())

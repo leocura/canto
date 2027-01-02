@@ -44,6 +44,7 @@
   (loop-stack '())  ; list of (continue-label . break-label)
   (break-stack '()) ; list of break-label (for both loops and switch)
   (switch-stack '()) ; list of (case-ht . def-label) for enclosing switches
+  (chord-hints nil) ; hash-table of loop header labels annotated with `#pragma canto chord`
   cur-label
   cur-ops)
 
@@ -1788,8 +1789,8 @@ Returns (values case-list case-ht def-lbl)."
          (let* ((hdr-lbl  (cb-fresh-label cb "loop"))
                 (body-lbl (cb-fresh-label cb "body"))
                 (exit-lbl (cb-fresh-label cb "done")))
-           (when (eq (fourth stmt) :chord)
-             (setf (gethash hdr-lbl *chord-hint-loops*) t))
+           (when (and (eq (fourth stmt) :chord) (cfg-builder-chord-hints cb))
+             (setf (gethash hdr-lbl (cfg-builder-chord-hints cb)) t))
            (cb-finish-block cb `(cfg-jmp ,hdr-lbl))
            (cb-start-block cb hdr-lbl)
            (let ((cond-reg (lower-cond-to-cfg cb (second stmt))))
@@ -1812,8 +1813,8 @@ Returns (values case-list case-ht def-lbl)."
                 (body-lbl   (cb-fresh-label cb "for_body"))
                 (step-lbl   (cb-fresh-label cb "for_step"))
                 (exit-lbl   (cb-fresh-label cb "for_done")))
-           (when (eq (sixth stmt) :chord)
-             (setf (gethash hdr-lbl *chord-hint-loops*) t))
+           (when (and (eq (sixth stmt) :chord) (cfg-builder-chord-hints cb))
+             (setf (gethash hdr-lbl (cfg-builder-chord-hints cb)) t))
            (lower-stmts-to-cfg cb init-stmts)
            (when (cfg-builder-cur-label cb)
              (cb-finish-block cb `(cfg-jmp ,hdr-lbl)))
@@ -1881,7 +1882,7 @@ Returns (values case-list case-ht def-lbl)."
                  (cb-finish-block cb `(cfg-jmp ,exit-lbl)))
                (cb-start-block cb exit-lbl))))))))))
 
-(defun lower-fn-to-cfg (tfn me)
+(defun lower-fn-to-cfg (tfn me &optional chord-hints)
   (let* ((name     (second tfn))
          (params   (third tfn))
          (ret-ty   (fourth tfn))
@@ -1915,7 +1916,8 @@ Returns (values case-list case-ht def-lbl)."
            (if (< n-gp 6) (incf n-gp) (incf n-stk))))))
     (let ((cb (make-cfg-builder :fn-name name :env me :ret-type ret-ty
                                 :num-params (length params)
-                                :n-gp-params n-gp :n-fp-params n-fp :n-stack-params n-stk)))
+                                :n-gp-params n-gp :n-fp-params n-fp :n-stack-params n-stk
+                                :chord-hints chord-hints)))
       (dolist (p params)
         (let ((pname (first p))
               (pty   (second p)))
