@@ -1719,7 +1719,7 @@ sub %k, %k, 1 | mul %pad, %pad, %pad | xor %pad, %pad, %pad | ret %go~%"))
          (declare (ignore _d _s))
          (when res
            (maybe-render-wav output-file wav-opt))
-         (when (and verify-seals (null res))
+         (when (null res)
            #+sbcl (sb-ext:exit :code 2)
            #+clisp (ext:exit 2)
            #+ecl (ext:quit 2)))))))

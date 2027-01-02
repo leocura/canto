@@ -173,6 +173,14 @@ case "$MIDI_LEVEL" in
         ;;
 esac
 
+case "$METER_MODE" in
+    strict|soft) ;;
+    *)
+        echo "canto-cc-native.sh: invalid --meter/CANTO_METER mode '$METER_MODE' (expected: strict | soft)" >&2
+        exit 2
+        ;;
+esac
+
 # Preprocessor-only (-E) or pure dependency-generation (-M/-MM)
 if [ "$IS_PREPROC_ONLY" -eq 1 ]; then
     exec gcc "${PASSTHROUGH_ARGS[@]}"
@@ -212,7 +220,11 @@ embed_harmony_section() {
                 local text_sha text_bytes
                 text_sha="$(sha256sum "$tmp_text" | awk '{print $1}')"
                 text_bytes="$(wc -c < "$tmp_text" | tr -d ' ')"
-                run_lisp "$STAGE5" --stamp-elf-binding "$mid_file" "$text_sha" "$text_bytes" >/dev/null 2>&1 || true
+                if ! run_lisp "$STAGE5" --stamp-elf-binding "$mid_file" "$text_sha" "$text_bytes" >/dev/null; then
+                    rm -f "$tmp_text"
+                    echo "canto-cc-native.sh: failed to stamp ELF .text binding into '$mid_file'" >&2
+                    return 1
+                fi
             fi
             rm -f "$tmp_text"
         fi

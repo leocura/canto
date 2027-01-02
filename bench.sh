@@ -72,9 +72,8 @@ def analyze_hot_cold_r11d(asm_path, pir_path):
             if fn and cur_stanza.startswith(fn + "_"):
                 tail = cur_stanza[len(fn) + 1:]
                 if "__" in tail:
-                    b1, b2 = tail.split("__", 1)
-                    label_depth[f".L_{fn}_{b1}"] = depth
-                    label_depth[f".L_{fn}_{b2}"] = depth
+                    for b in tail.split("__"):
+                        label_depth[f".L_{fn}_{b}"] = depth
     hot = cold = 0
     cur_depth = 0
     for line in open(asm_path):

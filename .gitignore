@@ -5,11 +5,13 @@
 *.s
 *.pir
 *.mid
+*.wav
 a.out
 
 # Local patches & editor backups
 *.patch
 *~
 .DS_Store
+.savegame/
 targets/
 *.wad

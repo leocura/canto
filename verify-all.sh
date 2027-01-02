@@ -6,14 +6,20 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 run_lisp() {
+    local script="$1"
+    shift
     if [[ -n "${CANTO_LISP:-}" ]]; then
-        "$CANTO_LISP" "$@"
+        case "$CANTO_LISP" in
+            *sbcl*) "$CANTO_LISP" --script "$script" "$@" ;;
+            *ecl*)  "$CANTO_LISP" --shell "$script" -- "$@" ;;
+            *)      "$CANTO_LISP" "$script" "$@" ;;
+        esac
     elif command -v sbcl >/dev/null 2>&1; then
-        sbcl --script "$@"
+        sbcl --script "$script" "$@"
     elif command -v ecl >/dev/null 2>&1; then
-        ecl --shell "$@"
+        ecl --shell "$script" -- "$@"
     elif command -v clisp >/dev/null 2>&1; then
-        clisp "$@"
+        clisp "$script" "$@"
     else
         echo "[verify-all] ERROR: No supported Common Lisp runtime (sbcl, ecl, clisp) found." >&2
         exit 1

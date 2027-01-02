@@ -71,7 +71,6 @@ static void dswp_consume_loop(canto_dswp_queue_t *q, canto_dswp_cons_fn_t cons_f
     unsigned char *local = (batch_bytes <= (long)sizeof(stack_buf))
                                ? stack_buf
                                : (unsigned char *)malloc((size_t)batch_bytes);
-    if (!local) return;
     for (;;) {
         long count = 0;
         pthread_mutex_lock(&q->mtx);
@@ -84,17 +83,29 @@ static void dswp_consume_loop(canto_dswp_queue_t *q, canto_dswp_cons_fn_t cons_f
         }
         int slot = q->head;
         count = q->counts[slot];
-        memcpy(local, q->buf + (size_t)slot * (size_t)batch_bytes, (size_t)(count * q->item_size));
-        q->head = (slot + 1) % CANTO_DSWP_SLOTS;
-        q->used--;
-        pthread_cond_signal(&q->not_full);
-        pthread_mutex_unlock(&q->mtx);
+        unsigned char *slot_ptr = q->buf + (size_t)slot * (size_t)batch_bytes;
+        if (local) {
+            memcpy(local, slot_ptr, (size_t)(count * q->item_size));
+            q->head = (slot + 1) % CANTO_DSWP_SLOTS;
+            q->used--;
+            pthread_cond_signal(&q->not_full);
+            pthread_mutex_unlock(&q->mtx);
 
-        if (count > 0) {
-            cons_fn(env, local, count, (long)vid);
+            if (count > 0) {
+                cons_fn(env, local, count, (long)vid);
+            }
+        } else {
+            /* OOM fallback: consume in-place under lock so the producer can never deadlock. */
+            if (count > 0) {
+                cons_fn(env, slot_ptr, count, (long)vid);
+            }
+            q->head = (slot + 1) % CANTO_DSWP_SLOTS;
+            q->used--;
+            pthread_cond_signal(&q->not_full);
+            pthread_mutex_unlock(&q->mtx);
         }
     }
-    if (local != stack_buf) {
+    if (local && local != stack_buf) {
         free(local);
     }
 }
@@ -206,6 +217,7 @@ void __canto_canon_run(canto_canon_fn_t fn, void *env, long total, long min_grai
         return;
     }
     canto_job_t job;
+    memset(&job, 0, sizeof(job));
     job.kind = 0;
     job.canon_fn = fn;
     job.fugue_fns = NULL;
@@ -251,6 +263,7 @@ void __canto_fugue_run(canto_voice_fn_t *fns, void *env, long count) {
         return;
     }
     canto_job_t job;
+    memset(&job, 0, sizeof(job));
     job.kind = 1;
     job.canon_fn = NULL;
     job.fugue_fns = fns;

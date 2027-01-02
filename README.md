@@ -13,6 +13,9 @@ It compiles real C (`220/220` `c-testsuite`, `doomgeneric`, Lua 5.4.7) with no s
 Requires SBCL (or ECL/CLISP), GCC (preprocessing/linking), and GNU `as` on Linux x86-64.
 
 ```bash
+git clone --recurse-submodules https://github.com/leocura/canto.git
+cd canto
+
 ./canto-cc-native.sh foo.c -o foo
 ./canto-verify-elf.sh foo                           # verify .text SHA-256 against .canto.harmony
 objcopy --dump-section .canto.harmony=foo.mid foo
@@ -20,6 +23,8 @@ objcopy --dump-section .canto.harmony=foo.mid foo
 ./verify-all.sh     # 5-stage verification + live x86-64 test suite
 ./bench.sh          # Stage 5 attestation, meter stats & runtime benchmarks
 ```
+
+*(If you already cloned without `--recurse-submodules`, run `git submodule update --init` first.)*
 
 - **`--meter=strict` (default):** Executes live `%r11d` padding instructions to hold strict 4/4 and 6/8 bars in both the binary and the embedded MIDI.
 - **`--meter=soft`:** Keeps the same scheduling, rhyming, and tamper-evident harmonic seals, drops the `%r11d` padding, and emits honest odd-meter MIDI (`1/4`–`3/4`, `1/8`–`5/8`) matching only the real instructions executed.
@@ -54,6 +59,7 @@ foo.c ──▶ gcc -E -std=gnu11 ──▶ Vacietis C89/C99/C11 parser ──�
 | **Stage 1** | [`canto-stage1.lisp`](canto-stage1.lisp) | Scansion, fixed-width 64B P-IR byte-budget, and IPA end-rhyme verifier backed by an embedded ~90-word CMU Pronouncing Dictionary kernel (extensible via external JSON). |
 | **Stage 4** | [`canto-stage4.lisp`](canto-stage4.lisp) | Nanopass tower engine (`define-canto-layer`, `+`/`-` grammar inheritance, `E0501 TowerLeakage` enforcement, `compile-tower`). |
 | **Stage 5** | [`canto-stage5.lisp`](canto-stage5.lisp) | Acoustic attestation & Standard MIDI File (SMF) encoder: Neo-Riemannian $D_{12}$ Tonnetz walks (`P`, `L`, `R`, `H = LPL`), Tymoczko $L_1$ voice-leading distance, octave-aware 5-limit Euler *Gradus Suavitatis*, Bjorklund Euclidean rhythms $E(k,8)$, Clough–Douthett maximally even scales $\text{ME}(d,12)$, Ritornello tutti refrains, and Fuxian parallel 5th/8ve veto. |
+| **Baroque Synth** | [`canto-synth.lisp`](canto-synth.lisp) | Zero-dependency pure ANSI CL SMF-to-stereo-16-bit-WAV renderer (Karplus–Strong harpsichord/lute, additive organ pipes, bowed strings/cello/violin) invoked via `--wav` / `CANTO_WAV=1` or standalone. |
 | **Compiler & Backend** | [`canto-mini.lisp`](canto-mini.lisp) (`mini-*.lisp`) | 6-layer nanopass compiler (`MiniSurface` $\to$ `MiniTyped` $\to$ `MiniCFG` $\to$ `MiniScheduled` $\to$ `MiniPIR` $\to$ `MiniX86`), modularized into `mini-ast`, `mini-cfg-lower`, `mini-cfg-opt`, `mini-regalloc`, `mini-codegen-x86-64`, and `mini-driver`: `MiniCFG` optimizer (dominator GVN, dominator-based LICM, branchless if-conversion, Ritornello, small-function inlining), dependency-DAG prosodic scheduler, Stichomythia couplet packer, graph-coloring GPR + XMM allocators, SSE2 + x87 FPU, x86-64 peephole optimizer, and PIE/PIC x86-64 emitter. |
 | **C Frontend** | [`canto-c-frontend.lisp`](canto-c-frontend.lisp) | Lowers Vacietis C89/C99/C11 ASTs (spiral-rule declarators, VLAs, anonymous structs/unions, bitfields, designated/brace-elided initializers, compound literals, `_Generic`, GNU `({ ... })`, `switch` with $O(\log N)$ binary-search dispatch & Duff's device, `va_list`, multi-TU `static`/`inline` linkage, explicit `#pragma canto canon/fugue` outlining, and **100% automatic DSWP / PS-DSWP** loop parallelization) into Layer 6 `MiniSurface`. |
 | **C Parser** | [`vendor/vacietis/`](https://github.com/leocura/vacietis-continued) | Submodule of [`leocura/vacietis-continued`](https://github.com/leocura/vacietis-continued) (fork of [`vsedach/Vacietis`](https://github.com/vsedach/Vacietis), LLGPL) — dependency-free pure ANSI CL C89/C99/C11 reader. |
@@ -183,6 +189,7 @@ make -C lua-5.4.7/src posix CC=/path/to/canto/canto-cc-native.sh MYCFLAGS="-DLUA
 
 - `CANTO_METER=strict|soft` (or `--meter=strict|soft`; default `strict`) — toggle live `%r11d` iambic padding while preserving verified P-IR, $D_{12}$ sealing, and `cmp+jcc` fusion.
 - `CANTO_MIDI=current|all|omit` (or `--midi=current|all|omit`; default `current`) — control Stage 5 MIDI output & `.canto.harmony` embedding: `current` matches active `--meter` (`strict` 4/4 & 6/8 or `soft` honest spliced/odd-meter), `all` emits both `.strict.mid` and `.honest.mid`, and `omit` skips MIDI output (`CANTO_EMBED_MIDI=0|1` remains supported as a legacy alias when `CANTO_MIDI` is unset).
+- `CANTO_WAV=1` (or `--wav`; default `0`) — also synthesize stereo 16-bit Baroque WAV audio alongside emitted MIDI via `canto-synth.lisp`.
 - `CANTO_ALLOW_C_GOTO=1` (default `1` for legacy C89 codebases like Doom; set `0` for strict `E0501 TowerLeakage`).
 - `CANTO_AUTO_DSWP=1|0` (default `1`) — enable or disable 100% automatic DSWP / PS-DSWP loop parallelization (`0` forces sequential lowering unless explicit `#pragma canto canon/fugue` pragmas are present).
 - `CANTO_VOICES=N` (runtime env var; default = online CPUs, max `64`) — control the persistent `pthread` worker pool size for binaries compiled with `#pragma canto canon`, `#pragma canto fugue`, or automatic DSWP / PS-DSWP.
