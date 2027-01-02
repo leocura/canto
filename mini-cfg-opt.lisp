@@ -192,7 +192,7 @@ copy propagation, local CSE, and function-wide dead-temp elimination."
                             (let ((nk (second eop))
                                   (nd (third eop))
                                   (na (cdddr eop)))
-                              (unless (member nk '(:store-idx :store-off :store-global :store-f80 :memcpy :memzero) :test #'eq)
+                              (unless (member nk '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore :memcpy :memzero) :test #'eq)
                                 (let ((src-u (when (and (eq nk :mov) (not (gethash nd addr-taken)))
                                                (val-ubound (first na))))
                                       (add-u (when (and (eq nk :add) (not (gethash nd addr-taken)))
@@ -664,7 +664,7 @@ copy propagation, local CSE, and function-wide dead-temp elimination."
     (let ((coalesce-kinds '(:mov :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt
                             :neg :fneg :bitnot :bswap64 :add :sub :fadd :fsub :mul :fmul :div :mod :fdiv
                             :and :or :xor :shl :shr :rol :cmp :test :fcmp :select
-                            :load-idx :load-off :load-global :load-f80))
+                            :load-idx :load-off :load-global :load-f80 :f80-cmp :f80-cvt-to))
           (defs (make-hash-table :test #'equal))
           (uses (make-hash-table :test #'equal)))
       (dolist (b blocks)
@@ -672,7 +672,7 @@ copy propagation, local CSE, and function-wide dead-temp elimination."
           (dolist (r (cfg-op-reads op))
             (when (reg-operand-p r) (incf (gethash r uses 0))))
           (let ((k (second op)) (d (third op)))
-            (unless (member k '(:store-idx :store-off :store-global :store-f80 :memcpy :memzero :va-start :va-arg-agg) :test #'eq)
+            (unless (member k '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore :memcpy :memzero :va-start :va-arg-agg) :test #'eq)
               (when (reg-operand-p d) (incf (gethash d defs 0))))))
         (let ((term (fourth b)))
           (case (car term)
@@ -919,7 +919,7 @@ Uses a scoped undo log instead of per-block hash-table cloning."
         (let ((k (second op)) (d (third op)))
           (when (eq k :lea-local)
             (setf (gethash (fourth op) addr-taken) t))
-          (unless (member k '(:store-idx :store-off :store-global :store-f80
+          (unless (member k '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore
                               :vstore-idx-f64 :memcpy :memzero :va-start :va-arg-agg)
                           :test #'eq)
             (when (reg-operand-p d)
@@ -1188,7 +1188,7 @@ Returns (values new-blocks extra-locals)."
   ;; Bail if function takes local addresses or uses varargs
   (dolist (b blocks)
     (dolist (op (third b))
-      (when (member (second op) '(:lea-local :va-start :alloca) :test #'eq)
+      (when (member (second op) '(:lea-local :va-start :alloca :stacksave :stackrestore) :test #'eq)
         (return-from apply-self-tco (values blocks nil)))))
   (let* ((fn-sig    (and *last-mod-env* (gethash fname (mod-env-fns *last-mod-env*))))
          (fn-void-p (and fn-sig (equal (second fn-sig) '(:void))))
@@ -1279,7 +1279,7 @@ into a fresh preheader block."
       (dolist (op (third b))
         (when (eq (second op) :lea-local)
           (setf (gethash (fourth op) addr-taken) t))
-        (unless (member (second op) '(:store-idx :store-off :store-global :store-f80 :memcpy :memzero :va-start :va-arg-agg) :test #'eq)
+        (unless (member (second op) '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore :memcpy :memzero :va-start :va-arg-agg) :test #'eq)
           (when (reg-operand-p (third op))
             (incf (gethash (third op) fn-defs 0))))))
     ;; Compute dominators and predecessors
@@ -1337,7 +1337,7 @@ into a fresh preheader block."
                         (dolist (b blocks)
                           (when (gethash (second b) body-set)
                             (dolist (op (third b))
-                              (unless (member (second op) '(:store-idx :store-off :store-global :store-f80 :memcpy :memzero :va-start :va-arg-agg) :test #'eq)
+                              (unless (member (second op) '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore :memcpy :memzero :va-start :va-arg-agg) :test #'eq)
                                 (when (reg-operand-p (third op))
                                   (setf (gethash (third op) loop-mod) t))))))
                         ;; Up to 3 fixed-point rounds of hoisting (with hoisted-op deduplication)
@@ -1384,7 +1384,7 @@ into a fresh preheader block."
                                                                      (if (gethash op removed)
                                                                          op
                                                                          (let ((k (second op)) (d (third op)) (as (cdddr op)))
-                                                                           (if (member k '(:store-idx :store-off :store-global :store-f80 :memcpy :memzero) :test #'eq)
+                                                                           (if (member k '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore :memcpy :memzero) :test #'eq)
                                                                                `(cfg-op ,k ,(sub-dedup d) ,@(sub-dedup as))
                                                                                `(cfg-op ,k ,d ,@(sub-dedup as))))))
                                                                    (third b))
@@ -1473,7 +1473,7 @@ provably disjoint (distinct malloc/calloc/local/global allocations) or explicitl
         (dolist (op (third b))
           (when (eq (second op) :lea-local)
             (setf (gethash (fourth op) addr-taken) t))
-          (unless (member (second op) '(:store-idx :vstore-idx-f64 :store-off :store-global :store-f80
+          (unless (member (second op) '(:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore
                                         :memcpy :memzero :va-start :va-arg-agg) :test #'eq)
             (when (reg-operand-p (third op))
               (incf (gethash (third op) fn-def-cnt 0))
@@ -1556,7 +1556,7 @@ provably disjoint (distinct malloc/calloc/local/global allocations) or explicitl
                              (body-defs (make-hash-table :test #'equal))
                              (outside-uses (make-hash-table :test #'equal)))
                         (dolist (op body-ops)
-                          (unless (member (second op) '(:store-idx :vstore-idx-f64 :store-off :store-global :store-f80
+                          (unless (member (second op) '(:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore
                                                         :memcpy :memzero :va-start :va-arg-agg) :test #'eq)
                             (when (reg-operand-p (third op))
                               (setf (gethash (third op) body-defs) t))))
@@ -1862,11 +1862,11 @@ and 64-bit IV promotion for index-only IVs (eliminating movslq inside hot loops)
                         (dolist (op body-ops)
                           (let ((k (second op)) (d (third op)))
                             (when (member k '(:call :call-indirect :div :mod :fdiv
-                                              :va-start :va-arg :va-arg-agg :alloca :memcpy :memzero
+                                              :va-start :va-arg :va-arg-agg :alloca :stacksave :stackrestore :memcpy :memzero
                                               :vload-idx-f64 :vstore-idx-f64
                                               :vadd-f64 :vsub-f64 :vmul-f64 :vbroadcast-f64) :test #'eq)
                               (setf ok nil))
-                            (unless (member k '(:store-idx :store-off :store-global :store-f80) :test #'eq)
+                            (unless (member k '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore) :test #'eq)
                               (when (reg-operand-p d) (setf (gethash d body-defs) t)))))
                         (dolist (ob blocks)
                           (unless (member (second ob) (list h-lbl b-lbl) :test #'string=)
@@ -1909,7 +1909,7 @@ and 64-bit IV promotion for index-only IVs (eliminating movslq inside hot loops)
                                           (not (gethash x addr-taken))))))
                           (unless (and ok iv-step-op (inv-p bound) (inv-p step-val))
                             (setf ok nil))
-                          (when (and ok (integerp step-val) (<= step-val 0))
+                          (when (and ok (integerp step-val) (<= (opt-mask-s 4 step-val) 0))
                             (setf ok nil)))
                         (when ok
                           (setf (gethash h-lbl transformed) t)
@@ -1922,9 +1922,12 @@ and 64-bit IV promotion for index-only IVs (eliminating movslq inside hot loops)
                                  (ubody-lbl (fresh-lbl (format nil "~A_ubody" h-lbl)))
                                  (uexit-lbl (fresh-lbl (format nil "~A_uexit" h-lbl)))
                                  (entry-target (or uchk-lbl upre-lbl))
-                                 (b64-reg  (if (integerp bound) bound (fresh-tmp "b64")))
-                                 (s64-reg  (if (integerp step-val) step-val (fresh-tmp "s64")))
-                                 (span-reg (if (integerp step-val) (* k-span step-val) (fresh-tmp "span")))
+                                 (b64-reg  (if (integerp bound)
+                                               (if (= cmp-sgn 1) (opt-mask-s 4 bound) (opt-mask-u 4 bound))
+                                               (fresh-tmp "b64")))
+                                 (s64-val  (when (integerp step-val) (opt-mask-s 4 step-val)))
+                                 (s64-reg  (if (integerp step-val) s64-val (fresh-tmp "s64")))
+                                 (span-reg (if (integerp step-val) (* k-span s64-val) (fresh-tmp "span")))
                                  (ulim-reg (fresh-tmp "ulim"))
                                  (iv64-reg (fresh-tmp "iv64"))
                                  (ucmp-reg (fresh-tmp "ucmp"))
@@ -1998,7 +2001,7 @@ and 64-bit IV promotion for index-only IVs (eliminating movslq inside hot loops)
         (values blocks (if extra-locals (append locals (nreverse extra-locals)) locals))))))
 
 (defun rit-store-like-op-p (kind)
-  (member kind '(:store-idx :store-off :store-global :store-f80
+  (member kind '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore
                  :memcpy :memzero :va-start :va-arg-agg)
           :test #'eq))
 
@@ -2103,7 +2106,7 @@ Returns (values new-blocks new-locals)."
             (setf (gethash (first args) addr-taken) t))
           (when (member kind '(:fadd :fsub :fmul :fdiv :fneg :fcmp :fcvt
                                :vbroadcast-f64 :vadd-f64 :vsub-f64 :vmul-f64
-                               :vload-idx-f64 :vstore-idx-f64 :load-f80 :store-f80) :test #'eq)
+                               :vload-idx-f64 :vstore-idx-f64 :load-f80 :f80-cmp :f80-cvt-to :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore) :test #'eq)
             (when (reg-operand-p dst) (setf (gethash dst fp-regs) t))
             (dolist (r (collect-regs-in-list args)) (setf (gethash r fp-regs) t))))))
     (labels ((sub-regs (x map)
@@ -2181,7 +2184,7 @@ Returns (values new-blocks new-locals)."
                                      (unless (member (second ob) drop-lbls :test #'string=)
                                        (dolist (op (third ob))
                                          (when (member (second op)
-                                                       '(:store-idx :store-off :store-global :store-f80
+                                                       '(:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore
                                                          :vstore-idx-f64 :memcpy :memzero :va-start :va-arg-agg)
                                                        :test #'eq)
                                            (when (reg-operand-p (third op))
@@ -2376,7 +2379,7 @@ Returns (values new-blocks new-locals)."
                    (some (lambda (b)
                            (some (lambda (op)
                                    (member (second op)
-                                           '(:call :call-indirect :memcpy :va-start :alloca
+                                           '(:call :call-indirect :memcpy :va-start :alloca :stacksave :stackrestore
                                              :fadd :fsub :fmul :fdiv :fneg :fcmp :fcvt)
                                            :test #'eq))
                                  (third b)))
@@ -2493,7 +2496,7 @@ Returns (values new-blocks new-locals)."
          (loop for b in blocks
                always (loop for op in (third b)
                             for k = (second op)
-                            never (or (member k '(:alloca :va-start :va-arg :va-arg-agg
+                            never (or (member k '(:alloca :stacksave :stackrestore :va-start :va-arg :va-arg-agg
                                                   :lea-local :call-indirect) :test #'eq)
                                       (and (eq k :call)
                                            (string= (fourth op) fname))))))))
@@ -2671,7 +2674,7 @@ movslq inside hot partition/scan loops)."
               (d (third op))
               (as (cdddr op)))
           ;; Check writes
-          (unless (member k '(:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :memcpy :memzero) :test #'eq)
+          (unless (member k '(:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore :memcpy :memzero) :test #'eq)
             (when (local-var-reg-p d)
               (unless (or (eq k :mov)
                           (and (member k '(:add :sub) :test #'eq)
@@ -2681,7 +2684,7 @@ movslq inside hot partition/scan loops)."
                                (eql (or (third as) 4) 4)))
                 (setf (gethash d disqualified) t))))
           ;; Check reads
-          (let ((reads (collect-regs-in-list (if (member k '(:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :memcpy :memzero) :test #'eq)
+          (let ((reads (collect-regs-in-list (if (member k '(:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore :memcpy :memzero) :test #'eq)
                                                  (cons d as)
                                                  as))))
             (dolist (r reads)
@@ -2744,6 +2747,9 @@ movslq inside hot partition/scan loops)."
                              ((and (eq k :mov) (gethash d promoted) (reg-operand-p (first as))
                                    (not (gethash (first as) promoted)))
                               `(cfg-op :cast ,d ,(first as) 4 1 8 1))
+                             ;; Sign-extend folded 32-bit signed integer literal into promoted 64-bit var
+                             ((and (eq k :mov) (gethash d promoted) (integerp (first as)))
+                              `(cfg-op :mov ,d ,(opt-mask-s 4 (first as))))
                              ;; Widen +/-small-const self-update from 32-bit to 64-bit
                              ((and (member k '(:add :sub) :test #'eq)
                                    (gethash d promoted)

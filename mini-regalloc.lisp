@@ -213,6 +213,7 @@ Returns (values weights interf live-across-call call-live-out affinities)."
                       (case kind
                         ((:pad-alu :pad-mem-mid :pad-mem-rhyme) (values nil nil))
                         ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80
+                          :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore
                           :memcpy :memzero :va-arg-agg)
                          (values (if (reg-operand-p dst)
                                      (cons dst (collect-regs-in-list args))

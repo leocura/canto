@@ -25,6 +25,7 @@
     (mini-va-copy     `(t-va-copy ,(rewrite-surface-expr (second expr)) ,(rewrite-surface-expr (third expr))))
     (mini-va-arg      `(t-va-arg ,(second expr) ,(rewrite-surface-expr (third expr))))
     (mini-alloca      `(t-alloca ,(rewrite-surface-expr (second expr))))
+    (mini-stacksave   '(t-stacksave))
     (mini-addr        `(t-addr ,(rewrite-surface-expr (second expr))))
     (mini-deref       `(t-deref ,(rewrite-surface-expr (second expr))))
     (mini-index       `(t-index ,(rewrite-surface-expr (second expr))
@@ -69,6 +70,7 @@
               (mini-set       `(t-set ,(rewrite-surface-expr (second st))
                                       ,(rewrite-surface-expr (third st))))
               (mini-expr-stmt `(t-expr-stmt ,(rewrite-surface-expr (second st))))
+              (mini-stackrestore `(t-stackrestore ,(rewrite-surface-expr (second st))))
               (mini-block     `(t-block ,(rewrite-surface-stmts (second st))))
               (mini-if        `(t-if ,(rewrite-surface-expr (second st))
                                      ,(rewrite-surface-stmts (third st))
@@ -156,6 +158,8 @@
          (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors))
          (setf errors (check-scope-expr (third st) cur-scope globals fns fn-name errors)))
         (mini-expr-stmt
+         (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors)))
+        (mini-stackrestore
          (setf errors (check-scope-expr (second st) cur-scope globals fns fn-name errors)))
         (mini-block
          (setf errors (check-scope-stmts (second st) cur-scope globals fns fn-name errors)))
@@ -425,7 +429,7 @@
               t-assign t-compound-assign t-cast t-init-list
               t-desig-field t-desig-idx t-desig-path t-compound-lit t-stmt-expr
               t-index t-field-ptr t-field-val t-addr t-deref
-              t-call t-call-indirect t-va-start t-va-copy t-va-arg t-alloca t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
+              t-call t-call-indirect t-va-start t-va-copy t-va-arg t-alloca t-stacksave t-stackrestore t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
   (:verify (ast ctx)
     (declare (ignore ast ctx))
     nil)
@@ -469,7 +473,7 @@
               mini-pre-inc mini-post-inc mini-assign mini-compound-assign mini-cast mini-init-list
               mini-desig-field mini-desig-idx mini-desig-path mini-compound-lit mini-stmt-expr
               mini-index mini-field-ptr mini-field-val mini-addr mini-deref
-              mini-call mini-call-indirect mini-va-start mini-va-copy mini-va-arg mini-alloca mini-fn-ref mini-sizeof mini-sizeof-expr
+              mini-call mini-call-indirect mini-va-start mini-va-copy mini-va-arg mini-alloca mini-stacksave mini-stackrestore mini-fn-ref mini-sizeof mini-sizeof-expr
               mini-str mini-var mini-lit))
   (:verify (ast ctx)
     (declare (ignore ctx))

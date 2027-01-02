@@ -1439,6 +1439,142 @@ PYEOF
     WAV_OUT="$("$TMP_DIR/wav_smoke")"
     [ "$WAV_OUT" = "91" ] || { echo "FAIL: wav_smoke output '$WAV_OUT' != 91" >&2; exit 1; }
     echo "PASS: End-to-end CANTO_WAV=1 Baroque WAV synthesis (${WAV_SZ} bytes, 22050Hz stereo 16-bit PCM)"
+
+    # Soundness Bug 1.2: 32-bit folded signed constants widening in loop passes
+    cat > "$TMP_DIR/soundness_1_2.c" << 'EOF'
+#include <stdio.h>
+int test_neg_idx(int *arr, int n) {
+    int zero = 0;
+    int i = zero - 1;
+    int sum = 0;
+    while (i < n - 1) {
+        i = i + 1;
+        sum += arr[i];
+    }
+    return sum;
+}
+int test_neg_bound(int *arr) {
+    int zero = 0;
+    int lim = zero - 1;
+    int i = 0;
+    int sum = 0;
+    while (i < lim) {
+        sum += arr[i];
+        i = i + 1;
+    }
+    return sum;
+}
+int main(void) {
+    int a[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+    printf("%d %d\n", test_neg_idx(a, 8), test_neg_bound(a));
+    return 0;
+}
+EOF
+    gcc -O2 "$TMP_DIR/soundness_1_2.c" -o "$TMP_DIR/soundness_1_2_gcc"
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/soundness_1_2.c" -o "$TMP_DIR/soundness_1_2_strict" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/soundness_1_2.c" -o "$TMP_DIR/soundness_1_2_soft" >/dev/null 2>&1
+    S12_G="$("$TMP_DIR/soundness_1_2_gcc")"
+    S12_S="$("$TMP_DIR/soundness_1_2_strict")"
+    S12_F="$("$TMP_DIR/soundness_1_2_soft")"
+    if [ "$S12_S" != "$S12_G" ] || [ "$S12_F" != "$S12_G" ]; then
+        echo "FAIL: Soundness 1.2 mismatch (strict='$S12_S', soft='$S12_F', gcc='$S12_G')" >&2
+        exit 1
+    fi
+    echo "PASS: Soundness 1.2 folded 32-bit signed constant widening (strict & soft == gcc -O2: $S12_G)"
+
+    # Soundness Bug 1.3: Full 80-bit x87 long double (:f80) precision, exponent range, arithmetic & casts
+    cat > "$TMP_DIR/soundness_1_3.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+long double add_ld(long double a, long double b) { return a + b; }
+long double sub_ld(long double a, long double b) { return a - b; }
+long double mul_ld(long double a, long double b) { return a * b; }
+long double div_ld(long double a, long double b) { return a / b; }
+int main(void) {
+    long double a = 1.5L, b = 2.75L;
+    long double s = a + b, d = b - a, p = a * b, q = b / a, neg = -a;
+    long double one = 1.0L, eps = 1e-18L;
+    int prec80 = ((one + eps) != one) && (((one + eps) - one) > 0.0L);
+    long double big1 = 1e1000L;
+    long double big_ratio = (big1 * big1) / 1e2000L;
+    int exp80 = (big_ratio > 0.999999L && big_ratio < 1.000001L);
+    int32_t i32 = (int32_t)(-42.9L);
+    uint32_t u32 = (uint32_t)(3000000000.5L);
+    int64_t i64 = (int64_t)(-9000000000000000000.0L);
+    uint64_t u64 = (uint64_t)(18000000000000000000.0L);
+    printf("%.2Lf %.2Lf %.4Lf %.4Lf %.2Lf | %.2Lf %.2Lf | %d %d %d %d %d %d | p80=%d e80=%d | %d %u %lld %llu %.0Lf %.0Lf\n",
+           s, d, p, q, neg, add_ld(a, b), div_ld(b, a),
+           s == 4.25L, s != 4.25L, a < b, a <= 1.5L, b > a, b >= 2.75L,
+           prec80, exp80, i32, u32, (long long)i64, (unsigned long long)u64,
+           (long double)u64, (long double)i64);
+    return 0;
+}
+EOF
+    gcc -O2 "$TMP_DIR/soundness_1_3.c" -o "$TMP_DIR/soundness_1_3_gcc"
+    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/soundness_1_3.c" -o "$TMP_DIR/soundness_1_3_canto" >/dev/null 2>&1
+    S13_G="$("$TMP_DIR/soundness_1_3_gcc")"
+    S13_C="$("$TMP_DIR/soundness_1_3_canto")"
+    if [ "$S13_C" != "$S13_G" ]; then
+        echo "FAIL: Soundness 1.3 x87 f80 mismatch (canto='$S13_C' vs gcc='$S13_G')" >&2
+        exit 1
+    fi
+    echo "PASS: Soundness 1.3 native 80-bit x87 long double (precision + >DBL_MAX exponent + casts == gcc -O2)"
+
+    # Soundness Bug 1.4: Complete C99 VLAs (1D/2D sizeof, runtime stride indexing, stacksave/stackrestore on all exits)
+    cat > "$TMP_DIR/soundness_1_4.c" << 'EOF'
+#include <stdio.h>
+#include <stddef.h>
+int test_vla_1d_2d(int m, int n) {
+    int v1[n];
+    int n0 = n;
+    n = 999;
+    size_t s1 = sizeof(v1);
+    for (int i = 0; i < n0; i++) v1[i] = i * 3 + 1;
+    int mat[m][n0];
+    size_t s2 = sizeof(mat), s2r = sizeof(mat[0]), s2e = sizeof(mat[0][0]);
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < n0; j++)
+            mat[i][j] = (i + 1) * 100 + j;
+    int *row2 = mat[2];
+    int sum = v1[n0 - 1] + mat[m - 1][n0 - 1] + row2[1];
+    printf("%zu %zu %zu %zu %d ", s1, s2, s2r, s2e, sum);
+    return sum;
+}
+int test_vla_ret(int n) {
+    int a[n];
+    for (int i = 0; i < n; i++) a[i] = i + 10;
+    if (n > 5) return a[5];
+    return a[0];
+}
+int main(void) {
+    test_vla_1d_2d(4, 7);
+    long total = 0;
+    for (int i = 0; i < 40000; i++) {
+        {
+            int a[256];
+            a[0] = i & 7;
+            a[255] = (i >> 3) & 7;
+            if ((i & 3) == 1) { total += a[0]; continue; }
+            if ((i & 7) == 5) { total += a[255]; goto exit_vla; }
+            if (i == 39999) { total += a[0] + a[255]; break; }
+            total += a[0] + a[255];
+        }
+    exit_vla:
+        total += 1;
+    }
+    printf("%ld %d\n", total, test_vla_ret(16));
+    return 0;
+}
+EOF
+    gcc -O2 "$TMP_DIR/soundness_1_4.c" -o "$TMP_DIR/soundness_1_4_gcc"
+    bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/soundness_1_4.c" -o "$TMP_DIR/soundness_1_4_canto" >/dev/null 2>&1
+    S14_G="$("$TMP_DIR/soundness_1_4_gcc")"
+    S14_C="$("$TMP_DIR/soundness_1_4_canto")"
+    if [ "$S14_C" != "$S14_G" ]; then
+        echo "FAIL: Soundness 1.4 C99 VLA mismatch (canto='$S14_C' vs gcc='$S14_G')" >&2
+        exit 1
+    fi
+    echo "PASS: Soundness 1.4 C99 VLAs (1D/2D sizeof + strides + 40k-iter stackrestore on all exits: $S14_C)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi

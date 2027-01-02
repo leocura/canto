@@ -376,12 +376,16 @@ with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
         best_by_cfg[key] = [min(r) for r in runs]
         med_by_cfg[key]  = [statistics.median(r) for r in runs]
 
-    header = f"  {'Workload':23s} | {'CANTO strict':>15s} | {'CANTO soft':>15s} | {'gcc -O0':>15s} | {'gcc -O2':>15s} | {'soft vs -O0':>11s}"
+    header = (
+        f"  {'Workload':21s} | {'CANTO strict (ms)':>17s} | {'CANTO soft (ms)':>15s} | "
+        f"{'gcc -O0 (ms)':>15s} | {'gcc -O2 (ms)':>15s} | {'soft vs -O0':>12s} | {'soft vs -O2':>28s}"
+    )
     print(header)
     print("  " + "-" * (len(header) - 2))
     ratios_soft_o0 = []
     ratios_strict_o0 = []
-    ratios_soft_o2 = []
+    rel_strict_o2 = []
+    rel_soft_o2 = []
     for name, idx in BENCH_NAMES:
         bs, ms = best_by_cfg["canto_strict"][idx], med_by_cfg["canto_strict"][idx]
         bf, mf = best_by_cfg["canto_soft"][idx],   med_by_cfg["canto_soft"][idx]
@@ -389,15 +393,32 @@ with tempfile.TemporaryDirectory(prefix="canto_bench_") as tmp:
         b2, m2 = best_by_cfg["gcc_o2"][idx],       med_by_cfg["gcc_o2"][idx]
         r_f0 = b0 / bf
         r_s0 = b0 / bs
-        r_f2 = bf / b2
+        rs_s2 = b2 / bs
+        rs_f2 = b2 / bf
+        rel_f2_pct = rs_f2 * 100.0
+        delta_f2_pct = ((bf - b2) / b2) * 100.0
         ratios_soft_o0.append(r_f0)
         ratios_strict_o0.append(r_s0)
-        ratios_soft_o2.append(r_f2)
-        print(f"  {name:23s} | {bs:.4f} / {ms:.4f} | {bf:.4f} / {mf:.4f} | {b0:.4f} / {m0:.4f} | {b2:.4f} / {m2:.4f} | {r_f0:9.2f}x")
+        rel_strict_o2.append(rs_s2)
+        rel_soft_o2.append(rs_f2)
+        s_str = f"{bs * 1000.0:.1f} / {ms * 1000.0:.1f}"
+        f_str = f"{bf * 1000.0:.1f} / {mf * 1000.0:.1f}"
+        o0_str = f"{b0 * 1000.0:.1f} / {m0 * 1000.0:.1f}"
+        o2_str = f"{b2 * 1000.0:.1f} / {m2 * 1000.0:.1f}"
+        vs_o0 = f"{r_f0:.2f}x faster"
+        vs_o2 = f"{rel_f2_pct:.1f}% of -O2 ({delta_f2_pct:+.1f}% time)"
+        print(f"  {name:21s} | {s_str:>17s} | {f_str:>15s} | {o0_str:>15s} | {o2_str:>15s} | {vs_o0:>12s} | {vs_o2:>28s}")
     gm_f0 = math.exp(sum(math.log(x) for x in ratios_soft_o0) / len(ratios_soft_o0))
     gm_s0 = math.exp(sum(math.log(x) for x in ratios_strict_o0) / len(ratios_strict_o0))
-    gm_f2 = math.exp(sum(math.log(x) for x in ratios_soft_o2) / len(ratios_soft_o2))
-    print(f"\n  Geomean speedup vs gcc -O0: CANTO strict = {gm_s0:.2f}x | CANTO soft = {gm_f0:.2f}x (within {gm_f2:.2f}x of gcc -O2)")
+    gm_s2_rel = math.exp(sum(math.log(x) for x in rel_strict_o2) / len(rel_strict_o2))
+    gm_f2_rel = math.exp(sum(math.log(x) for x in rel_soft_o2) / len(rel_soft_o2))
+    s2_pct = gm_s2_rel * 100.0
+    s2_delta = ((1.0 / gm_s2_rel) - 1.0) * 100.0
+    f2_pct = gm_f2_rel * 100.0
+    f2_delta = ((1.0 / gm_f2_rel) - 1.0) * 100.0
+    print(f"\n  Geomean vs gcc -O0 : CANTO strict = {gm_s0:.2f}x faster | CANTO soft = {gm_f0:.2f}x faster")
+    print(f"  Geomean vs gcc -O2 : CANTO strict = {s2_pct:.1f}% of -O2 speed ({s2_delta:+.1f}% time) | "
+          f"CANTO soft = {f2_pct:.1f}% of -O2 speed ({f2_delta:+.1f}% time)")
     print(f"  .text (all 5 kernels): strict={text_by_cfg['canto_strict']} B | soft={text_by_cfg['canto_soft']} B | "
           f"gcc -O0={text_by_cfg['gcc_o0']} B | gcc -O2={text_by_cfg['gcc_o2']} B")
     bench_s = os.path.join(tmp, "k_canto_strict.s")

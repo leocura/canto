@@ -220,19 +220,78 @@
                    (logior sign-bit (ash biased 52) frac))))))))))
 
 (defun float-to-x87-80-bits (val)
-  "Convert a CL real to its exact 80-bit x87 extended precision (values sig64 sign-exp16)."
-  (let* ((df (coerce val 'double-float))
-         (sign-bit (if (< (float-sign df) 0.0d0) #x8000 0)))
-    (if (zerop df)
-        (values 0 sign-bit)
-        (multiple-value-bind (sig exp sgn) (integer-decode-float df)
-          (declare (ignore sgn))
-          (let* ((bits   (integer-length sig))
-                 (e      (+ exp bits -1))
-                 (biased (+ e 16383))
-                 (sig80  (ash sig (- 64 bits))))
-            (values (logand sig80 #xFFFFFFFFFFFFFFFF)
-                    (logior sign-bit (logand biased #x7FFF))))))))
+  "Convert a CL real (exact rational, integer, or float) to its exact IEEE-754 80-bit
+x87 extended precision encoding (values sig64 sign-exp16) with round-to-nearest-even,
+subnormals, Inf/NaN, and zero double-float round-trip."
+  (cond
+    ;; Handle IEEE float NaN / Inf / signed zero explicitly
+    ((floatp val)
+     #+sbcl
+     (when (sb-ext:float-nan-p val)
+       (return-from float-to-x87-80-bits (values #xC000000000000000 #x7FFF)))
+     #+sbcl
+     (when (sb-ext:float-infinity-p val)
+       (let ((sign-bit (if (< val 0) #x8000 0)))
+         (return-from float-to-x87-80-bits
+           (values #x8000000000000000 (logior sign-bit #x7FFF)))))
+     (when (zerop val)
+       (return-from float-to-x87-80-bits
+         (values 0 (if (< (float-sign val) 0) #x8000 0))))
+     ;; Finite non-zero float -> exact rational conversion
+     (float-to-x87-80-bits (rational val)))
+    ;; Exact rational (integer or ratio)
+    ((zerop val)
+     (values 0 0))
+    (t
+     (let* ((neg-p    (< val 0))
+            (sign-bit (if neg-p #x8000 0))
+            (aval     (abs val))
+            (num      (numerator aval))
+            (den      (denominator aval))
+            ;; Compute exact integer e = floor(log2(num / den)) so 2^e <= num/den < 2^(e+1)
+            (e        (- (integer-length num) (integer-length den))))
+       (if (>= e 0)
+           (progn
+             (loop while (< num (ash den e)) do (decf e))
+             (loop while (>= num (ash den (1+ e))) do (incf e)))
+           (progn
+             (loop while (< (ash num (- e)) den) do (decf e))
+             (loop while (>= (ash num (- (1+ e))) den) do (incf e))))
+       (cond
+         ;; Overflow to +/-Inf
+         ((> e 16383)
+          (values #x8000000000000000 (logior sign-bit #x7FFF)))
+         ;; Underflow strictly below half of smallest subnormal (2^-16446) -> +/-0
+         ((< e -16446)
+          (values 0 sign-bit))
+         ;; Normal range: -16382 <= e <= 16383
+         ((>= e -16382)
+          (let* ((shift (- 63 e))
+                 (num-s (if (>= shift 0) (ash num shift) num))
+                 (den-s (if (>= shift 0) den (ash den (- shift)))))
+            (multiple-value-bind (q rem) (floor num-s den-s)
+              (let ((rem2 (ash rem 1)))
+                (when (or (> rem2 den-s) (and (= rem2 den-s) (oddp q)))
+                  (incf q)))
+              (when (= q (ash 1 64))
+                (setf q (ash 1 63))
+                (incf e)
+                (when (> e 16383)
+                  (return-from float-to-x87-80-bits
+                    (values #x8000000000000000 (logior sign-bit #x7FFF)))))
+              (values (logand q #xFFFFFFFFFFFFFFFF)
+                      (logior sign-bit (logand (+ e 16383) #x7FFF))))))
+         ;; Subnormal range: -16446 <= e <= -16383 (biased exp = 0, scale = 2^16445)
+         (t
+          (let ((num-s (ash num 16445)))
+            (multiple-value-bind (q rem) (floor num-s den)
+              (let ((rem2 (ash rem 1)))
+                (when (or (> rem2 den) (and (= rem2 den) (oddp q)))
+                  (incf q)))
+              (if (= q (ash 1 63))
+                  ;; Rounded up to smallest normal 2^-16382
+                  (values q (logior sign-bit 1))
+                  (values (logand q #xFFFFFFFFFFFFFFFF) sign-bit))))))))))
 
 (defun type-prim-p (ty)
   (and (consp ty)
@@ -931,9 +990,11 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
   "Map CFG op keyword to prosodic stress: 0 (unstressed ALU) or 1 (stressed MEM/MUL/FPU/CALL/CTRL)."
   (ecase kind
     ((:mov :select :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt :neg :fneg :bitnot :bswap64
-      :add :sub :and :or :xor :shl :shr :rol :cmp :test :fcmp :pad-alu
+      :add :sub :and :or :xor :shl :shr :rol :cmp :test :fcmp :f80-cmp :pad-alu
       :vbroadcast-f64 :vadd-f64 :vsub-f64) 0)
-    ((:load-idx :store-idx :load-off :store-off :load-global :store-global :load-f80 :store-f80 :memcpy :memzero :alloca
+    ((:load-idx :store-idx :load-off :store-off :load-global :store-global
+      :load-f80 :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :f80-cvt-to
+      :memcpy :memzero :alloca :stacksave :stackrestore
       :vload-idx-f64 :vstore-idx-f64 :vmul-f64
       :mul :div :mod :fadd :fsub :fmul :fdiv :call :call-indirect :va-start :va-arg :va-arg-agg :pad-mem-mid :pad-mem-rhyme :br :jmp :ret) 1)))
 
@@ -947,11 +1008,11 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
     (:vbroadcast-f64 "vmov") (:vadd-f64 "vadd") (:vsub-f64 "vsub") (:vmul-f64 "vmul")
     (:vload-idx-f64 "vload") (:vstore-idx-f64 "vstore")
     (:and "and") (:or  "or")  (:xor "xor") (:shl "shl") (:shr "shr") (:rol "rol")
-    ((:cmp :fcmp) "cmp")
+    ((:cmp :fcmp :f80-cmp) "cmp")
     (:test "test")
-    ((:load-idx :load-off :load-global :load-f80 :va-arg :va-arg-agg) "load")
-    ((:store-idx :store-off :store-global :store-f80 :memcpy :memzero :va-start) "store")
-    (:alloca "alloca")
+    ((:load-idx :load-off :load-global :load-f80 :f80-cvt-to :va-arg :va-arg-agg) "load")
+    ((:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :va-start :stackrestore) "store")
+    ((:alloca :stacksave) "alloca")
     ((:call :call-indirect) "call")
     (:pad-alu "xor") (:pad-mem-mid "mul") (:pad-mem-rhyme "mul")
     (:br "br") (:jmp "jmp") (:ret "ret")))
@@ -975,8 +1036,8 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
          (args (cdddr op))
          (regs (collect-regs-in-list args))
          (base (case kind
-                 ((:load-idx :vload-idx-f64 :load-off :load-global :load-f80 :call :call-indirect :va-start :va-arg :alloca) (cons :mem regs))
-                 ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :memcpy :memzero :va-arg-agg)
+                 ((:load-idx :vload-idx-f64 :load-off :load-global :load-f80 :f80-cmp :f80-cvt-to :call :call-indirect :va-start :va-arg :alloca :stacksave) (cons :mem regs))
+                 ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :va-arg-agg :stackrestore)
                   (cons :mem (if (reg-operand-p dst) (cons dst regs) regs)))
                  (otherwise regs))))
     (if (and (not (member :mem base :test #'eq))
@@ -989,8 +1050,8 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
   (let ((kind (second op))
         (dst  (third op)))
     (case kind
-      ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :memcpy :memzero) (list :mem))
-      ((:call :call-indirect :va-start :va-arg :va-arg-agg :alloca) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
+      ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :stackrestore) (list :mem))
+      ((:call :call-indirect :va-start :va-arg :va-arg-agg :alloca :stacksave) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
       (otherwise (cond
                    ((local-var-reg-p dst) (list :mem dst))
                    ((reg-operand-p dst)   (list dst))

@@ -46,6 +46,12 @@
   "Monotonic counter for synthetic polyphony env structs and worker function names.")
 (defvar *cur-fn-name* nil
   "Name of the C function currently being lowered.")
+(defvar *cur-fn-ret-ty* nil
+  "MiniSurface return type of the C function currently being lowered.")
+(defvar *vla-env-stack* nil
+  "Lexical stack of hash tables mapping raw C variable names -> (:vla final-name elem-mty elem-sz dim-vars bytes-vars) or :non-vla.")
+(defvar *vla-scope-stack* nil
+  "Active VLA scope stack (innermost first): (:block sp-var label-ht), (:loop), or (:switch).")
 (defvar *fn-var-types* nil
   "Per-function map of alpha-renamed local/parameter variable names -> MiniSurface types.")
 (defvar *fn-used-names* nil
@@ -418,6 +424,80 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
     (let ((hit (gethash name frame)))
       (when hit (return hit)))))
 
+(defun alloc-fresh-local-name (base used-names)
+  (if (gethash base used-names)
+      (loop for k from 1
+            for cand = (format nil "~A__~D" base k)
+            unless (gethash cand used-names)
+              do (setf (gethash cand used-names) t)
+                 (return cand))
+      (progn
+        (setf (gethash base used-names) t)
+        base)))
+
+(defun lookup-vla-info (raw-name)
+  (dolist (frame *vla-env-stack* nil)
+    (multiple-value-bind (val present-p) (gethash raw-name frame)
+      (when present-p
+        (return (if (and (consp val) (eq (car val) :vla)) val nil))))))
+
+(defun unwind-index-chain (expr)
+  "Unwind nested (:index (:index base i0) i1) into (values base (list i0 i1))."
+  (let ((idxs '())
+        (cur expr))
+    (loop while (and (consp cur) (eq (car cur) :index))
+          do (push (third cur) idxs)
+             (setf cur (second cur)))
+    (values cur idxs)))
+
+(defun collect-labels-in-stmts (stmts)
+  "Collect all (:label name) strings defined anywhere inside STMTS into a hash table."
+  (let ((ht (make-hash-table :test #'equal)))
+    (labels ((walk (ss)
+               (dolist (st ss)
+                 (when (consp st)
+                   (case (car st)
+                     (:label (setf (gethash (second st) ht) t))
+                     (:block (walk (second st)))
+                     (:if (walk (third st))
+                          (when (fourth st) (walk (fourth st))))
+                     (:while (walk (third st)))
+                     (:do-while (walk (second st)))
+                     (:for (walk (second st)) (walk (fifth st)))
+                     (:switch (walk (third st)))
+                     (:canto-voice
+                      (let ((inner (second st)))
+                        (if (and (consp inner) (eq (car inner) :block))
+                            (walk (second inner))
+                            (walk (list inner))))))))))
+      (walk stmts))
+    ht))
+
+(defun vla-outermost-sp-for-exit (exit-kind &optional goto-target)
+  "Return the saved-%rsp variable name of the outermost VLA scope exited by EXIT-KIND
+(:break, :continue, :goto, or :return), or NIL if no VLA scope is exited."
+  (let ((outermost nil))
+    (dolist (entry *vla-scope-stack* outermost)
+      (ecase exit-kind
+        (:break
+         (when (member (car entry) '(:loop :switch) :test #'eq)
+           (return outermost))
+         (when (eq (car entry) :block)
+           (setf outermost (second entry))))
+        (:continue
+         (when (eq (car entry) :loop)
+           (return outermost))
+         (when (eq (car entry) :block)
+           (setf outermost (second entry))))
+        (:goto
+         (when (eq (car entry) :block)
+           (if (and goto-target (gethash goto-target (third entry)))
+               (return outermost)
+               (setf outermost (second entry)))))
+        (:return
+         (when (eq (car entry) :block)
+           (setf outermost (second entry))))))))
+
 (defun lower-c-expr (expr env-stack cstate)
   "Lower a Vacietis C expression into a CANTO MiniSurface expression."
   (cond
@@ -448,14 +528,56 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
        (:sizeof-type
         `(canto.mini::mini-sizeof ,(vacietis:c-type-to-mini-type (second expr))))
        (:sizeof-expr
-        `(canto.mini::mini-sizeof-expr ,(lower-c-expr (second expr) env-stack cstate)))
+        (multiple-value-bind (base idx-exprs) (unwind-index-chain (second expr))
+          (let ((vla (when (and (consp base) (eq (car base) :var))
+                       (lookup-vla-info (second base)))))
+            (if vla
+                (let* ((elem-sz    (fourth vla))
+                       (bytes-vars (sixth vla))
+                       (k          (length idx-exprs)))
+                  (cond
+                    ((< k (length bytes-vars))
+                     `(canto.mini::mini-var ,(nth k bytes-vars)))
+                    ((= k (length bytes-vars))
+                     `(canto.mini::mini-lit ,elem-sz (:u64)))
+                    (t
+                     `(canto.mini::mini-sizeof-expr ,(lower-c-expr (second expr) env-stack cstate)))))
+                `(canto.mini::mini-sizeof-expr ,(lower-c-expr (second expr) env-stack cstate))))))
        (:addr
         `(canto.mini::mini-addr ,(lower-c-expr (second expr) env-stack cstate)))
        (:deref
         `(canto.mini::mini-deref ,(lower-c-expr (second expr) env-stack cstate)))
        (:index
-        `(canto.mini::mini-index ,(lower-c-expr (second expr) env-stack cstate)
-                                 ,(lower-c-expr (third expr) env-stack cstate)))
+        (multiple-value-bind (base idx-exprs) (unwind-index-chain expr)
+          (let ((vla (when (and (consp base) (eq (car base) :var))
+                       (lookup-vla-info (second base)))))
+            (if vla
+                (let* ((final-name (second vla))
+                       (dim-vars   (fifth vla))
+                       (rank       (length dim-vars))
+                       (k          (length idx-exprs))
+                       (m          (min k rank))
+                       (lidxs      (loop for ix in (subseq idx-exprs 0 m)
+                                         collect `(canto.mini::mini-cast (:i64)
+                                                                         ,(lower-c-expr ix env-stack cstate))))
+                       (flat       (first lidxs)))
+                  (loop for j from 1 below rank do
+                    (setf flat `(canto.mini::mini-binop :mul ,flat
+                                  (canto.mini::mini-cast (:i64) (canto.mini::mini-var ,(nth j dim-vars)))))
+                    (when (< j m)
+                      (setf flat `(canto.mini::mini-binop :add ,flat ,(nth j lidxs)))))
+                  (cond
+                    ((< k rank)
+                     ;; Partial indexing of multidimensional VLA decays to pointer to row
+                     `(canto.mini::mini-binop :add (canto.mini::mini-var ,final-name) ,flat))
+                    ((= k rank)
+                     `(canto.mini::mini-index (canto.mini::mini-var ,final-name) ,flat))
+                    (t
+                     (let ((res `(canto.mini::mini-index (canto.mini::mini-var ,final-name) ,flat)))
+                       (dolist (extra (subseq idx-exprs rank) res)
+                         (setf res `(canto.mini::mini-index ,res ,(lower-c-expr extra env-stack cstate))))))))
+                `(canto.mini::mini-index ,(lower-c-expr (second expr) env-stack cstate)
+                                         ,(lower-c-expr (third expr) env-stack cstate))))))
        (:field-ptr
         `(canto.mini::mini-field-ptr ,(lower-c-expr (second expr) env-stack cstate)
                                      ,(third expr)))
@@ -586,167 +708,246 @@ integer | (:str text) | (:sym name) | (:sym-off name bytes) | (:init-list (...))
 (defun lower-c-stmts (stmts env-stack used-names cstate)
   "Lower a list of Vacietis C statements into CANTO MiniSurface statements,
 alpha-renaming shadowed block-local variables so flat function slots never collide."
-  (let ((cur-frame (make-hash-table :test #'equal))
-        (out '()))
+  (let* ((cur-frame       (make-hash-table :test #'equal))
+         (cur-vla-frame   (make-hash-table :test #'equal))
+         (*vla-env-stack* (cons cur-vla-frame *vla-env-stack*))
+         (saved-vla-scopes *vla-scope-stack*)
+         (block-sp-var    nil)
+         (out             '()))
     (push cur-frame env-stack)
-    (dolist (st stmts)
-      (when (consp st)
-        (ecase (car st)
-          (:static-alias
-           ;; Map local static variable name to its file-scope mangled global name
-           (setf (gethash (second st) cur-frame) (third st)))
-          (:let
-           (let* ((raw-name (second st))
-                  (cty      (third st))
-                  (init     (fourth st))
-                  (vla-p    (and (vacietis:array-type-p cty)
-                                 (some (lambda (d) (and (consp d) (eq (car d) :vla-dim)))
-                                       (vacietis:array-type-dimensions cty))))
-                  (mty      (if vla-p
-                                `(:ptr ,(vacietis:c-type-to-mini-type (vacietis:array-type-element-type cty)))
-                                (vacietis:c-type-to-mini-type cty)))
-                  ;; Lower initializer BEFORE binding the new variable in cur-frame
-                  ;; (handles `int x = x + 1;` shadowing cleanly!)
-                  (minit    (cond
-                              (vla-p
-                               (let* ((elem-sz (max 1 (vacietis:type-size (vacietis:array-type-element-type cty))))
-                                      (bytes-expr `(canto.mini::mini-lit ,elem-sz (:i64))))
-                                 (dolist (d (vacietis:array-type-dimensions cty))
-                                   (let ((dexpr (cond
-                                                  ((and (consp d) (eq (car d) :vla-dim))
-                                                   `(canto.mini::mini-cast (:i64)
-                                                                           ,(lower-c-expr (second d) env-stack cstate)))
-                                                  ((integerp d)
-                                                   `(canto.mini::mini-lit ,d (:i64)))
-                                                  (t
-                                                   '(canto.mini::mini-lit 1 (:i64))))))
-                                     (setf bytes-expr `(canto.mini::mini-binop :mul ,bytes-expr ,dexpr))))
-                                 `(canto.mini::mini-cast ,mty (canto.mini::mini-alloca ,bytes-expr))))
-                              ((null init) nil)
-                              ((and (consp init) (eq (car init) :wstr) (vacietis:array-type-p cty))
-                               `(canto.mini::mini-init-list
-                                 ,(mapcar (lambda (cp) `(canto.mini::mini-lit ,cp (:i32)))
-                                          (wstr-to-codepoints (second init)))))
-                              (t (lower-c-expr init env-stack cstate))))
-                  (final-name
-                    (if (gethash raw-name used-names)
-                        (loop for k from 1
-                              for cand = (format nil "~A__~D" raw-name k)
-                              unless (gethash cand used-names)
-                                do (setf (gethash cand used-names) t)
-                                   (return cand))
-                        (progn
-                          (setf (gethash raw-name used-names) t)
-                          raw-name))))
-             (setf (gethash raw-name cur-frame) final-name)
-             (when *fn-var-types*
-               (setf (gethash final-name *fn-var-types*) mty))
-             (push `(canto.mini::mini-let ,final-name ,mty ,minit) out)))
-          (:block
-           (push `(canto.mini::mini-block
-                   ,(lower-c-stmts (second st) env-stack used-names cstate))
-                 out))
-          (:expr-stmt
-           (push `(canto.mini::mini-expr-stmt ,(lower-c-expr (second st) env-stack cstate)) out))
-          (:if
-           (push `(canto.mini::mini-if
-                   ,(lower-c-expr (second st) env-stack cstate)
-                   ,(lower-c-stmts (third st) env-stack used-names cstate)
-                   ,(when (fourth st)
-                      (lower-c-stmts (fourth st) env-stack used-names cstate)))
-                 out))
-          (:while
-           (let* ((mcond (lower-c-expr (second st) env-stack cstate))
-                  (mbody (lower-c-stmts (third st) env-stack used-names cstate))
-                  (hint  (fourth st))
-                  (dswp  (when (and *auto-dswp-enabled* (null hint))
-                           (outline-auto-dswp nil mcond nil mbody))))
-             (if dswp
-                 (push dswp out)
-                 (push `(canto.mini::mini-while ,mcond ,mbody
-                                                ,@(when hint (list hint)))
-                       out))))
-          (:do-while
-           (push `(canto.mini::mini-do-while
-                   ,(lower-c-stmts (second st) env-stack used-names cstate)
-                   ,(lower-c-expr (third st) env-stack cstate))
-                 out))
-          (:for
-           ;; Keep for-init declarations in scope across cond, step, and body
-           (let ((for-frame (make-hash-table :test #'equal)))
-             (push for-frame env-stack)
-             (let ((init-out '()))
-               (dolist (ist (second st))
-                 (if (and (consp ist) (eq (car ist) :let))
-                     (let* ((raw-name (second ist))
-                            (mty (vacietis:c-type-to-mini-type (third ist)))
-                            (minit (when (fourth ist) (lower-c-expr (fourth ist) env-stack cstate)))
-                            (final-name
-                              (if (gethash raw-name used-names)
-                                  (loop for k from 1
-                                        for cand = (format nil "~A__~D" raw-name k)
-                                        unless (gethash cand used-names)
-                                          do (setf (gethash cand used-names) t)
-                                             (return cand))
-                                  (progn (setf (gethash raw-name used-names) t) raw-name))))
-                       (setf (gethash raw-name for-frame) final-name)
+    (unwind-protect
+      (progn
+        (dolist (st stmts)
+          (when (consp st)
+            (ecase (car st)
+              (:static-alias
+               ;; Map local static variable name to its file-scope mangled global name
+               (setf (gethash (second st) cur-frame) (third st))
+               (setf (gethash (second st) cur-vla-frame) :non-vla))
+              (:let
+               (let* ((raw-name (second st))
+                      (cty      (third st))
+                      (init     (fourth st))
+                      (vla-p    (and (vacietis:array-type-p cty)
+                                     (some (lambda (d) (and (consp d) (eq (car d) :vla-dim)))
+                                           (vacietis:array-type-dimensions cty)))))
+                 (if vla-p
+                     (let* ((elem-cty (vacietis:array-type-element-type cty))
+                            (elem-mty (vacietis:c-type-to-mini-type elem-cty))
+                            (elem-sz  (max 1 (vacietis:type-size elem-cty)))
+                            (mty      `(:ptr ,elem-mty))
+                            (dims     (vacietis:array-type-dimensions cty))
+                            (dim-vars '()))
+                       ;; Save %rsp before the first VLA in this block
+                       (unless block-sp-var
+                         (setf block-sp-var (alloc-fresh-local-name "__vla_sp" used-names))
+                         (when *fn-var-types*
+                           (setf (gethash block-sp-var *fn-var-types*) '(:ptr (:void))))
+                         (push `(canto.mini::mini-let ,block-sp-var (:ptr (:void)) (canto.mini::mini-stacksave)) out)
+                         (push (list :block block-sp-var (collect-labels-in-stmts stmts)) *vla-scope-stack*))
+                       ;; Evaluate each dimension expression once into a :u64 temp
+                       (dolist (d dims)
+                         (let* ((dv (alloc-fresh-local-name "__vla_dim" used-names))
+                                (dexpr (cond
+                                         ((and (consp d) (eq (car d) :vla-dim))
+                                          `(canto.mini::mini-cast (:u64)
+                                                                  ,(lower-c-expr (second d) env-stack cstate)))
+                                         ((integerp d)
+                                          `(canto.mini::mini-lit ,d (:u64)))
+                                         (t
+                                          '(canto.mini::mini-lit 1 (:u64))))))
+                           (when *fn-var-types* (setf (gethash dv *fn-var-types*) '(:u64)))
+                           (push `(canto.mini::mini-let ,dv (:u64) ,dexpr) out)
+                           (push dv dim-vars)))
+                       (setf dim-vars (nreverse dim-vars))
+                       ;; Compute trailing byte-size temps from innermost to outermost
+                       (let* ((rank (length dim-vars))
+                              (bytes-arr (make-array rank :initial-element nil)))
+                         (loop for idx from (1- rank) downto 0 do
+                           (let* ((bv (alloc-fresh-local-name "__vla_sz" used-names))
+                                  (rhs (if (= idx (1- rank))
+                                           `(canto.mini::mini-binop :mul
+                                              (canto.mini::mini-var ,(nth idx dim-vars))
+                                              (canto.mini::mini-lit ,elem-sz (:u64)))
+                                           `(canto.mini::mini-binop :mul
+                                              (canto.mini::mini-var ,(nth idx dim-vars))
+                                              (canto.mini::mini-var ,(aref bytes-arr (1+ idx)))))))
+                             (when *fn-var-types* (setf (gethash bv *fn-var-types*) '(:u64)))
+                             (push `(canto.mini::mini-let ,bv (:u64) ,rhs) out)
+                             (setf (aref bytes-arr idx) bv)))
+                         (let* ((bytes-vars (coerce bytes-arr 'list))
+                                (final-name (alloc-fresh-local-name raw-name used-names))
+                                (minit `(canto.mini::mini-cast ,mty
+                                          (canto.mini::mini-alloca
+                                            (canto.mini::mini-var ,(first bytes-vars))))))
+                           (setf (gethash raw-name cur-frame) final-name)
+                           (setf (gethash raw-name cur-vla-frame)
+                                 (list :vla final-name elem-mty elem-sz dim-vars bytes-vars))
+                           (when *fn-var-types*
+                             (setf (gethash final-name *fn-var-types*) mty))
+                           (push `(canto.mini::mini-let ,final-name ,mty ,minit) out))))
+                     (let* ((mty   (vacietis:c-type-to-mini-type cty))
+                            ;; Lower initializer BEFORE binding the new variable in cur-frame
+                            ;; (handles `int x = x + 1;` shadowing cleanly!)
+                            (minit (cond
+                                     ((null init) nil)
+                                     ((and (consp init) (eq (car init) :wstr) (vacietis:array-type-p cty))
+                                      `(canto.mini::mini-init-list
+                                        ,(mapcar (lambda (cp) `(canto.mini::mini-lit ,cp (:i32)))
+                                                 (wstr-to-codepoints (second init)))))
+                                     (t (lower-c-expr init env-stack cstate))))
+                            (final-name (alloc-fresh-local-name raw-name used-names)))
+                       (setf (gethash raw-name cur-frame) final-name)
+                       (setf (gethash raw-name cur-vla-frame) :non-vla)
                        (when *fn-var-types*
                          (setf (gethash final-name *fn-var-types*) mty))
-                       (push `(canto.mini::mini-let ,final-name ,mty ,minit) init-out))
-                     (dolist (s (lower-c-stmts (list ist) env-stack used-names cstate))
-                       (push s init-out))))
-               (let* ((hints (nthcdr 5 st))
-                      (canon-p (member :canon hints :test #'eq))
-                      (chord-p (member :chord hints :test #'eq))
-                      (mcond (when (third st) (lower-c-expr (third st) env-stack cstate)))
-                      (mstep (lower-c-stmts (fourth st) env-stack used-names cstate))
-                      (mbody (let ((*auto-dswp-enabled* (and *auto-dswp-enabled* (not canon-p))))
-                               (lower-c-stmts (fifth st) env-stack used-names cstate)))
-                      (init-rev (nreverse init-out)))
-                 (pop env-stack)
-                 (multiple-value-bind (canon-outlined canon-reason)
-                     (when canon-p
-                       (outline-canto-canon init-rev mcond mstep mbody))
-                   (let ((outlined (or canon-outlined
-                                       (when (and *auto-dswp-enabled* (not chord-p))
-                                         (outline-auto-dswp init-rev mcond mstep mbody)))))
-                     (if outlined
-                         (push outlined out)
-                         (progn
-                           (when canon-p
-                             (format *error-output*
-                                     "[WARN] #pragma canto canon in ~A: falling back to sequential (~A)~%"
-                                     (or *cur-fn-name* "<unknown>")
-                                     (or canon-reason "unsupported loop form")))
-                           (push `(canto.mini::mini-for ,init-rev ,mcond ,mstep ,mbody
-                                                        ,@(when chord-p (list :chord)))
-                                 out)))))))))
-          (:canto-fugue
-           (let ((*auto-dswp-enabled* nil))
-             (push (outline-canto-fugue (second st) env-stack used-names cstate) out)))
-          (:canto-voice
-           (let ((inner (second st)))
-             (dolist (s (lower-c-stmts (if (and (consp inner) (eq (car inner) :block))
-                                           (second inner)
-                                           (list inner))
-                                       env-stack used-names cstate))
-               (push s out))))
-          (:switch
-           (push `(canto.mini::mini-switch
-                   ,(lower-c-expr (second st) env-stack cstate)
-                   ,(lower-c-stmts (third st) env-stack used-names cstate))
-                 out))
-          (:case     (push `(canto.mini::mini-case ,(second st)) out))
-          (:default  (push '(canto.mini::mini-default) out))
-          (:break    (push '(canto.mini::mini-break) out))
-          (:continue (push '(canto.mini::mini-continue) out))
-          (:label    (push `(canto.mini::mini-label ,(second st)) out))
-          (:goto     (push `(canto.mini::mini-c-goto ,(second st)) out))
-          (:return
-           (push `(canto.mini::mini-return
-                   ,(when (second st) (lower-c-expr (second st) env-stack cstate)))
-                 out)))))
-    (nreverse out)))
+                       (push `(canto.mini::mini-let ,final-name ,mty ,minit) out)))))
+              (:block
+               (push `(canto.mini::mini-block
+                       ,(lower-c-stmts (second st) env-stack used-names cstate))
+                     out))
+              (:expr-stmt
+               (push `(canto.mini::mini-expr-stmt ,(lower-c-expr (second st) env-stack cstate)) out))
+              (:if
+               (push `(canto.mini::mini-if
+                       ,(lower-c-expr (second st) env-stack cstate)
+                       ,(lower-c-stmts (third st) env-stack used-names cstate)
+                       ,(when (fourth st)
+                          (lower-c-stmts (fourth st) env-stack used-names cstate)))
+                     out))
+              (:while
+               (let* ((mcond (lower-c-expr (second st) env-stack cstate))
+                      (mbody (let ((*vla-scope-stack* (cons '(:loop) *vla-scope-stack*)))
+                               (lower-c-stmts (third st) env-stack used-names cstate)))
+                      (hint  (fourth st))
+                      (dswp  (when (and *auto-dswp-enabled* (null hint))
+                               (outline-auto-dswp nil mcond nil mbody))))
+                 (if dswp
+                     (push dswp out)
+                     (push `(canto.mini::mini-while ,mcond ,mbody
+                                                    ,@(when hint (list hint)))
+                           out))))
+              (:do-while
+               (let ((mbody (let ((*vla-scope-stack* (cons '(:loop) *vla-scope-stack*)))
+                              (lower-c-stmts (second st) env-stack used-names cstate))))
+                 (push `(canto.mini::mini-do-while
+                         ,mbody
+                         ,(lower-c-expr (third st) env-stack cstate))
+                       out)))
+              (:for
+               ;; Keep for-init declarations in scope across cond, step, and body
+               (let ((for-frame (make-hash-table :test #'equal))
+                     (for-vla-frame (make-hash-table :test #'equal)))
+                 (push for-frame env-stack)
+                 (let ((*vla-env-stack* (cons for-vla-frame *vla-env-stack*))
+                       (init-out '()))
+                   (dolist (ist (second st))
+                     (if (and (consp ist) (eq (car ist) :let))
+                         (let* ((raw-name (second ist))
+                                (mty (vacietis:c-type-to-mini-type (third ist)))
+                                (minit (when (fourth ist) (lower-c-expr (fourth ist) env-stack cstate)))
+                                (final-name (alloc-fresh-local-name raw-name used-names)))
+                           (setf (gethash raw-name for-frame) final-name)
+                           (setf (gethash raw-name for-vla-frame) :non-vla)
+                           (when *fn-var-types*
+                             (setf (gethash final-name *fn-var-types*) mty))
+                           (push `(canto.mini::mini-let ,final-name ,mty ,minit) init-out))
+                         (dolist (s (lower-c-stmts (list ist) env-stack used-names cstate))
+                           (push s init-out))))
+                   (let* ((hints (nthcdr 5 st))
+                          (canon-p (member :canon hints :test #'eq))
+                          (chord-p (member :chord hints :test #'eq))
+                          (mcond (when (third st) (lower-c-expr (third st) env-stack cstate)))
+                          (mstep (lower-c-stmts (fourth st) env-stack used-names cstate))
+                          (mbody (let ((*auto-dswp-enabled* (and *auto-dswp-enabled* (not canon-p)))
+                                       (*vla-scope-stack* (cons '(:loop) *vla-scope-stack*)))
+                                   (lower-c-stmts (fifth st) env-stack used-names cstate)))
+                          (init-rev (nreverse init-out)))
+                     (pop env-stack)
+                     (multiple-value-bind (canon-outlined canon-reason)
+                         (when canon-p
+                           (outline-canto-canon init-rev mcond mstep mbody))
+                       (let ((outlined (or canon-outlined
+                                           (when (and *auto-dswp-enabled* (not chord-p))
+                                             (outline-auto-dswp init-rev mcond mstep mbody)))))
+                         (if outlined
+                             (push outlined out)
+                             (progn
+                               (when canon-p
+                                 (format *error-output*
+                                         "[WARN] #pragma canto canon in ~A: falling back to sequential (~A)~%"
+                                         (or *cur-fn-name* "<unknown>")
+                                         (or canon-reason "unsupported loop form")))
+                               (push `(canto.mini::mini-for ,init-rev ,mcond ,mstep ,mbody
+                                                            ,@(when chord-p (list :chord)))
+                                     out)))))))))
+              (:canto-fugue
+               (let ((*auto-dswp-enabled* nil))
+                 (push (outline-canto-fugue (second st) env-stack used-names cstate) out)))
+              (:canto-voice
+               (let ((inner (second st)))
+                 (dolist (s (lower-c-stmts (if (and (consp inner) (eq (car inner) :block))
+                                               (second inner)
+                                               (list inner))
+                                           env-stack used-names cstate))
+                   (push s out))))
+              (:switch
+               (let ((sbody (let ((*vla-scope-stack* (cons '(:switch) *vla-scope-stack*)))
+                              (lower-c-stmts (third st) env-stack used-names cstate))))
+                 (push `(canto.mini::mini-switch
+                         ,(lower-c-expr (second st) env-stack cstate)
+                         ,sbody)
+                       out)))
+              (:case     (push `(canto.mini::mini-case ,(second st)) out))
+              (:default  (push '(canto.mini::mini-default) out))
+              (:break
+               (let ((sp (vla-outermost-sp-for-exit :break)))
+                 (when sp
+                   (push `(canto.mini::mini-stackrestore (canto.mini::mini-var ,sp)) out)))
+               (push '(canto.mini::mini-break) out))
+              (:continue
+               (let ((sp (vla-outermost-sp-for-exit :continue)))
+                 (when sp
+                   (push `(canto.mini::mini-stackrestore (canto.mini::mini-var ,sp)) out)))
+               (push '(canto.mini::mini-continue) out))
+              (:label    (push `(canto.mini::mini-label ,(second st)) out))
+              (:goto
+               (let ((sp (vla-outermost-sp-for-exit :goto (second st))))
+                 (when sp
+                   (push `(canto.mini::mini-stackrestore (canto.mini::mini-var ,sp)) out)))
+               (push `(canto.mini::mini-c-goto ,(second st)) out))
+              (:return
+               (let ((sp  (vla-outermost-sp-for-exit :return))
+                     (rex (second st)))
+                 (cond
+                   ((and sp (null rex))
+                    (push `(canto.mini::mini-stackrestore (canto.mini::mini-var ,sp)) out)
+                    (push '(canto.mini::mini-return nil) out))
+                   ((and sp rex *cur-fn-ret-ty*
+                         (not (equal *cur-fn-ret-ty* '(:void)))
+                         (not (canto.mini::type-aggregate-p *cur-fn-ret-ty*))
+                         (not (canto.mini::type-f80-p *cur-fn-ret-ty*)))
+                    (let ((rtmp (alloc-fresh-local-name "__vla_ret" used-names)))
+                      (when *fn-var-types*
+                        (setf (gethash rtmp *fn-var-types*) *cur-fn-ret-ty*))
+                      (push `(canto.mini::mini-let ,rtmp ,*cur-fn-ret-ty*
+                               ,(lower-c-expr rex env-stack cstate))
+                            out)
+                      (push `(canto.mini::mini-stackrestore (canto.mini::mini-var ,sp)) out)
+                      (push `(canto.mini::mini-return (canto.mini::mini-var ,rtmp)) out)))
+                   (t
+                    (push `(canto.mini::mini-return
+                            ,(when rex (lower-c-expr rex env-stack cstate)))
+                          out))))))))
+        ;; Restore %rsp on normal fallthrough out of a VLA block
+        (when block-sp-var
+          (unless (and out (member (caar out)
+                                   '(canto.mini::mini-return canto.mini::mini-break
+                                     canto.mini::mini-continue canto.mini::mini-c-goto)
+                                   :test #'eq))
+            (push `(canto.mini::mini-stackrestore (canto.mini::mini-var ,block-sp-var)) out)))
+        (nreverse out))
+      (setf *vla-scope-stack* saved-vla-scopes))))
 
 ;;; ===========================================================================
 ;;; 2b. Phase B Multi-Core Polyphony Outlining (#pragma canto canon / fugue)
@@ -1265,7 +1466,7 @@ static voice functions dispatched through `__canto_fugue_run`."
                  (case (car node)
                    ((canto.mini::mini-return canto.mini::mini-c-goto canto.mini::mini-label
                      canto.mini::mini-va-start canto.mini::mini-va-copy canto.mini::mini-va-arg
-                     canto.mini::mini-alloca)
+                     canto.mini::mini-alloca canto.mini::mini-stacksave canto.mini::mini-stackrestore)
                     (setf (dswp-sinfo-has-escape info) t)
                     (dolist (el (cdr node)) (walk el in-loop)))
                    ((canto.mini::mini-call canto.mini::mini-call-indirect)
@@ -2036,7 +2237,10 @@ the batched ring-buffer runtime `__canto_dswp_run`."
             (setf (gethash (first p) vtypes) (second p)))
           (let ((*fn-used-names* used)
                 (*fn-var-types* vtypes)
-                (*cur-fn-name* fname))
+                (*cur-fn-name* fname)
+                (*cur-fn-ret-ty* ret-ty)
+                (*vla-env-stack* nil)
+                (*vla-scope-stack* nil))
             (push `(canto.mini::mini-fn ,fname ,mparams ,ret-ty
                                         ,(lower-c-stmts body nil used cstate)
                                         ,static-p ,var-p)

@@ -52,12 +52,20 @@
          (:load-off      (format nil "load ~A, [~A], ~D, ~D" dst (first args) (second args) (or (third args) 8)))
          (:load-global   (format nil "load ~A, [%g_~A]" dst (first args)))
          (:load-f80      (format nil "load ~A, [~A]" dst (first args)))
+         (:f80-cvt-to    (format nil "load ~A, [~A]" dst (first args)))
+         (:f80-cmp       (format nil "cmp ~A, ~A, ~A, ~A" dst
+                                 (string-downcase (symbol-name (first args)))
+                                 (second args) (third args)))
          (:store-idx     (format nil "store ~A, [~A], ~A, ~D" dst (first args) (second args) (or (third args) 8)))
          (:vstore-idx-f64 (format nil "vstore ~A, [~A], ~A" dst (first args) (second args)))
          (:vbroadcast-f64 (format nil "vmov ~A, ~A" dst (first args)))
          (:store-off     (format nil "store ~A, [~A], ~D, ~D" dst (first args) (second args) (or (third args) 8)))
          (:store-global  (format nil "store ~A, [%g_~A]" dst (first args)))
          (:store-f80     (format nil "store ~A, [~A]" dst (first args)))
+         (:mov-f80       (format nil "store ~A, [~A]" dst dst))
+         (:f80-binop     (format nil "store ~A, [~A]" dst (second args)))
+         (:f80-neg       (format nil "store ~A, [~A]" dst (first args)))
+         (:f80-cvt-from  (format nil "store ~A, [~A]" dst (first args)))
          (:memcpy        (format nil "store ~A, [~A]" dst (first args)))
          (:memzero       (format nil "store ~A, [~A]" dst dst))
          (:call          (let ((cargs (mapcar (lambda (a) (if (consp a) (first a) a)) (fourth args))))
@@ -72,6 +80,8 @@
          (:va-arg        (format nil "load ~A, [~A]" dst (first args)))
          (:va-arg-agg    (format nil "load ~A, [~A]" dst (first args)))
          (:alloca        (format nil "alloca ~A, ~A" dst (first args)))
+         (:stacksave     (format nil "alloca ~A, 0" dst))
+         (:stackrestore  (format nil "store ~A, [~A]" dst dst))
          (otherwise      (format nil "~A ~A, ~A, ~A"
                                  (op-pir-mnemonic kind) dst (first args) (second args))))))
     (sched-term
@@ -660,7 +670,7 @@
                                (some (lambda (ln)
                                        (some (lambda (op)
                                                (and (eq (car op) 'sched-op)
-                                                    (eq (second op) :alloca)))
+                                                    (member (second op) '(:alloca :stacksave :stackrestore) :test #'eq)))
                                              (cddr ln)))
                                      (third stz)))
                              stanzas))
@@ -2083,6 +2093,90 @@
                                 (let ((f64-val (first args)))
                                   (format out "    movq ~A, %rdx~%    movq %rdx, -8(%rsp)~%    fldl -8(%rsp)~%    movq ~A, %rax~%    fstpt 0(%rax)~%"
                                           (slot-ref f64-val) (slot-ref dst))))
+                               (:mov-f80
+                                (let ((sig80    (first args))
+                                      (sign-exp (second args)))
+                                  (format out "    movq ~A, %rax~%    movabsq $0x~16,'0X, %rdx~%    movq %rdx, 0(%rax)~%    movw $0x~4,'0X, 8(%rax)~%"
+                                          (slot-ref dst) sig80 sign-exp)))
+                               (:f80-binop
+                                (let ((bop     (first args))
+                                      (lhs-ptr (second args))
+                                      (rhs-ptr (third args)))
+                                  (format out "    movq ~A, %rax~%    fldt 0(%rax)~%    movq ~A, %rax~%    fldt 0(%rax)~%    ~A~%    movq ~A, %rax~%    fstpt 0(%rax)~%"
+                                          (slot-ref lhs-ptr) (slot-ref rhs-ptr)
+                                          (ecase bop
+                                            (:add "faddp %st, %st(1)")
+                                            (:sub "fsubrp %st, %st(1)")
+                                            (:mul "fmulp %st, %st(1)")
+                                            (:div "fdivrp %st, %st(1)"))
+                                          (slot-ref dst))))
+                               (:f80-neg
+                                (let ((src-ptr (first args)))
+                                  (format out "    movq ~A, %rax~%    fldt 0(%rax)~%    fchs~%    movq ~A, %rax~%    fstpt 0(%rax)~%"
+                                          (slot-ref src-ptr) (slot-ref dst))))
+                               (:f80-cmp
+                                (let ((pred    (first args))
+                                      (lhs-ptr (second args))
+                                      (rhs-ptr (third args)))
+                                  (format out "    movq ~A, %rax~%    fldt 0(%rax)~%    movq ~A, %rax~%    fldt 0(%rax)~%    fucomip %st(1), %st~%    fstp %st(0)~%"
+                                          (slot-ref rhs-ptr) (slot-ref lhs-ptr))
+                                  (ecase pred
+                                    (:eq (format out "    sete %al~%    setnp %dl~%    andb %dl, %al~%    movzbl %al, %eax~%"))
+                                    (:ne (format out "    setne %al~%    setp %dl~%    orb %dl, %al~%    movzbl %al, %eax~%"))
+                                    (:gt (format out "    seta %al~%    movzbl %al, %eax~%"))
+                                    (:ge (format out "    setae %al~%    movzbl %al, %eax~%"))
+                                    (:lt (format out "    setb %al~%    setnp %dl~%    andb %dl, %al~%    movzbl %al, %eax~%"))
+                                    (:le (format out "    setbe %al~%    setnp %dl~%    andb %dl, %al~%    movzbl %al, %eax~%")))
+                                  (format out "    movq %rax, ~A~%" (slot-ref dst))))
+                               (:f80-cvt-from
+                                (let ((src-val (first args))
+                                      (ckind   (second args)))
+                                  (ecase ckind
+                                    (:f64
+                                     (emit-load-64 src-val "%rdx")
+                                     (format out "    movq %rdx, -8(%rsp)~%    fldl -8(%rsp)~%"))
+                                    (:f32
+                                     (emit-load-32 src-val "%edx")
+                                     (format out "    movl %edx, -8(%rsp)~%    flds -8(%rsp)~%"))
+                                    (:i32
+                                     (emit-load-32 src-val "%edx")
+                                     (format out "    movl %edx, -8(%rsp)~%    fildl -8(%rsp)~%"))
+                                    (:u32
+                                     (emit-load-32 src-val "%edx")
+                                     (format out "    movq %rdx, -8(%rsp)~%    fildq -8(%rsp)~%"))
+                                    (:i64
+                                     (emit-load-64 src-val "%rdx")
+                                     (format out "    movq %rdx, -8(%rsp)~%    fildq -8(%rsp)~%"))
+                                    (:u64
+                                     (emit-load-64 src-val "%rdx")
+                                     (format out "    movq %rdx, -8(%rsp)~%    fildq -8(%rsp)~%    testq %rdx, %rdx~%    jns 1f~%    movl $0x5f800000, -8(%rsp)~%    fadds -8(%rsp)~%1:~%")))
+                                  (format out "    movq ~A, %rax~%    fstpt 0(%rax)~%" (slot-ref dst))))
+                               (:f80-cvt-to
+                                (let ((src-ptr (first args))
+                                      (ckind   (second args)))
+                                  (format out "    movq ~A, %rax~%    fldt 0(%rax)~%" (slot-ref src-ptr))
+                                  (ecase ckind
+                                    (:f64
+                                     (format out "    fstpl -8(%rsp)~%    movq -8(%rsp), %rax~%    movq %rax, ~A~%"
+                                             (slot-ref dst)))
+                                    (:f32
+                                     (format out "    fstps -8(%rsp)~%    movl -8(%rsp), %eax~%    movq %rax, ~A~%"
+                                             (slot-ref dst)))
+                                    (:bool
+                                     (format out "    fldz~%    fxch %st(1)~%    fucomip %st(1), %st~%    fstp %st(0)~%    setne %al~%    setp %dl~%    orb %dl, %al~%    movzbl %al, %eax~%    movq %rax, ~A~%"
+                                             (slot-ref dst)))
+                                    (:i32
+                                     (format out "    fnstcw -10(%rsp)~%    movzwl -10(%rsp), %eax~%    orb $12, %ah~%    movw %ax, -12(%rsp)~%    fldcw -12(%rsp)~%    fistpl -16(%rsp)~%    fldcw -10(%rsp)~%    movslq -16(%rsp), %rax~%    movq %rax, ~A~%"
+                                             (slot-ref dst)))
+                                    (:u32
+                                     (format out "    fnstcw -10(%rsp)~%    movzwl -10(%rsp), %eax~%    orb $12, %ah~%    movw %ax, -12(%rsp)~%    fldcw -12(%rsp)~%    fistpq -24(%rsp)~%    fldcw -10(%rsp)~%    movl -24(%rsp), %eax~%    movq %rax, ~A~%"
+                                             (slot-ref dst)))
+                                    (:i64
+                                     (format out "    fnstcw -10(%rsp)~%    movzwl -10(%rsp), %eax~%    orb $12, %ah~%    movw %ax, -12(%rsp)~%    fldcw -12(%rsp)~%    fistpq -24(%rsp)~%    fldcw -10(%rsp)~%    movq -24(%rsp), %rax~%    movq %rax, ~A~%"
+                                             (slot-ref dst)))
+                                    (:u64
+                                     (format out "    movl $0x5f000000, -8(%rsp)~%    flds -8(%rsp)~%    fucomip %st(1), %st~%    jbe 1f~%    fnstcw -10(%rsp)~%    movzwl -10(%rsp), %eax~%    orb $12, %ah~%    movw %ax, -12(%rsp)~%    fldcw -12(%rsp)~%    fistpq -24(%rsp)~%    fldcw -10(%rsp)~%    movq -24(%rsp), %rax~%    jmp 2f~%1:~%    fsubs -8(%rsp)~%    fnstcw -10(%rsp)~%    movzwl -10(%rsp), %eax~%    orb $12, %ah~%    movw %ax, -12(%rsp)~%    fldcw -12(%rsp)~%    fistpq -24(%rsp)~%    fldcw -10(%rsp)~%    movq -24(%rsp), %rax~%    movabsq $0x8000000000000000, %rdx~%    xorq %rdx, %rax~%2:~%    movq %rax, ~A~%"
+                                             (slot-ref dst))))))
                                (:memcpy
                                 (let ((src-reg (first args)) (nbytes (second args)))
                                   (format out "    movq ~A, %rdi~%    movq ~A, %rsi~%    movq $~D, %rcx~%    rep movsb~%"
@@ -2131,6 +2225,10 @@
                                                               (if (= rgp 0) "%rax" "%rdx") off)
                                                       (incf rgp))))
                                        (format out "    movq %r10, ~A~%" (slot-ref dst))))
+                                    ((and (consp ret-cls) (eq (car ret-cls) :f80-ret))
+                                     (let ((rptr (second ret-cls)))
+                                       (format out "    movq ~A, %rax~%    fstpt 0(%rax)~%    movq %rax, ~A~%"
+                                               (slot-ref rptr) (slot-ref dst))))
                                     ((eq ret-cls :f32)
                                      (format out "    movss %xmm0, ~A~%" (slot-ref dst)))
                                     ((eq ret-cls :f64)
@@ -2143,6 +2241,10 @@
                                 (format out "    andq $-16, %rax~%")
                                 (format out "    subq %rax, %rsp~%")
                                 (format out "    movq %rsp, ~A~%" (slot-ref dst)))
+                               (:stacksave
+                                (format out "    movq %rsp, ~A~%" (slot-ref dst)))
+                               (:stackrestore
+                                (emit-load-64 dst "%rsp"))
                                (:va-start
                                 (let* ((ap-reg   (first args))
                                        (ngp      (or (second args) 0))
@@ -2295,6 +2397,10 @@
                                                               (if (= rgp 0) "%rax" "%rdx") off)
                                                       (incf rgp))))
                                        (format out "    movq %r10, ~A~%" (slot-ref dst))))
+                                    ((and (consp ret-cls) (eq (car ret-cls) :f80-ret))
+                                     (let ((rptr (second ret-cls)))
+                                       (format out "    movq ~A, %rax~%    fstpt 0(%rax)~%    movq %rax, ~A~%"
+                                               (slot-ref rptr) (slot-ref dst))))
                                     ((eq ret-cls :f32)
                                      (format out "    movss %xmm0, ~A~%" (slot-ref dst)))
                                     ((eq ret-cls :f64)
@@ -2343,6 +2449,9 @@
                                                             off (if (= rgp 0) "%rax" "%rdx"))
                                                     (incf rgp))))
                                      (emit-epilogue)))
+                                  ((type-f80-p fn-ret-ty)
+                                   (format out "    movq ~A, %rax~%    fldt 0(%rax)~%" (slot-ref (first targs)))
+                                   (emit-epilogue))
                                   ((type-f32-p fn-ret-ty)
                                    (format out "    movss ~A, %xmm0~%" (slot-ref (first targs)))
                                    (emit-epilogue))
