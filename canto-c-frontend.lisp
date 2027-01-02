@@ -57,6 +57,15 @@
               #-(or sbcl ecl clisp) nil
               "0"))
   "When non-NIL, automatically apply PDG/Tarjan-SCC Decoupled Software Pipelining (DSWP/PS-DSWP) to profitable loops.")
+(defvar *auto-dswp-aggressive*
+  (let ((v #+sbcl (sb-ext:posix-getenv "CANTO_AUTO_DSWP")
+           #+ecl (ext:getenv "CANTO_AUTO_DSWP")
+           #+clisp (ext:getenv "CANTO_AUTO_DSWP")
+           #-(or sbcl ecl clisp) nil))
+    (and v (string-equal v "aggressive")))
+  "When non-NIL (CANTO_AUTO_DSWP=aggressive), allow PS-DSWP parallel Consumer writes to p->field assuming acyclic node uniqueness.")
+(defvar *dswp-struct-layouts* nil
+  "Struct/union C-ABI field layout table (byte offsets & bitfield storage-unit sizes) for sound DSWP alias checking.")
 
 (defun emit-anon-static-global (prefix mty minit)
   "Emit a fresh anonymous static mini-global and return its symbol name."
@@ -1387,8 +1396,23 @@ static voice functions dispatched through `__canto_fugue_run`."
                 (setf (dswp-sinfo-red-cand info) (list vnm bop rhs)))))))
       info)))
 
+(defun dswp-struct-fields-overlap-p (sname f1 f2 layouts)
+  "Return T if fields F1 and F2 of struct SNAME overlap in byte or bitfield storage-unit range
+(catching anonymous unions and adjacent bitfields sharing a storage unit), or if layout is unknown."
+  (let ((e1 (and layouts (canto.mini::find-struct-field sname f1 layouts)))
+        (e2 (and layouts (canto.mini::find-struct-field sname f2 layouts))))
+    (if (and e1 e2)
+        (let ((o1 (third e1))  (sz1 (fourth e1))
+              (o2 (third e2))  (sz2 (fourth e2)))
+          (if (and (integerp o1) (integerp sz1) (> sz1 0)
+                   (integerp o2) (integerp sz2) (> sz2 0))
+              (and (< o1 (+ o2 sz2))
+                   (< o2 (+ o1 sz1)))
+              t))
+        t)))
+
 (defun dswp-mem-tags-conflict-p (t1 t2)
-  "Field-sensitive, union-safe alias check between two memory access tags."
+  "Layout-verified, anonymous-union & bitfield-storage-unit safe alias check between two memory access tags."
   (cond
     ((or (eq (car t1) :any) (eq (car t2) :any)) t)
     ((and (eq (car t1) :global) (eq (car t2) :global))
@@ -1399,8 +1423,11 @@ static voice functions dispatched through `__canto_fugue_run`."
        (if (and (string= p1 p2)
                 (not (string= f1 f2))
                 *fn-var-types*
-                (dswp-struct-ptr-type-p (gethash p1 *fn-var-types*)))
-           nil
+                *dswp-struct-layouts*)
+           (let ((mty (gethash p1 *fn-var-types*)))
+             (if (dswp-struct-ptr-type-p mty)
+                 (dswp-struct-fields-overlap-p (second (second mty)) f1 f2 *dswp-struct-layouts*)
+                 t))
            t)))
     (t t)))
 
@@ -1636,11 +1663,17 @@ the batched ring-buffer runtime `__canto_dswp_run`."
                               cons-outer-writes (sort cons-outer-writes #'string<))
                         (let ((ps-dswp-p
                                 (and (null cons-outer-writes)
-                                     (every (lambda (mw)
-                                              (and (eq (car mw) :field)
-                                                   (member (second mw) crossing-vars :test #'string=)
-                                                   (dswp-struct-ptr-type-p (gethash (second mw) *fn-var-types*))))
-                                            cons-mem-writes))))
+                                     (if *auto-dswp-aggressive*
+                                         (every (lambda (mw)
+                                                  (and (eq (car mw) :field)
+                                                       (member (second mw) crossing-vars :test #'string=)
+                                                       (dswp-struct-ptr-type-p (gethash (second mw) *fn-var-types*))))
+                                                cons-mem-writes)
+                                         ;; Sound default (Option A): automatic PS-DSWP only when Consumer has
+                                         ;; zero memory writes (read-only + associative scalar reductions are
+                                         ;; race-free even on circular ring buffers and shared-node DAGs).
+                                         ;; Loops with p->field writes safely lower to 2-stage FIFO DSWP.
+                                         (null cons-mem-writes)))))
                           ;; 2-stage FIFO DSWP is only profitable when the Producer performs memory/pointer chasing
                           (unless (or ps-dswp-p
                                       (some (lambda (pidx) (dswp-sinfo-mem-reads (aref infos pidx)))
@@ -1985,28 +2018,29 @@ the batched ring-buffer runtime `__canto_dswp_run`."
     (dolist (gname (nreverse global-order))
       (destructuring-bind (nm mty minit static-p is-ext) (gethash gname global-map)
         (push `(canto.mini::mini-global ,nm ,mty ,minit ,static-p ,is-ext) globals)))
-    ;; 5. Function definitions
-    (dolist (fn (getf unit :fns))
-      (let* ((fname    (second fn))
-             (params   (third fn))
-             (ret-ty   (vacietis:c-type-to-mini-type (fourth fn)))
-             (body     (fifth fn))
-             (static-p (sixth fn))
-             (var-p    (seventh fn))
-             (mparams  (mapcar (lambda (p) (list (car p) (vacietis:c-type-to-mini-type (cdr p))))
-                               params))
-             (used     (make-hash-table :test #'equal))
-             (vtypes   (make-hash-table :test #'equal)))
-        (dolist (p mparams)
-          (setf (gethash (first p) used) t)
-          (setf (gethash (first p) vtypes) (second p)))
-        (let ((*fn-used-names* used)
-              (*fn-var-types* vtypes)
-              (*cur-fn-name* fname))
-          (push `(canto.mini::mini-fn ,fname ,mparams ,ret-ty
-                                      ,(lower-c-stmts body nil used cstate)
-                                      ,static-p ,var-p)
-                fns))))
+    ;; 5. Function definitions (bind computed struct/union C-ABI layouts for sound DSWP alias checks)
+    (let ((*dswp-struct-layouts* (canto.mini::compute-struct-layouts (reverse structs))))
+      (dolist (fn (getf unit :fns))
+        (let* ((fname    (second fn))
+               (params   (third fn))
+               (ret-ty   (vacietis:c-type-to-mini-type (fourth fn)))
+               (body     (fifth fn))
+               (static-p (sixth fn))
+               (var-p    (seventh fn))
+               (mparams  (mapcar (lambda (p) (list (car p) (vacietis:c-type-to-mini-type (cdr p))))
+                                 params))
+               (used     (make-hash-table :test #'equal))
+               (vtypes   (make-hash-table :test #'equal)))
+          (dolist (p mparams)
+            (setf (gethash (first p) used) t)
+            (setf (gethash (first p) vtypes) (second p)))
+          (let ((*fn-used-names* used)
+                (*fn-var-types* vtypes)
+                (*cur-fn-name* fname))
+            (push `(canto.mini::mini-fn ,fname ,mparams ,ret-ty
+                                        ,(lower-c-stmts body nil used cstate)
+                                        ,static-p ,var-p)
+                  fns)))))
     `(canto.mini::mini-module
       ,(append (nreverse structs) (nreverse *extra-structs*))
       ,(append (nreverse externs) (nreverse *extra-externs*))

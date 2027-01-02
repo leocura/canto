@@ -1199,6 +1199,20 @@ struct DNode {
     int64_t tag;
 };
 
+struct UNode {
+    struct UNode *next;
+    union {
+        int64_t in_v;
+        int64_t out_v;
+    };
+};
+
+struct BNode {
+    struct BNode *next;
+    unsigned bf1 : 4;
+    unsigned bf2 : 4;
+};
+
 static int64_t dswp_ps_list(struct DNode *head, int64_t stop_tag, int64_t rounds) {
     struct DNode *p = head;
     int64_t total = 0;
@@ -1211,11 +1225,29 @@ static int64_t dswp_ps_list(struct DNode *head, int64_t stop_tag, int64_t rounds
             x ^= (x >> 17);
             r++;
         }
-        p->out = x;
         total += (x & 0xFFFFLL);
         p = p->next;
     }
     return total;
+}
+
+static int64_t dswp_ring_2stage(struct DNode *head, int64_t rounds) {
+    struct DNode *p = head;
+    int64_t step = 0;
+    int64_t acc = 0;
+    while (p != NULL && step < 400) {
+        int64_t x = p->val + step;
+        int64_t r = 0;
+        while (r < rounds) {
+            x = (x * 1103515245LL + 12345LL) ^ (x >> 11);
+            r++;
+        }
+        p->out = x;
+        acc += (x & 0xFFLL);
+        p = p->next;
+        step++;
+    }
+    return acc;
 }
 
 static int64_t dswp_2stage(struct DNode *head, int64_t rounds) {
@@ -1232,6 +1264,41 @@ static int64_t dswp_2stage(struct DNode *head, int64_t rounds) {
         p = p->next;
     }
     return acc;
+}
+
+static int64_t guard_anon_union(struct UNode *head, int64_t rounds) {
+    struct UNode *p = head;
+    int64_t budget = 100;
+    while (p != NULL && budget > 0) {
+        budget -= p->in_v;
+        int64_t x = p->in_v;
+        int64_t r = 0;
+        while (r < rounds) {
+            x = (x * 31LL + 7LL) & 0x3FLL;
+            r++;
+        }
+        p->out_v = x;
+        p = p->next;
+    }
+    return budget;
+}
+
+static int64_t guard_shared_bitfield(struct BNode *head, int64_t rounds) {
+    struct BNode *p = head;
+    int64_t budget = 40;
+    while (p != NULL && budget > 0) {
+        unsigned v = p->bf1;
+        budget -= (int64_t)v;
+        int64_t r = 0;
+        unsigned y = v;
+        while (r < rounds) {
+            y = (y * 5u + 1u) & 15u;
+            r++;
+        }
+        p->bf2 = y;
+        p = p->next;
+    }
+    return budget;
 }
 
 static int64_t guard_cyclic_next(struct DNode *head) {
@@ -1270,6 +1337,33 @@ int main(void) {
     int64_t rA = dswp_ps_list(nodes, 999999, 40);
     int64_t rB = dswp_2stage(nodes, 8);
     int64_t rD = guard_read_acc(nodes);
+    /* 4-node circular ring buffer (must stay 2-stage FIFO, never race under PS-DSWP) */
+    struct DNode ring[4];
+    for (int i = 0; i < 4; i++) {
+        ring[i].next = &ring[(i + 1) % 4];
+        ring[i].val = (int64_t)(i * 19 + 3);
+        ring[i].out = 0;
+        ring[i].tag = i;
+    }
+    int64_t rR = dswp_ring_2stage(ring, 12);
+    int64_t ring_xor = ring[0].out ^ ring[1].out ^ ring[2].out ^ ring[3].out;
+    /* Anonymous union inside struct (overlapping in_v/out_v must NOT DSWP-split) */
+    struct UNode unodes[4];
+    for (int i = 0; i < 4; i++) {
+        unodes[i].next = &unodes[(i + 1) % 4];
+        unodes[i].in_v = (int64_t)(i + 3);
+    }
+    int64_t rU = guard_anon_union(unodes, 6);
+    int64_t u2 = unodes[2].out_v;
+    /* Adjacent bitfields sharing a storage unit (must NOT DSWP-split) */
+    struct BNode bnodes[4];
+    for (int i = 0; i < 4; i++) {
+        bnodes[i].next = &bnodes[(i + 1) % 4];
+        bnodes[i].bf1 = (unsigned)(i + 1);
+        bnodes[i].bf2 = 0u;
+    }
+    int64_t rBF = guard_shared_bitfield(bnodes, 6);
+    unsigned bf_sum = bnodes[0].bf2 + bnodes[1].bf2 + bnodes[2].bf2 + bnodes[3].bf2;
     struct DNode small[8];
     for (int i = 0; i < 8; i++) {
         small[i].next = (i + 1 < 8) ? &small[i + 1] : NULL;
@@ -1278,10 +1372,10 @@ int main(void) {
         small[i].tag = i;
     }
     int64_t rC = guard_cyclic_next(small);
-    int64_t out_xor = 0;
-    for (int i = 0; i < n; i++) out_xor ^= nodes[i].out;
-    printf("A=%lld X=%lld B=%lld C=%lld D=%lld\n",
-           (long long)rA, (long long)out_xor, (long long)rB, (long long)rC, (long long)rD);
+    printf("A=%lld R=%lld RX=%lld B=%lld C=%lld D=%lld U=%lld/%lld BF=%lld/%u\n",
+           (long long)rA, (long long)rR, (long long)ring_xor, (long long)rB,
+           (long long)rC, (long long)rD, (long long)rU, (long long)u2,
+           (long long)rBF, bf_sum);
     free(nodes);
     return 0;
 }
@@ -1289,16 +1383,21 @@ EOF
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_test.s" >/dev/null 2>&1
     grep -q "^__canto_dswp_ps_dswp_ps_list_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected PS-DSWP Producer for dswp_ps_list"; exit 1; }
     grep -q "^__canto_dswp_ps_dswp_ps_list_.*_v1:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected PS-DSWP Consumer for dswp_ps_list"; exit 1; }
+    grep -q "^__canto_dswp_2s_dswp_ring_2stage_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected 2-stage FIFO DSWP for pointer-writing dswp_ring_2stage"; exit 1; }
+    if grep -q "^__canto_dswp_ps_dswp_ring_2stage_" "$TMP_DIR/auto_dswp_test.s"; then
+        echo "FAIL: Pointer-writing dswp_ring_2stage must NOT auto-promote to PS-DSWP" >&2
+        exit 1
+    fi
     grep -q "^__canto_dswp_2s_dswp_2stage_.*_v0:" "$TMP_DIR/auto_dswp_test.s" || { echo "FAIL: Expected 2-stage DSWP Producer for dswp_2stage"; exit 1; }
     grep -q "; @meta .*poly=ps-dswp-cons" "$TMP_DIR/auto_dswp_test.s.pir" || { echo "FAIL: Missing @meta poly=ps-dswp-cons in P-IR"; exit 1; }
     grep -q "; @meta .*poly=dswp-2stage-cons" "$TMP_DIR/auto_dswp_test.s.pir" || { echo "FAIL: Missing @meta poly=dswp-2stage-cons in P-IR"; exit 1; }
     if grep -q "^__canto_dswp_.*guard_" "$TMP_DIR/auto_dswp_test.s"; then
-        echo "FAIL: Guarded cyclic/read-acc loop must NOT be DSWP-split" >&2
+        echo "FAIL: Guarded cyclic/read-acc/anon-union/bitfield loop must NOT be DSWP-split" >&2
         exit 1
     fi
     DS_S5="$(sbcl --script "$CANTO_DIR/canto-stage5.lisp" --meter=soft "$TMP_DIR/auto_dswp_test.s.pir" -o "$TMP_DIR/auto_dswp_s5.mid" 2>&1)"
     echo "$DS_S5" | grep -q "Q.E.D. (VERIFIED)" || { echo "FAIL: Auto-DSWP Stage 5 Q.E.D. failed"; exit 1; }
-    echo "$DS_S5" | grep -q "1 2-stage DSWP, 1 PS-DSWP voice(s)" || { echo "FAIL: Auto-DSWP Stage 5 polyphony metadata missing ($DS_S5)"; exit 1; }
+    echo "$DS_S5" | grep -q "2 2-stage DSWP, 1 PS-DSWP voice(s)" || { echo "FAIL: Auto-DSWP Stage 5 polyphony metadata missing ($DS_S5)"; exit 1; }
     echo "$DS_S5" | grep -q "CFG Form       : .*ostinato bar(s).*Texture:" || { echo "FAIL: Auto-DSWP Stage 5 CFG Form metadata missing ($DS_S5)"; exit 1; }
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=strict "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_strict" >/dev/null 2>&1
     bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/auto_dswp_test.c" -o "$TMP_DIR/auto_dswp_soft" >/dev/null 2>&1
