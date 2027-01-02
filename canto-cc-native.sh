@@ -205,6 +205,17 @@ embed_harmony_section() {
     local sec_name="${3:-.canto.harmony}"
 
     if [ -s "$mid_file" ] && command -v objcopy >/dev/null 2>&1; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            local tmp_text
+            tmp_text="$(mktemp)"
+            if objcopy -O binary --only-section=.text "$elf_target" "$tmp_text" 2>/dev/null; then
+                local text_sha text_bytes
+                text_sha="$(sha256sum "$tmp_text" | awk '{print $1}')"
+                text_bytes="$(wc -c < "$tmp_text" | tr -d ' ')"
+                run_lisp "$STAGE5" --stamp-elf-binding "$mid_file" "$text_sha" "$text_bytes" >/dev/null 2>&1 || true
+            fi
+            rm -f "$tmp_text"
+        fi
         objcopy --remove-section "$sec_name" "$elf_target" 2>/dev/null || true
         objcopy --add-section "${sec_name}=${mid_file}" \
                 --set-section-flags "${sec_name}=readonly,noload" \

@@ -1821,6 +1821,98 @@ EOF
         exit 1
     fi
     echo "PASS: Soundness 2.5 typeof / __typeof__ / __typeof (type-name & expression forms == gcc -O2: $S25_C)"
+
+    # 1B + 2B + 3C Verification: First-class P-IR opcodes (zero projection blind spots),
+    # .text SHA-256 ELF binding in .canto.harmony (canto-verify-elf.sh), and Stichomythia AABB quatrains + hierarchy alignment
+    cat > "$TMP_DIR/pir_op_neg.c" << 'EOF'
+long f(long x) { return -x; }
+EOF
+    cat > "$TMP_DIR/pir_op_not.c" << 'EOF'
+long f(long x) { return ~x; }
+EOF
+    cat > "$TMP_DIR/pir_op_bswap.c" << 'EOF'
+unsigned long f(unsigned long x) { return __builtin_bswap64(x); }
+EOF
+    cat > "$TMP_DIR/pir_cast_i32.c" << 'EOF'
+long f(long x) { return (int)x; }
+EOF
+    cat > "$TMP_DIR/pir_cast_i16.c" << 'EOF'
+long f(long x) { return (short)x; }
+EOF
+    cat > "$TMP_DIR/pir_memcpy_8.c" << 'EOF'
+struct S8 { long a; };
+void f(struct S8 *dst, struct S8 *src) { *dst = *src; }
+EOF
+    cat > "$TMP_DIR/pir_memcpy_16.c" << 'EOF'
+struct S16 { long a, b; };
+void f(struct S16 *dst, struct S16 *src) { *dst = *src; }
+EOF
+    for tag in op_neg op_not op_bswap cast_i32 cast_i16 memcpy_8 memcpy_16; do
+        bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/pir_${tag}.c" -o "$TMP_DIR/pir_${tag}.s" >/dev/null 2>&1
+    done
+    if cmp -s "$TMP_DIR/pir_op_neg.s.pir" "$TMP_DIR/pir_op_not.s.pir" || \
+       cmp -s "$TMP_DIR/pir_op_neg.s.pir" "$TMP_DIR/pir_op_bswap.s.pir" || \
+       cmp -s "$TMP_DIR/pir_op_not.s.pir" "$TMP_DIR/pir_op_bswap.s.pir"; then
+        echo "FAIL: 1B unary P-IR projection collision between neg / not / bswap" >&2
+        exit 1
+    fi
+    grep -q "neg " "$TMP_DIR/pir_op_neg.s.pir" || { echo "FAIL: 1B missing first-class neg opcode in P-IR" >&2; exit 1; }
+    grep -q "not " "$TMP_DIR/pir_op_not.s.pir" || { echo "FAIL: 1B missing first-class not opcode in P-IR" >&2; exit 1; }
+    grep -q "bswap " "$TMP_DIR/pir_op_bswap.s.pir" || { echo "FAIL: 1B missing first-class bswap opcode in P-IR" >&2; exit 1; }
+    if cmp -s "$TMP_DIR/pir_cast_i32.s.pir" "$TMP_DIR/pir_cast_i16.s.pir"; then
+        echo "FAIL: 1B cast P-IR projection collision between (int)x and (short)x" >&2
+        exit 1
+    fi
+    if cmp -s "$TMP_DIR/pir_memcpy_8.s.pir" "$TMP_DIR/pir_memcpy_16.s.pir"; then
+        echo "FAIL: 1B memcpy P-IR projection collision between 8B and 16B struct copy" >&2
+        exit 1
+    fi
+    echo "PASS: 1B First-class P-IR opcodes & lossless projection (neg/not/bswap, cast width/sign, memcpy bytes distinct)"
+
+    # 2B: Verify canto-verify-elf.sh passes on clean binary and catches 1-byte .text patching
+    bash "$CANTO_DIR/canto-verify-elf.sh" "$TMP_DIR/soundness_2_5_canto" >/dev/null
+    cp "$TMP_DIR/soundness_2_5_canto" "$TMP_DIR/soundness_2_5_patched"
+    TEXT_OFF_HEX="$(readelf -S -W "$TMP_DIR/soundness_2_5_patched" | awk '$2 == ".text" {print $5; exit}')"
+    if [ -n "$TEXT_OFF_HEX" ]; then
+        TEXT_OFF=$((16#$TEXT_OFF_HEX))
+        # Flip first byte of .text (XOR 0xFF via dd + printf)
+        ORIG_BYTE="$(od -An -tx1 -N1 -j "$TEXT_OFF" "$TMP_DIR/soundness_2_5_patched" | tr -d ' \n')"
+        FLIP_BYTE="$(printf '%02x' $(( (16#$ORIG_BYTE) ^ 0xFF )))"
+        printf "\\x${FLIP_BYTE}" | dd of="$TMP_DIR/soundness_2_5_patched" bs=1 seek="$TEXT_OFF" count=1 conv=notrunc 2>/dev/null
+        set +e
+        bash "$CANTO_DIR/canto-verify-elf.sh" "$TMP_DIR/soundness_2_5_patched" >/dev/null 2>&1
+        PATCH_RC=$?
+        set -e
+        if [ "$PATCH_RC" -ne 2 ]; then
+            echo "FAIL: 2B canto-verify-elf.sh failed to catch 1-byte .text patch (rc=$PATCH_RC)" >&2
+            exit 1
+        fi
+    fi
+    echo "PASS: 2B ELF .text SHA-256 binding in .canto.harmony (canto-verify-elf.sh clean=0, 1-byte .text patch=2)"
+
+    # 3C: Verify Stichomythia AABB cross-block quatrains & poetic hierarchy alignment (no post-prologue .p2align 6)
+    cat > "$TMP_DIR/sticho_q4.c" << 'EOF'
+int classify4(int x) {
+    if (x == 1) return 11;
+    if (x == 2) return 22;
+    if (x == 3) return 33;
+    if (x == 4) return 44;
+    return 55;
+}
+int main(void) {
+    return (classify4(1) + classify4(2) + classify4(3) + classify4(4) + classify4(9) == 165) ? 0 : 1;
+}
+EOF
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/sticho_q4.c" -o "$TMP_DIR/sticho_q4.s" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/sticho_q4.c" -o "$TMP_DIR/sticho_q4" >/dev/null 2>&1
+    "$TMP_DIR/sticho_q4"
+    grep -qE "; Stanza classify4_.*__.*__.*__" "$TMP_DIR/sticho_q4.s.pir" || { echo "FAIL: 3C expected 4-block Stichomythia AABB quatrain in P-IR" >&2; exit 1; }
+    Q4_P2ALIGN="$(grep -c '^\.p2align 6$' "$TMP_DIR/sticho_q4.s" || true)"
+    if [ "$Q4_P2ALIGN" -gt 2 ]; then
+        echo "FAIL: 3C expected at most 2 .p2align 6 directives for 2 loop-free functions, got $Q4_P2ALIGN" >&2
+        exit 1
+    fi
+    echo "PASS: 3C Stichomythia AABB cross-block quatrains + poetic hierarchy .p2align 6 ($Q4_P2ALIGN directives for 2 functions)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi
