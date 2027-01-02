@@ -367,7 +367,7 @@ subnormals, Inf/NaN, and zero double-float round-trip."
        ((:u16 :i16) 2)
        ((:u32 :i32 :f32) 4)
        ((:u64 :i64 :f64) 8)
-       (:f80        16)
+       ((:f80 :i128 :u128 :f128) 16)
        (:void       0)
        ((:ptr :fn-ptr) 8)
        (:array      (* (third ty) (type-size (second ty) struct-table)))
@@ -384,7 +384,7 @@ subnormals, Inf/NaN, and zero double-float round-trip."
        ((:u16 :i16) 2)
        ((:u32 :i32 :f32) 4)
        ((:u64 :i64 :f64) 8)
-       (:f80        16)
+       ((:f80 :i128 :u128 :f128) 16)
        (:void       1)
        ((:ptr :fn-ptr) 8)
        (:array      (type-align (second ty) struct-table))
@@ -420,11 +420,12 @@ Each field entry is (fname fty byte-off storage-size bit-off bit-width) where bi
                              (max-al 1)
                              (fields '()))
                          (dolist (fs fspecs)
-                           (let* ((fname (first fs))
-                                  (fty   (second fs))
-                                  (bw    (when (eq (third fs) :bf) (fourth fs)))
-                                  (fal   (if packed-p 1 (type-align fty table)))
-                                  (fsz   (type-size fty table)))
+                           (let* ((fname  (first fs))
+                                  (fty    (second fs))
+                                  (bw     (when (eq (third fs) :bf) (fourth fs)))
+                                  (falign (when (eq (third fs) :align) (fourth fs)))
+                                  (fal    (max (or falign 1) (if packed-p 1 (type-align fty table))))
+                                  (fsz    (type-size fty table)))
                              (unless (and bw (string= fname ""))
                                (when (> fal max-al) (setf max-al fal)))
                              (when (> fsz max-sz) (setf max-sz fsz))
@@ -432,8 +433,8 @@ Each field entry is (fname fty byte-off storage-size bit-off bit-width) where bi
                                  (when (> bw 0)
                                    (push (list fname fty 0 fsz 0 bw) fields))
                                  (push (list fname fty 0 fsz nil nil) fields))))
-                         (let* ((total-sz (max 1 (align-up max-sz (if packed-p 1 max-al))))
-                                (final-al (if packed-p 1 max-al)))
+                         (let* ((total-sz (max 1 (align-up max-sz max-al)))
+                                (final-al max-al))
                            (when (or (not (eql total-sz prev-sz)) (not (eql final-al prev-al)))
                              (setf changed t))
                            (setf (gethash name table)
@@ -447,11 +448,12 @@ Each field entry is (fname fty byte-off storage-size bit-off bit-width) where bi
                              (max-al  1)
                              (fields  '()))
                          (dolist (fs fspecs)
-                           (let* ((fname (first fs))
-                                  (fty   (second fs))
-                                  (bw    (when (eq (third fs) :bf) (fourth fs)))
-                                  (fal   (if packed-p 1 (type-align fty table)))
-                                  (fsz   (type-size fty table)))
+                           (let* ((fname  (first fs))
+                                  (fty    (second fs))
+                                  (bw     (when (eq (third fs) :bf) (fourth fs)))
+                                  (falign (when (eq (third fs) :align) (fourth fs)))
+                                  (fal    (max (or falign 1) (if packed-p 1 (type-align fty table))))
+                                  (fsz    (type-size fty table)))
                              (cond
                                ((null bw)
                                 (setf bit-off (align-up bit-off (* 8 fal)))
@@ -485,8 +487,8 @@ Each field entry is (fname fty byte-off storage-size bit-off bit-width) where bi
                                           (incf bit-off bw)))))))))
                          (let* ((total-sz (if (null fields)
                                               0
-                                              (max 1 (align-up (ceiling bit-off 8) (if packed-p 1 max-al)))))
-                                (final-al (if packed-p 1 max-al)))
+                                              (max 1 (align-up (ceiling bit-off 8) max-al))))
+                                (final-al max-al))
                            (when (or (not (eql total-sz prev-sz)) (not (eql final-al prev-al)))
                              (setf changed t))
                            (setf (gethash name table)
@@ -992,7 +994,7 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
     ((:mov :select :lea-local :lea-global :lea-str :lea-fn :add-off :cast :fcvt :neg :fneg :bitnot :bswap64
       :add :sub :and :or :xor :shl :shr :rol :cmp :test :fcmp :f80-cmp :pad-alu
       :vbroadcast-f64 :vadd-f64 :vsub-f64) 0)
-    ((:load-idx :store-idx :load-off :store-off :load-global :store-global
+    ((:load-idx :store-idx :load-off :store-off :vload-off :vstore-off :load-global :store-global
       :load-f80 :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :f80-cvt-to
       :memcpy :memzero :alloca :stacksave :stackrestore
       :vload-idx-f64 :vstore-idx-f64 :vmul-f64
@@ -1010,8 +1012,8 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
     (:and "and") (:or  "or")  (:xor "xor") (:shl "shl") (:shr "shr") (:rol "rol")
     ((:cmp :fcmp :f80-cmp) "cmp")
     (:test "test")
-    ((:load-idx :load-off :load-global :load-f80 :f80-cvt-to :va-arg :va-arg-agg) "load")
-    ((:store-idx :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :va-start :stackrestore) "store")
+    ((:load-idx :load-off :vload-off :load-global :load-f80 :f80-cvt-to :va-arg :va-arg-agg) "load")
+    ((:store-idx :store-off :vstore-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :va-start :stackrestore) "store")
     ((:alloca :stacksave) "alloca")
     ((:call :call-indirect) "call")
     (:pad-alu "xor") (:pad-mem-mid "mul") (:pad-mem-rhyme "mul")
@@ -1036,8 +1038,8 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
          (args (cdddr op))
          (regs (collect-regs-in-list args))
          (base (case kind
-                 ((:load-idx :vload-idx-f64 :load-off :load-global :load-f80 :f80-cmp :f80-cvt-to :call :call-indirect :va-start :va-arg :alloca :stacksave) (cons :mem regs))
-                 ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :va-arg-agg :stackrestore)
+                 ((:load-idx :vload-idx-f64 :load-off :vload-off :load-global :load-f80 :f80-cmp :f80-cvt-to :call :call-indirect :va-start :va-arg :alloca :stacksave) (cons :mem regs))
+                 ((:store-idx :vstore-idx-f64 :store-off :vstore-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :va-arg-agg :stackrestore)
                   (cons :mem (if (reg-operand-p dst) (cons dst regs) regs)))
                  (otherwise regs))))
     (if (and (not (member :mem base :test #'eq))
@@ -1046,12 +1048,12 @@ or a 1..2 element list of :integer / :sse eightbyte classes."
         base)))
 
 (defun cfg-op-writes (op)
-  "Return list of virtual registers (and :mem for stores/calls/addressable-locals) written by CFG-OP."
+  "Return list of virtual registers (and :mem for stores/calls/volatile/addressable-locals) written by CFG-OP."
   (let ((kind (second op))
         (dst  (third op)))
     (case kind
-      ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :stackrestore) (list :mem))
-      ((:call :call-indirect :va-start :va-arg :va-arg-agg :alloca :stacksave) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
+      ((:store-idx :vstore-idx-f64 :store-off :vstore-off :store-global :store-f80 :mov-f80 :f80-binop :f80-neg :f80-cvt-from :memcpy :memzero :stackrestore) (list :mem))
+      ((:vload-off :call :call-indirect :va-start :va-arg :va-arg-agg :alloca :stacksave) (if (reg-operand-p dst) (list :mem dst) (list :mem)))
       (otherwise (cond
                    ((local-var-reg-p dst) (list :mem dst))
                    ((reg-operand-p dst)   (list dst))

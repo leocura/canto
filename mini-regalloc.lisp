@@ -212,7 +212,7 @@ Returns (values weights interf live-across-call call-live-out affinities)."
                           (args (cdddr op)))
                       (case kind
                         ((:pad-alu :pad-mem-mid :pad-mem-rhyme) (values nil nil))
-                        ((:store-idx :vstore-idx-f64 :store-off :store-global :store-f80
+                        ((:store-idx :vstore-idx-f64 :store-off :vstore-off :store-global :store-f80
                           :mov-f80 :f80-binop :f80-neg :f80-cvt-from :stackrestore
                           :memcpy :memzero :va-arg-agg)
                          (values (if (reg-operand-p dst)
@@ -556,10 +556,10 @@ Returns (values xmm-map used-xmm-regs)."
                         ((:f32-to-i32 :f32-to-u32 :f32-to-i64 :f32-to-u64) (mark-fp src 4) (disq dst))
                         ((:f64-to-i32 :f64-to-u32 :f64-to-i64 :f64-to-u64) (mark-fp src 8) (disq dst))
                         (otherwise (disq src) (disq dst)))))
-                   ((:load-idx :store-idx :load-off :store-off :load-global :store-global)
+                   ((:load-idx :store-idx :load-off :store-off :vload-off :vstore-off :load-global :store-global)
                     (dolist (r (collect-regs-in-list args)) (disq r))
                     (let ((mw (case kind
-                                ((:load-idx :store-idx :load-off :store-off) (third args))
+                                ((:load-idx :store-idx :load-off :store-off :vload-off :vstore-off) (third args))
                                 ((:load-global :store-global) (second args)))))
                       (when (and (integerp mw) (not (member mw '(4 8)))) (disq dst))))
                    (:call

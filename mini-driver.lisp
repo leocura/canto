@@ -28,6 +28,7 @@
     (mini-stacksave   '(t-stacksave))
     (mini-addr        `(t-addr ,(rewrite-surface-expr (second expr))))
     (mini-deref       `(t-deref ,(rewrite-surface-expr (second expr))))
+    (mini-volatile    `(t-volatile ,(rewrite-surface-expr (second expr))))
     (mini-index       `(t-index ,(rewrite-surface-expr (second expr))
                                 ,(rewrite-surface-expr (third expr))))
     (mini-field-ptr   `(t-field-ptr ,(rewrite-surface-expr (second expr)) ,(third expr)))
@@ -66,7 +67,8 @@
   (mapcar (lambda (st)
             (ecase (car st)
               (mini-let       `(t-let ,(second st) ,(third st)
-                                      ,(when (fourth st) (rewrite-surface-expr (fourth st)))))
+                                      ,(when (fourth st) (rewrite-surface-expr (fourth st)))
+                                      ,@(when (nthcdr 4 st) (nthcdr 4 st))))
               (mini-set       `(t-set ,(rewrite-surface-expr (second st))
                                       ,(rewrite-surface-expr (third st))))
               (mini-expr-stmt `(t-expr-stmt ,(rewrite-surface-expr (second st))))
@@ -118,7 +120,7 @@
      (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors))
      (dolist (a (third expr))
        (setf errors (check-scope-expr a scope globals fns fn-name errors))))
-    ((mini-addr mini-deref mini-field-ptr mini-field-val mini-sizeof-expr mini-va-start mini-alloca)
+    ((mini-addr mini-deref mini-volatile mini-field-ptr mini-field-val mini-sizeof-expr mini-va-start mini-alloca)
      (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors)))
     (mini-va-copy
      (setf errors (check-scope-expr (second expr) scope globals fns fn-name errors))
@@ -428,7 +430,7 @@
               t-binop t-land t-lor t-ternary t-comma t-unary t-pre-inc t-post-inc
               t-assign t-compound-assign t-cast t-init-list
               t-desig-field t-desig-idx t-desig-path t-compound-lit t-stmt-expr
-              t-index t-field-ptr t-field-val t-addr t-deref
+              t-index t-field-ptr t-field-val t-addr t-deref t-volatile
               t-call t-call-indirect t-va-start t-va-copy t-va-arg t-alloca t-stacksave t-stackrestore t-fn-ref t-sizeof t-sizeof-expr t-str t-var t-lit))
   (:verify (ast ctx)
     (declare (ignore ast ctx))
@@ -439,6 +441,7 @@
            (externs (third ast))
            (globals (fourth ast))
            (fns     (fifth ast))
+           (asm-al  (sixth ast))
            (st-tbl  (compute-struct-layouts structs))
            (gl-tbl  (make-hash-table :test #'equal))
            (fn-tbl  (make-hash-table :test #'equal)))
@@ -448,15 +451,16 @@
                (ginit    (fourth g))
                (static-p (fifth g))
                (extern-p (sixth g))
+               (galign   (seventh g))
                (gsz      (type-size gty st-tbl)))
-          (setf (gethash gname gl-tbl) (list gty ginit gsz static-p extern-p))))
+          (setf (gethash gname gl-tbl) (list gty ginit gsz static-p extern-p galign))))
       (dolist (ex externs)
         (setf (gethash (second ex) fn-tbl)
               (list (third ex) (fourth ex) t (fifth ex) nil)))
       (dolist (fn fns)
         (setf (gethash (second fn) fn-tbl)
               (list (third fn) (fourth fn) nil (seventh fn) (sixth fn))))
-      (let ((me (make-mod-env :structs st-tbl :globals gl-tbl :fns fn-tbl)))
+      (let ((me (make-mod-env :structs st-tbl :globals gl-tbl :fns fn-tbl :asm-aliases asm-al)))
         (clrhash *chord-hint-loops*)
         (setf *last-mod-env* me)
         `(cfg-module ,(mapcar (lambda (f) (lower-fn-to-cfg f me)) fns))))))
@@ -472,7 +476,7 @@
               mini-return mini-binop mini-land mini-lor mini-ternary mini-comma mini-unary
               mini-pre-inc mini-post-inc mini-assign mini-compound-assign mini-cast mini-init-list
               mini-desig-field mini-desig-idx mini-desig-path mini-compound-lit mini-stmt-expr
-              mini-index mini-field-ptr mini-field-val mini-addr mini-deref
+              mini-index mini-field-ptr mini-field-val mini-addr mini-deref mini-volatile
               mini-call mini-call-indirect mini-va-start mini-va-copy mini-va-arg mini-alloca mini-stacksave mini-stackrestore mini-fn-ref mini-sizeof mini-sizeof-expr
               mini-str mini-var mini-lit))
   (:verify (ast ctx)
@@ -504,12 +508,13 @@
                      `(typed-struct ,(second s) ,(third s) ,(fourth s))))
                (second ast))
       ,(mapcar (lambda (e) `(typed-extern ,(second e) ,(third e) ,(fourth e) ,(fifth e))) (third ast))
-      ,(mapcar (lambda (g) `(typed-global ,(second g) ,(third g) ,(fourth g) ,(fifth g) ,(sixth g))) (fourth ast))
+      ,(mapcar (lambda (g) `(typed-global ,(second g) ,(third g) ,(fourth g) ,(fifth g) ,(sixth g) ,(seventh g))) (fourth ast))
       ,(mapcar (lambda (f) `(typed-fn ,(second f) ,(third f) ,(fourth f)
                                       ,(rewrite-surface-stmts (fifth f))
                                       ,(sixth f)
                                       ,(seventh f)))
-               (fifth ast)))))
+               (fifth ast))
+      ,(sixth ast))))
 
 ;;; ===========================================================================
 ;;; 8. End-to-End Driver

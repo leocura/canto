@@ -49,7 +49,7 @@
                                  (second args) (third args)))
          (:load-idx      (format nil "load ~A, [~A], ~A, ~D" dst (first args) (second args) (or (third args) 8)))
          (:vload-idx-f64 (format nil "vload ~A, [~A], ~A" dst (first args) (second args)))
-         (:load-off      (format nil "load ~A, [~A], ~D, ~D" dst (first args) (second args) (or (third args) 8)))
+         ((:load-off :vload-off) (format nil "load ~A, [~A], ~D, ~D" dst (first args) (second args) (or (third args) 8)))
          (:load-global   (format nil "load ~A, [%g_~A]" dst (first args)))
          (:load-f80      (format nil "load ~A, [~A]" dst (first args)))
          (:f80-cvt-to    (format nil "load ~A, [~A]" dst (first args)))
@@ -59,7 +59,7 @@
          (:store-idx     (format nil "store ~A, [~A], ~A, ~D" dst (first args) (second args) (or (third args) 8)))
          (:vstore-idx-f64 (format nil "vstore ~A, [~A], ~A" dst (first args) (second args)))
          (:vbroadcast-f64 (format nil "vmov ~A, ~A" dst (first args)))
-         (:store-off     (format nil "store ~A, [~A], ~D, ~D" dst (first args) (second args) (or (third args) 8)))
+         ((:store-off :vstore-off) (format nil "store ~A, [~A], ~D, ~D" dst (first args) (second args) (or (third args) 8)))
          (:store-global  (format nil "store ~A, [%g_~A]" dst (first args)))
          (:store-f80     (format nil "store ~A, [~A]" dst (first args)))
          (:mov-f80       (format nil "store ~A, [~A]" dst dst))
@@ -141,7 +141,7 @@
                    (args (cdddr op)))
                (dolist (r (collect-regs-in-list args))
                  (incf (gethash r counts 0)))
-               (when (member kind '(:store-idx :store-off :store-global :memcpy :memzero) :test #'eq)
+               (when (member kind '(:store-idx :store-off :vstore-off :store-global :memcpy :memzero) :test #'eq)
                  (when (reg-operand-p dst)
                    (incf (gethash dst counts 0))))))
             ((eq (car op) 'sched-term)
@@ -150,6 +150,10 @@
 
 (defun asm-label (fn-name block-label)
   (format nil ".L_~A_~A" fn-name block-label))
+
+(defun asm-sym (name me)
+  "Resolve external assembler symbol name (honoring declaration-level __asm__(\"sym\") redirects)."
+  (or (and me (mod-env-asm-aliases me) (gethash name (mod-env-asm-aliases me))) name))
 
 (defun emit-escaped-asciz (out str)
   (write-char #\" out)
@@ -293,10 +297,10 @@
          (format out "    .quad ~A~%" lbl)))
       ;; Symbol reference (function pointer or global address)
       ((and (consp init) (eq (car init) :sym))
-       (format out "    .quad ~A~%" (second init)))
+       (format out "    .quad ~A~%" (asm-sym (second init) me)))
       ;; Symbol + constant byte offset
       ((and (consp init) (eq (car init) :sym-off))
-       (format out "    .quad ~A+~D~%" (second init) (third init)))
+       (format out "    .quad ~A+~D~%" (asm-sym (second init) me) (third init)))
       ;; _Bool scalar normalization (C99 §6.3.1.2)
       ((type-bool-p ty)
        (let ((bval (cond
@@ -482,14 +486,16 @@
                (format dout ".data~%")
                (dolist (g (reverse data-globals))
                  (let* ((gname    (car g))
+                        (gsym     (asm-sym gname me))
                         (gty      (second g))
                         (ginit    (third g))
-                        (static-p (fifth g)))
+                        (static-p (fifth g))
+                        (galign   (max (or (seventh g) 1) 8)))
                    (unless static-p
-                     (format dout ".globl ~A~%" gname))
-                   (format dout ".type ~A, @object~%.p2align 3~%~A:~%" gname gname)
+                     (format dout ".globl ~A~%" gsym))
+                   (format dout ".type ~A, @object~%.balign ~D~%~A:~%" gsym galign gsym)
                    (emit-global-data-item dout gty ginit me)
-                   (format dout ".size ~A, .-~A~%" gname gname)))
+                   (format dout ".size ~A, .-~A~%" gsym gsym)))
                (terpri dout)))))
     (with-output-to-string (out)
       (format out "# CANTO Verified Rhyming x86-64 Assembly (PIE-Safe SysV AMD64 ABI)~%")
@@ -524,12 +530,14 @@
         (format out ".bss~%")
         (dolist (g (reverse bss-globals))
           (let* ((gname    (car g))
+                 (gsym     (asm-sym gname me))
                  (gsz      (max 1 (fourth g)))
-                 (static-p (fifth g)))
+                 (static-p (fifth g))
+                 (galign   (max (or (seventh g) 1) 16)))
             (unless static-p
-              (format out ".globl ~A~%" gname))
-            (format out ".type ~A, @object~%.p2align 4~%~A:~%    .zero ~D~%.size ~A, ~D~%"
-                    gname gname gsz gname gsz)))
+              (format out ".globl ~A~%" gsym))
+            (format out ".type ~A, @object~%.balign ~D~%~A:~%    .zero ~D~%.size ~A, ~D~%"
+                    gsym galign gsym gsz gsym gsz)))
         (terpri out))
       ;; 3. .text functions
       (format out ".text~%~%")
@@ -539,15 +547,25 @@
                (regions  (fifth sfn))
                (stanzas  (sixth sfn))
                (static-p (seventh sfn))
-               (slots    (make-hash-table :test #'equal))
-               (reg-offs (make-hash-table :test #'equal))
+               (slots      (make-hash-table :test #'equal))
+               (reg-offs   (make-hash-table :test #'equal))
+               (reg-aligns (make-hash-table :test #'equal))
                (next-off 0))
-          ;; Assign inline stack regions for local structs & arrays (16-byte aligned)
+          ;; Assign inline stack regions for local structs, arrays & aligned/volatile scalars
           (dolist (reg-spec regions)
-            (let* ((rname (car reg-spec))
-                   (rsz   (align-up (cdr reg-spec) 8)))
-              (setf next-off (align-up (+ next-off rsz) 16))
-              (setf (gethash rname reg-offs) (- next-off))))
+            (let* ((rname  (car reg-spec))
+                   (rspec  (cdr reg-spec))
+                   (raw-sz (if (consp rspec) (car rspec) rspec))
+                   (ralign (if (consp rspec) (cdr rspec) 16))
+                   (rsz    (align-up raw-sz 8)))
+              (if (> ralign 16)
+                  (progn
+                    (setf next-off (align-up (+ next-off rsz ralign) 16))
+                    (setf (gethash rname reg-offs) (- next-off)
+                          (gethash rname reg-aligns) ralign))
+                  (progn
+                    (setf next-off (align-up (+ next-off rsz) 16))
+                    (setf (gethash rname reg-offs) (- next-off))))))
           (let* ((fn-sig      (gethash fn-name (mod-env-fns me)))
                  (fn-param-tys (when fn-sig (mapcar #'second (first fn-sig))))
                  (fn-ret-ty   (if fn-sig (second fn-sig) '(:i32)))
@@ -1143,11 +1161,12 @@
                            (when (> total-stack 0)
                              (format out "    addq $~D, %rsp~%" total-stack))))))
               ;; Function prologue (frameless for pure leaf functions with zero stack slots)
-              (unless static-p
-                (format out ".globl ~A~%" fn-name))
-              (format out ".type ~A, @function~%" fn-name)
-              (format out ".p2align 6~%")
-              (format out "~A:~%" fn-name)
+              (let ((fn-sym (asm-sym fn-name me)))
+                (unless static-p
+                  (format out ".globl ~A~%" fn-sym))
+                (format out ".type ~A, @function~%" fn-sym)
+                (format out ".p2align 6~%")
+                (format out "~A:~%" fn-sym))
               (unless frameless-p
                 (format out "    pushq %rbp~%")
                 (format out "    movq %rsp, %rbp~%")
@@ -1447,24 +1466,32 @@
                                             (slot-ref (first args)) (second args) (slot-ref dst))))
                                (:lea-local
                                 (let ((reg-off (or (gethash (first args) reg-offs)
-                                                   (gethash (first args) slots))))
-                                  (if (gethash dst reg-alloc)
-                                      (format out "    leaq ~D(%rbp), ~A~%" reg-off (slot-ref dst))
+                                                   (gethash (first args) slots)))
+                                      (ralign  (gethash (first args) reg-aligns)))
+                                  (if (and ralign (> ralign 16))
                                       (progn
-                                        (format out "    leaq ~D(%rbp), %rax~%" reg-off)
-                                        (format out "    movq %rax, ~A~%" (slot-ref dst))))))
+                                        (format out "    leaq ~D(%rbp), %rax~%    addq $~D, %rax~%    andq $-~D, %rax~%"
+                                                reg-off (1- ralign) ralign)
+                                        (format out "    movq %rax, ~A~%" (slot-ref dst)))
+                                      (if (gethash dst reg-alloc)
+                                          (format out "    leaq ~D(%rbp), ~A~%" reg-off (slot-ref dst))
+                                          (progn
+                                            (format out "    leaq ~D(%rbp), %rax~%" reg-off)
+                                            (format out "    movq %rax, ~A~%" (slot-ref dst)))))))
                                (:lea-global
-                                (let ((dreg (if (gethash dst reg-alloc) (slot-ref dst) "%rax")))
+                                (let ((dreg (if (gethash dst reg-alloc) (slot-ref dst) "%rax"))
+                                      (gsym (asm-sym (first args) me)))
                                   (if (pic-got-sym-p (first args))
-                                      (format out "    movq ~A@GOTPCREL(%rip), ~A~%" (first args) dreg)
-                                      (format out "    leaq ~A(%rip), ~A~%" (first args) dreg))
+                                      (format out "    movq ~A@GOTPCREL(%rip), ~A~%" gsym dreg)
+                                      (format out "    leaq ~A(%rip), ~A~%" gsym dreg))
                                   (unless (gethash dst reg-alloc)
                                     (format out "    movq %rax, ~A~%" (slot-ref dst)))))
                                (:lea-fn
-                                (let ((dreg (if (gethash dst reg-alloc) (slot-ref dst) "%rax")))
+                                (let ((dreg (if (gethash dst reg-alloc) (slot-ref dst) "%rax"))
+                                      (fsym (asm-sym (first args) me)))
                                   (if (pic-got-fn-p (first args))
-                                      (format out "    movq ~A@GOTPCREL(%rip), ~A~%" (first args) dreg)
-                                      (format out "    leaq ~A(%rip), ~A~%" (first args) dreg))
+                                      (format out "    movq ~A@GOTPCREL(%rip), ~A~%" fsym dreg)
+                                      (format out "    leaq ~A(%rip), ~A~%" fsym dreg))
                                   (unless (gethash dst reg-alloc)
                                     (format out "    movq %rax, ~A~%" (slot-ref dst)))))
                                (:lea-str
@@ -2056,7 +2083,7 @@
                                        (idx-sgn (or (fifth args) 1))
                                        (addr-expr (resolve-sib-addr base idx w idx-w idx-sgn)))
                                   (emit-mem-store dst addr-expr w)))
-                               (:load-off
+                               ((:load-off :vload-off)
                                 (let ((base (first args)) (off (second args))
                                       (w (third args)) (sgn (fourth args)))
                                   (if (gethash base reg-alloc)
@@ -2064,7 +2091,7 @@
                                       (progn
                                         (format out "    movq ~A, %rax~%" (slot-ref base))
                                         (emit-mem-load (format nil "~D(%rax)" off) w sgn dst)))))
-                               (:store-off
+                               ((:store-off :vstore-off)
                                 (let ((base (first args)) (off (second args)) (w (third args)))
                                   (if (gethash base reg-alloc)
                                       (emit-mem-store dst (format nil "~D(~A)" off (slot-ref base)) w)
@@ -2072,19 +2099,23 @@
                                         (format out "    movq ~A, %rax~%" (slot-ref base))
                                         (emit-mem-store dst (format nil "~D(%rax)" off) w)))))
                                (:load-global
-                                (let ((gname (first args)) (w (second args)) (sgn (third args)))
+                                (let ((gname (first args))
+                                      (gsym  (asm-sym (first args) me))
+                                      (w (second args)) (sgn (third args)))
                                   (if (pic-got-sym-p gname)
                                       (progn
-                                        (format out "    movq ~A@GOTPCREL(%rip), %r10~%" gname)
+                                        (format out "    movq ~A@GOTPCREL(%rip), %r10~%" gsym)
                                         (emit-mem-load "0(%r10)" w sgn dst))
-                                      (emit-mem-load (format nil "~A(%rip)" gname) w sgn dst))))
+                                      (emit-mem-load (format nil "~A(%rip)" gsym) w sgn dst))))
                                (:store-global
-                                (let ((gname (first args)) (w (second args)))
+                                (let ((gname (first args))
+                                      (gsym  (asm-sym (first args) me))
+                                      (w (second args)))
                                   (if (pic-got-sym-p gname)
                                       (progn
-                                        (format out "    movq ~A@GOTPCREL(%rip), %r10~%" gname)
+                                        (format out "    movq ~A@GOTPCREL(%rip), %r10~%" gsym)
                                         (emit-mem-store dst "0(%r10)" w))
-                                      (emit-mem-store dst (format nil "~A(%rip)" gname) w))))
+                                      (emit-mem-store dst (format nil "~A(%rip)" gsym) w))))
                                (:load-f80
                                 (let ((src-ptr (first args)))
                                   (format out "    movq ~A, %rax~%    fldt 0(%rax)~%    fstpl -8(%rsp)~%    movq -8(%rsp), %rax~%    movq %rax, ~A~%"
@@ -2198,7 +2229,7 @@
                                        (if (zerop n-xmm)
                                            (format out "    xorl %eax, %eax~%")
                                            (format out "    movl $~D, %eax~%" n-xmm)))
-                                     (format out "    call ~A~A~%" callee
+                                     (format out "    call ~A~A~%" (asm-sym callee me)
                                              (if (or (= ext-p 1) (pic-got-fn-p callee)) "@PLT" "")))
                                    op)
                                   (cond
@@ -2463,6 +2494,7 @@
                                   (t
                                    (emit-load-64 (first targs) "%rax")
                                    (emit-epilogue)))))))))))))))))
-              (format out ".size ~A, .-~A~%~%" fn-name fn-name)))))))))
+              (let ((fn-sym (asm-sym fn-name me)))
+                (format out ".size ~A, .-~A~%~%" fn-sym fn-sym))))))))))
       (format out ".section .note.GNU-stack,\"\",@progbits~%")))))
 

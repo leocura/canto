@@ -1575,6 +1575,252 @@ EOF
         exit 1
     fi
     echo "PASS: Soundness 1.4 C99 VLAs (1D/2D sizeof + strides + 40k-iter stackrestore on all exits: $S14_C)"
+
+    # Soundness 2.1: C11 _Alignas / alignas (locals >16B, globals .balign, struct fields, _Alignof) + invalid constraint rejection
+    cat > "$TMP_DIR/soundness_2_1.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdalign.h>
+
+_Alignas(64) char g_buf[64];
+_Alignas(128) int g_init = 42;
+alignas(64) static char s_buf[32];
+
+struct AlignedS {
+    char a;
+    _Alignas(32) int b;
+    char c;
+    _Alignas(64) char d[8];
+};
+
+static int check_local(int recurse) {
+    _Alignas(64) char lbuf[64];
+    _Alignas(128) int lscalar = 77 + recurse;
+    static _Alignas(64) char slbuf[16];
+    uintptr_t p1 = (uintptr_t)lbuf;
+    uintptr_t p2 = (uintptr_t)&lscalar;
+    uintptr_t p3 = (uintptr_t)slbuf;
+    lbuf[0] = (char)recurse;
+    lbuf[63] = (char)(recurse + 5);
+    slbuf[0] = (char)(recurse + 1);
+    if ((p1 % 64) != 0 || (p2 % 128) != 0 || (p3 % 64) != 0) return -1;
+    if (lscalar != 77 + recurse || lbuf[0] != recurse || lbuf[63] != recurse + 5) return -2;
+    if (recurse > 0) return check_local(recurse - 1);
+    return 0;
+}
+
+int main(void) {
+    uintptr_t pg = (uintptr_t)g_buf;
+    uintptr_t pi = (uintptr_t)&g_init;
+    uintptr_t ps = (uintptr_t)s_buf;
+    printf("g=%d i=%d s=%d off_b=%zu off_d=%zu sz=%zu al_s=%zu al_d=%zu lr=%d gi=%d\n",
+           (int)(pg % 64), (int)(pi % 128), (int)(ps % 64),
+           offsetof(struct AlignedS, b), offsetof(struct AlignedS, d),
+           sizeof(struct AlignedS), _Alignof(struct AlignedS), alignof(double),
+           check_local(3), g_init);
+    return 0;
+}
+EOF
+    gcc -O2 "$TMP_DIR/soundness_2_1.c" -o "$TMP_DIR/soundness_2_1_gcc"
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/soundness_2_1.c" -o "$TMP_DIR/soundness_2_1_canto" >/dev/null 2>&1
+    S21_G="$("$TMP_DIR/soundness_2_1_gcc")"
+    S21_C="$("$TMP_DIR/soundness_2_1_canto")"
+    if [ "$S21_C" != "$S21_G" ]; then
+        echo "FAIL: Soundness 2.1 _Alignas mismatch (canto='$S21_C' vs gcc='$S21_G')" >&2
+        exit 1
+    fi
+    cat > "$TMP_DIR/soundness_2_1_bad1.c" << 'EOF'
+_Alignas(3) int bad;
+int main(void) { return bad; }
+EOF
+    cat > "$TMP_DIR/soundness_2_1_bad2.c" << 'EOF'
+_Alignas(1) int narrow;
+int main(void) { return narrow; }
+EOF
+    if bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/soundness_2_1_bad1.c" -o "$TMP_DIR/soundness_2_1_bad1" >/dev/null 2>&1; then
+        echo "FAIL: _Alignas(3) was not rejected" >&2; exit 1
+    fi
+    if bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/soundness_2_1_bad2.c" -o "$TMP_DIR/soundness_2_1_bad2" >/dev/null 2>&1; then
+        echo "FAIL: _Alignas(1) int was not rejected" >&2; exit 1
+    fi
+    echo "PASS: Soundness 2.1 C11 _Alignas / alignas & _Alignof (locals/globals/structs + constraint errors: $S21_C)"
+
+    # Soundness 2.2: __int128 / _Float128 (header typedef/extern/sizeof ok, actual use fails loudly)
+    cat > "$TMP_DIR/soundness_2_2_ok.c" << 'EOF'
+#include <stdio.h>
+typedef __int128 my_i128;
+typedef unsigned __int128 my_u128;
+typedef _Float128 my_f128;
+typedef __float128 my_gf128;
+extern my_i128 unused_ext_fn(my_i128 a, my_f128 b);
+extern my_i128 unused_ext_var;
+struct FakeMaxAlign { long long ll; _Float128 f128; };
+int main(void) {
+    printf("sz=%zu %zu %zu %zu\n", sizeof(my_i128), sizeof(my_u128), sizeof(my_f128), sizeof(struct FakeMaxAlign));
+    return 0;
+}
+EOF
+    gcc -O2 "$TMP_DIR/soundness_2_2_ok.c" -o "$TMP_DIR/soundness_2_2_ok_gcc"
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/soundness_2_2_ok.c" -o "$TMP_DIR/soundness_2_2_ok_canto" >/dev/null 2>&1
+    S22_G="$("$TMP_DIR/soundness_2_2_ok_gcc")"
+    S22_C="$("$TMP_DIR/soundness_2_2_ok_canto")"
+    if [ "$S22_C" != "$S22_G" ]; then
+        echo "FAIL: Soundness 2.2 128-bit sizeof mismatch (canto='$S22_C' vs gcc='$S22_G')" >&2
+        exit 1
+    fi
+    cat > "$TMP_DIR/soundness_2_2_bad1.c" << 'EOF'
+int main(void) { __int128 x = 1; return (int)x; }
+EOF
+    cat > "$TMP_DIR/soundness_2_2_bad2.c" << 'EOF'
+int main(void) { _Float128 y = 1.0; return (int)y; }
+EOF
+    cat > "$TMP_DIR/soundness_2_2_bad3.c" << 'EOF'
+int main(void) { return (int)((__int128)42); }
+EOF
+    if bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/soundness_2_2_bad1.c" -o "$TMP_DIR/soundness_2_2_bad1" >/dev/null 2>&1; then
+        echo "FAIL: __int128 local was not rejected" >&2; exit 1
+    fi
+    if bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/soundness_2_2_bad2.c" -o "$TMP_DIR/soundness_2_2_bad2" >/dev/null 2>&1; then
+        echo "FAIL: _Float128 local was not rejected" >&2; exit 1
+    fi
+    if bash "$CANTO_DIR/canto-cc-native.sh" "$TMP_DIR/soundness_2_2_bad3.c" -o "$TMP_DIR/soundness_2_2_bad3" >/dev/null 2>&1; then
+        echo "FAIL: __int128 cast was not rejected" >&2; exit 1
+    fi
+    echo "PASS: Soundness 2.2 __int128 / _Float128 (header typedef/extern/sizeof == gcc; actual use rejected loudly: $S22_C)"
+
+    # Soundness 2.3: volatile semantics (setjmp/longjmp preservation + no CSE/LICM/DCE across volatile accesses)
+    cat > "$TMP_DIR/soundness_2_3.c" << 'EOF'
+#include <stdio.h>
+#include <setjmp.h>
+
+static jmp_buf env;
+
+static int test_setjmp(void) {
+    volatile int state = 10;
+    if (setjmp(env) == 0) {
+        state = 42;
+        longjmp(env, 1);
+    }
+    return state;
+}
+
+static int read_twice_ptr(volatile int *p) {
+    int a = *p;
+    int b = *p;
+    return a + b;
+}
+
+static void write_twice_ptr(volatile int *p) {
+    *p = 1;
+    *p = 2;
+}
+
+static int test_vol_param(volatile int x) {
+    x = x + 5;
+    return x + x;
+}
+
+volatile int g_vol = 7;
+
+int main(void) {
+    int sj = test_setjmp();
+    int v = 13;
+    int rt = read_twice_ptr(&v);
+    write_twice_ptr(&v);
+    int vp = test_vol_param(10);
+    g_vol = g_vol + 3;
+    printf("sj=%d rt=%d v=%d vp=%d gv=%d\n", sj, rt, v, vp, g_vol);
+    return 0;
+}
+EOF
+    gcc -O2 "$TMP_DIR/soundness_2_3.c" -o "$TMP_DIR/soundness_2_3_gcc"
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/soundness_2_3.c" -o "$TMP_DIR/soundness_2_3.s" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/soundness_2_3.c" -o "$TMP_DIR/soundness_2_3_canto" >/dev/null 2>&1
+    S23_G="$("$TMP_DIR/soundness_2_3_gcc")"
+    S23_C="$("$TMP_DIR/soundness_2_3_canto")"
+    if [ "$S23_C" != "$S23_G" ]; then
+        echo "FAIL: Soundness 2.3 volatile mismatch (canto='$S23_C' vs gcc='$S23_G')" >&2
+        exit 1
+    fi
+    VLOADS=$(awk '/^read_twice_ptr:/,/^\.size read_twice_ptr/' "$TMP_DIR/soundness_2_3.s" | grep -c '0(%')
+    VSTORES=$(awk '/^write_twice_ptr:/,/^\.size write_twice_ptr/' "$TMP_DIR/soundness_2_3.s" | grep -c '0(%')
+    if [ "$VLOADS" -lt 2 ] || [ "$VSTORES" -lt 2 ]; then
+        echo "FAIL: Soundness 2.3 volatile accesses were CSE/DCE'd (loads=$VLOADS, stores=$VSTORES)" >&2
+        exit 1
+    fi
+    echo "PASS: Soundness 2.3 volatile memory barrier (setjmp/longjmp + $VLOADS loads / $VSTORES stores preserved: $S23_C)"
+
+    # Soundness 2.4: Declaration-level __asm__("sym") redirects + glibc _FILE_OFFSET_BITS=64
+    cat > "$TMP_DIR/soundness_2_4.c" << 'EOF'
+#define _FILE_OFFSET_BITS 64
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+int target_add_impl(int a, int b) { return a + b + 100; }
+int redirected_add(int a, int b) __asm__("target_add_impl");
+
+int g_real_val = 55;
+extern int g_alias_val __asm__("g_real_val");
+static int read_alias(void) { return g_alias_val; }
+
+int (*fn_ptr_tbl[1])(int, int) = { redirected_add };
+
+int main(void) {
+    int r1 = redirected_add(3, 4);
+    int r2 = fn_ptr_tbl[0](10, 20);
+    g_alias_val += 5;
+    int fd = open("/dev/null", O_RDONLY);
+    int open_ok = (fd >= 0);
+    if (fd >= 0) close(fd);
+    printf("r1=%d r2=%d g=%d open=%d\n", r1, r2, read_alias(), open_ok);
+    return 0;
+}
+EOF
+    gcc -O2 "$TMP_DIR/soundness_2_4.c" -o "$TMP_DIR/soundness_2_4_gcc"
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft -S "$TMP_DIR/soundness_2_4.c" -o "$TMP_DIR/soundness_2_4.s" >/dev/null 2>&1
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/soundness_2_4.c" -o "$TMP_DIR/soundness_2_4_canto" >/dev/null 2>&1
+    S24_G="$("$TMP_DIR/soundness_2_4_gcc")"
+    S24_C="$("$TMP_DIR/soundness_2_4_canto")"
+    if [ "$S24_C" != "$S24_G" ]; then
+        echo "FAIL: Soundness 2.4 __asm__ redirect mismatch (canto='$S24_C' vs gcc='$S24_G')" >&2
+        exit 1
+    fi
+    grep -q "call target_add_impl" "$TMP_DIR/soundness_2_4.s" || { echo "FAIL: redirected_add did not emit call target_add_impl" >&2; exit 1; }
+    grep -q "call open64@PLT" "$TMP_DIR/soundness_2_4.s" || { echo "FAIL: _FILE_OFFSET_BITS=64 open() did not emit call open64@PLT" >&2; exit 1; }
+    echo "PASS: Soundness 2.4 declaration-level __asm__(\"sym\") redirects (custom + glibc open64@PLT: $S24_C)"
+
+    # Soundness 2.5: typeof / __typeof__ / __typeof (type-name & expression forms)
+    cat > "$TMP_DIR/soundness_2_5.c" << 'EOF'
+#include <stdio.h>
+
+struct Pair { int x; double y; };
+#define MAX(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a > _b ? _a : _b; })
+
+int main(void) {
+    int a = 12;
+    typeof(a) b = 30;
+    __typeof__(int *) p = &b;
+    struct Pair pr = { 7, 3.5 };
+    __typeof(pr.y) d = pr.y * 2.0;
+    typeof(struct Pair) pr2 = { *p, d };
+    int m1 = MAX(a, b);
+    double m2 = MAX(pr.y, d);
+    printf("b=%d p=%d d=%.1f pr2=%d,%.1f m1=%d m2=%.1f sz=%zu,%zu\n",
+           b, *p, d, pr2.x, pr2.y, m1, m2, sizeof(typeof(a)), sizeof(typeof(d)));
+    return 0;
+}
+EOF
+    gcc -O2 "$TMP_DIR/soundness_2_5.c" -o "$TMP_DIR/soundness_2_5_gcc"
+    bash "$CANTO_DIR/canto-cc-native.sh" --meter=soft "$TMP_DIR/soundness_2_5.c" -o "$TMP_DIR/soundness_2_5_canto" >/dev/null 2>&1
+    S25_G="$("$TMP_DIR/soundness_2_5_gcc")"
+    S25_C="$("$TMP_DIR/soundness_2_5_canto")"
+    if [ "$S25_C" != "$S25_G" ]; then
+        echo "FAIL: Soundness 2.5 typeof mismatch (canto='$S25_C' vs gcc='$S25_G')" >&2
+        exit 1
+    fi
+    echo "PASS: Soundness 2.5 typeof / __typeof__ / __typeof (type-name & expression forms == gcc -O2: $S25_C)"
 else
     echo "SKIP: Live C89 torture & multi-TU driver proof requires x86_64 host with gcc and GNU as"
 fi
